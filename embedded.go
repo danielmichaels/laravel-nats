@@ -62,6 +62,22 @@ func (e *embedded) Dial(string, string) (net.Conn, error) {
 	}
 }
 
+// stop shuts down the server if this process runs it, and releases the
+// store's lock so another process can take the server over.
+func (e *embedded) stop() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.server != nil {
+		e.server.Shutdown()
+		e.server.WaitForShutdown()
+		e.server = nil
+	}
+	if e.lock != nil {
+		_ = e.lock.Close()
+		e.lock = nil
+	}
+}
+
 // start runs the server in this process. The lock on its store keeps two
 // processes from writing to the store at once, since nats-server doesn't
 // lock it.
