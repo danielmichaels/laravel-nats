@@ -32,7 +32,7 @@ You can also build a driver yourself with `laravelnats.New(nc, laravelnats.Optio
 
 ## Try it
 
-[examples/basic](examples/basic/main.go) is a small app with one job and a route that queues it. It uses the embedded server, so it needs only Go. It is a separate module that uses the driver code in this repository. From `examples/basic`, run the web server and a worker in two terminals:
+[examples/basic](examples/basic/main.go) is a small app with one job and a route that queues it. It uses the embedded server, so it needs only Go. Each example is a separate module that uses the latest release of the driver. From `examples/basic`, run the web server and a worker in two terminals:
 
 ```shell
 go run . serve
@@ -47,6 +47,17 @@ curl 'localhost:8000/dispatch?message=later&delay=5s'
 ```
 
 The worker logs `greet ran` for each job. The app keeps its jobs in `examples/basic/storage/nats`.
+
+[examples/dedupe](examples/dedupe/main.go) ships an order once, however many times it is dispatched. Run the same two commands from `examples/dedupe`, then ship order 42 three times and order 43 once:
+
+```shell
+curl 'localhost:8000/ship?order=42'
+curl 'localhost:8000/ship?order=42'
+curl 'localhost:8000/ship?order=42'
+curl 'localhost:8000/ship?order=43'
+```
+
+Each request dispatches the job with `queue.DeduplicationID("ship-order-<order>")`, and each returns success. The worker logs `order shipped` once for order 42 and once for order 43.
 
 ## Embedded server
 
