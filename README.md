@@ -1,0 +1,102 @@
+# laravel-nats
+
+A NATS JetStream queue driver for [Laravel for Go](https://go.laravel.com) v0.3.0. It needs nats-server 2.12 or later, because delayed jobs use message schedules.
+
+```go
+// bootstrap/app.go
+Packages: []laravel.Package{laravelnats.Install()},
+```
+
+```shell
+QUEUE_CONNECTION=nats
+```
+
+Without `NATS_URL`, the application runs an embedded NATS server, so development needs nothing else installed. Set `NATS_URL` to use your own servers. We recommend a cluster with `NATS_QUEUE_REPLICAS=3` as a minimum in production. When each process connects, it logs whether the server is embedded or which server it reached, and how many replicas the stream has:
+
+```text
+INFO the nats queue connection is ready server=nats://nats-1:4222 stream=LARAVEL_QUEUES replicas=3
+```
+
+| Variable | Sets | Default |
+| --- | --- | --- |
+| `NATS_URL` | The servers, separated by commas | None, so an embedded server runs |
+| `NATS_EMBEDDED_PORT` | The embedded server's loopback port | `4222` |
+| `NATS_EMBEDDED_DIR` | Where the embedded server keeps jobs | `storage/nats` |
+| `NATS_QUEUE` | The connection's default queue | `default` |
+| `NATS_QUEUE_STREAM` | The stream. The lease bucket is `<stream>_LEASES` | `LARAVEL_QUEUES` |
+| `NATS_QUEUE_SUBJECT` | The subject prefix | `laravel.queues` |
+| `NATS_QUEUE_REPLICAS` | Replicas of the stream and bucket | `1` |
+| `NATS_QUEUE_BLOCK_FOR` | Seconds an idle `Reserve` waits for a push | `0` |
+
+You can also build a driver yourself with `laravelnats.New(nc, laravelnats.Options{...})` and add it to `laravel.Options.QueueConnections`.
+
+## Embedded server
+
+`laravel dev` runs the web server and the queue worker as separate processes, so they share one embedded server. The first process to use the queue starts the server on `127.0.0.1:4222`, and the others connect to it. When that process stops, as it does each time `laravel dev` rebuilds, the next process to reconnect starts the server again with the jobs it kept. A lock on `storage/nats` keeps two processes from running a server on it at once.
+
+The embedded server listens only on loopback and takes no credentials or TLS, so the application refuses to start when you set them without `NATS_URL`. While it runs, the `nats` CLI reaches it with no options.
+
+In production, each process logs a warning when it uses an embedded server, because each host then has its own queue that only its own workers see. That suits a single-host app. For more than one host, set `NATS_URL`.
+
+To run a server you made yourself inside the process, pass it as `Embedded`. The driver then connects to it in memory and ignores `NATS_URL`:
+
+```go
+laravelnats.Install(func(cfg *laravelnats.Config) { cfg.Embedded = ns })
+```
+
+## Clusters
+
+List several servers in `NATS_URL`, separated by commas, and set `NATS_QUEUE_REPLICAS=3`. The stream and the lease bucket then have three replicas. A worker keeps its reservation when the server it is connected to fails, and settles the job through another server.
+
+## Authentication
+
+Set one of these. The app refuses to start if you set two, set half of a pair, or name a file that doesn't exist.
+
+| Model | Variables |
+| --- | --- |
+| Token | `NATS_TOKEN` |
+| User and password | `NATS_USER`, `NATS_PASSWORD` |
+| NKey | `NATS_NKEY_SEED` (a seed file) |
+| Decentralized JWT | `NATS_CREDS` (a credentials file), or `NATS_USER_JWT` and `NATS_USER_SEED` |
+| TLS client certificate | `NATS_TLS_CERT`, `NATS_TLS_KEY` |
+
+`NATS_TLS_CA` sets the CA that verifies the servers, and `NATS_TLS_HANDSHAKE_FIRST=true` matches servers with `handshake_first`. You can combine TLS with any of the models above. For an auth callout, or a JWT signed by a callback, add your own `nats.Option` values to `Config.NATSOptions`.
+
+A user with the default stream and subject needs these permissions, and no more:
+
+- Publish: `laravel.queues.>`, `$KV.LARAVEL_QUEUES_LEASES.>`, `$JS.ACK.LARAVEL_QUEUES.>`, `$JS.API.INFO`, `$JS.API.STREAM.*.LARAVEL_QUEUES`, `$JS.API.STREAM.*.KV_LARAVEL_QUEUES_LEASES`, `$JS.API.STREAM.MSG.GET.LARAVEL_QUEUES`, `$JS.API.CONSUMER.*.LARAVEL_QUEUES.>`, `$JS.API.CONSUMER.MSG.NEXT.LARAVEL_QUEUES.*`, `$JS.API.DIRECT.GET.KV_LARAVEL_QUEUES_LEASES.>`
+- Subscribe: `_INBOX.>`, plus `laravel.queues.*.jobs` when `NATS_QUEUE_BLOCK_FOR` is set
+
+Anyone who can publish to `laravel.queues.>` can queue a job that your workers run, so grant that only to your application.
+
+## How it maps to JetStream
+
+- One work-queue stream holds every queue. Queue `q` publishes jobs to `<prefix>.q.jobs`. A durable pull consumer named `q` reads them, with `AckWait` set to `queue.Lease`.
+- `Reserve` fetches from each queue in the order given, so the first queue with a job wins.
+- `Delete` sends `+ACK` and `Release` sends `-NAK` with a delay. `Renew` sends `+WPI`. `Attempts` is the server's delivery count.
+- A delayed `Push` publishes a message schedule (`Nats-Schedule: @at …`). The server publishes it to the queue when it comes due. The job is never delivered early, and its first run is attempt 1.
+- A key-value bucket records which delivery holds each job. The server accepts an ack from any delivery of a message, including a stale one. The bucket lets a lapsed worker's `Renew`, `Delete`, and `Release` return false.
+- `Clear` purges the queue's job and schedule subjects and returns the purged count.
+
+## Durability
+
+Jobs are delivered at least once, as with the `database` driver: a job whose worker dies or stops renewing its lease runs again. To make that as safe as a Postgres queue, configure the server:
+
+- **Run three replicas in production** with `NATS_QUEUE_REPLICAS=3`. By default nats-server writes to disk every 2 minutes, rather than on each write as Postgres does. On a single-replica server, a power cut or kernel crash can lose jobs that `Dispatch` already returned for. With three replicas, a loss needs a majority of the servers to fail at once. The server's `sync_interval` setting trades throughput for durability if you need it on a single node.
+- **Leave stream limits off.** Message schedules rule out the discard-new policy, so a `max_msgs`, `max_bytes`, or `max_age` on the stream would silently delete the oldest jobs. The driver sets no limits, and resets them when it starts. Bound the account's JetStream storage instead: a full account then refuses new jobs with an error, rather than dropping old ones.
+- **Keep payloads under the server's `max_payload`**, 1 MB by default. A larger job fails at `Dispatch` with an error.
+
+The driver never lowers the replicas of an existing stream or bucket, so a deploy without `NATS_QUEUE_REPLICAS` doesn't undo a change an operator made.
+
+These cases differ from the `database` driver:
+
+- If `Push` times out waiting for the server, the job may still be stored, so dispatching it again can queue it twice. The `database` driver has the same ambiguity when a commit's connection drops.
+- A job can lose an attempt without running if the lease bucket fails just after the job is fetched. With the default of one try, the worker then moves the job to `failed_jobs`, where `queue:retry` can run it again. A worker that stops during `Reserve` doesn't lose an attempt.
+- If storage fills when a delayed job comes due, the server keeps the job but doesn't try to queue it again until its stream changes leader or the server restarts.
+- If a job's `Delete` fails after the worker ran it, and no worker reserves the queue for the next 5 minutes, the job runs again.
+
+## Limits
+
+- Delays use the NATS server's clock, so `client.Travel` in tests doesn't bring a delayed job forward.
+- `Sizes` reports a job in a release delay, or with a lapsed lease that no worker has taken yet, as reserved. The server keeps those jobs on the consumer's pending list.
+- A schedule fires at the earliest 250 ms after it comes due.
