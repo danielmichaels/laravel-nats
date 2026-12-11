@@ -394,10 +394,12 @@ func (d *Driver) claim(ctx context.Context, b *backend, name string, msg jetstre
 		payload:  msg.Data(),
 		until:    fetched.Add(b.lease),
 	}
+	// A replica may answer Get with an older value, which makes Update
+	// conflict and the loop read again. It can't show a newer one.
 	for {
 		entry, err := b.leases.Get(ctx, j.key)
 		if errors.Is(err, jetstream.ErrKeyNotFound) {
-			_, err = b.leases.Create(ctx, j.key, lease{state: held, attempts: j.attempts}.encode())
+			j.rev, err = b.leases.Create(ctx, j.key, lease{state: held, attempts: j.attempts}.encode())
 		} else if err == nil {
 			current := decode(entry.Value())
 			switch {
@@ -407,7 +409,7 @@ func (d *Driver) claim(ctx context.Context, b *backend, name string, msg jetstre
 				_, err := j.request(ctx, "+ACK")
 				return nil, err
 			}
-			_, err = b.leases.Update(ctx, j.key, lease{state: held, attempts: j.attempts}.encode(), entry.Revision())
+			j.rev, err = b.leases.Update(ctx, j.key, lease{state: held, attempts: j.attempts}.encode(), entry.Revision())
 		}
 		switch {
 		case conflict(err):
@@ -581,6 +583,9 @@ type job struct {
 	reply    string
 	attempts uint64
 	payload  []byte
+	// rev is the lease record's revision that this delivery last wrote
+	// while holding the job.
+	rev uint64
 	// until is when the server's lease runs out at the earliest, measured
 	// from before the request that started it.
 	until time.Time
@@ -627,29 +632,25 @@ func (j *job) Release(ctx context.Context, delay time.Duration) (bool, error) {
 }
 
 // settle moves the job's lease to next, if this delivery still holds it,
-// and then sends ack to the server.
+// and then sends ack to the server. It compares against the revision this
+// delivery last wrote rather than reading the record, since a replica may
+// answer a read with an older value. Any later write, such as another
+// delivery's claim or Clear, makes the update conflict.
 func (j *job) settle(ctx context.Context, next state, ack string) (bool, error) {
-	for {
-		entry, err := j.b.leases.Get(ctx, j.key)
-		if errors.Is(err, jetstream.ErrKeyNotFound) {
-			return false, nil
-		}
-		if err != nil {
-			return false, err
-		}
-		if decode(entry.Value()) != (lease{state: held, attempts: j.attempts}) {
-			return false, nil
-		}
-		_, err = j.b.leases.Update(ctx, j.key, lease{state: next, attempts: j.attempts}.encode(), entry.Revision())
-		if conflict(err) {
-			continue
-		}
-		if err != nil {
-			return false, err
-		}
-
-		return j.request(ctx, ack)
+	rev, err := j.b.leases.Update(ctx, j.key, lease{state: next, attempts: j.attempts}.encode(), j.rev)
+	if conflict(err) {
+		return false, nil
 	}
+	if err != nil {
+		return false, err
+	}
+	// Only a renewal keeps the job, so a Delete or Release ends this
+	// handle's hold on it.
+	if next == held {
+		j.rev = rev
+	}
+
+	return j.request(ctx, ack)
 }
 
 // request sends ack on the delivery's reply subject and waits for the
