@@ -1,0 +1,224 @@
+// Package laravelnats adds a NATS JetStream queue connection named nats to
+// a Laravel application. Install it in bootstrap/app.go:
+//
+//	Packages: []laravel.Package{laravelnats.Install()},
+//
+// and select it with QUEUE_CONNECTION=nats.
+package laravelnats
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"slices"
+	"time"
+
+	"github.com/nats-io/nats.go"
+
+	laravel "go.laravel.com"
+	"go.laravel.com/config"
+	"go.laravel.com/queue"
+)
+
+// Config is the package's settings.
+type Config struct {
+	// URL lists the NATS servers, separated by commas. List several servers
+	// of a cluster so the driver can fail over between them. NATS_URL sets
+	// it. When it is empty, the application's processes share an embedded
+	// server instead.
+	URL string
+	// EmbeddedPort is the loopback port of the shared embedded server.
+	// NATS_EMBEDDED_PORT sets it, and it defaults to 4222.
+	EmbeddedPort int
+	// EmbeddedDir is where the shared embedded server keeps its jobs.
+	// NATS_EMBEDDED_DIR sets it, and it defaults to storage/nats.
+	EmbeddedDir string
+	// Embedded is a server in this process, such as a *server.Server from
+	// github.com/nats-io/nats-server/v2. When set, the driver connects to it
+	// without a network connection and ignores URL.
+	Embedded nats.InProcessConnProvider
+	// Queue is the connection's default queue. NATS_QUEUE sets it, and it
+	// defaults to default.
+	Queue string
+
+	// Token authenticates with a token. NATS_TOKEN sets it.
+	Token string
+	// User and Password authenticate with a user name and password.
+	// NATS_USER and NATS_PASSWORD set them.
+	User, Password string
+	// NKeySeed is the path of a file with a user NKey seed. NATS_NKEY_SEED
+	// sets it.
+	NKeySeed string
+	// Credentials is the path of a credentials file with a user JWT and
+	// seed, for decentralized JWT authentication. NATS_CREDS sets it.
+	Credentials string
+	// UserJWT and UserSeed are a user JWT and its NKey seed given directly
+	// rather than in a file. NATS_USER_JWT and NATS_USER_SEED set them.
+	UserJWT, UserSeed string
+
+	// TLSCA is the path of the CA certificates that verify the servers.
+	// NATS_TLS_CA sets it.
+	TLSCA string
+	// TLSCert and TLSKey are the paths of a client certificate and its key,
+	// for servers that require one or map it to a user. NATS_TLS_CERT and
+	// NATS_TLS_KEY set them.
+	TLSCert, TLSKey string
+	// TLSFirst starts the TLS handshake before the server sends its INFO,
+	// for servers with handshake_first. NATS_TLS_HANDSHAKE_FIRST sets it.
+	TLSFirst bool
+
+	// Driver holds the stream, subject, replicas, and blocking time.
+	// NATS_QUEUE_STREAM, NATS_QUEUE_SUBJECT, NATS_QUEUE_REPLICAS, and
+	// NATS_QUEUE_BLOCK_FOR (in seconds) set them.
+	Driver Options
+	// NATSOptions are passed to nats.Connect after the ones the package
+	// makes from the settings above, for other ways to authenticate, such
+	// as nats.UserJWT with a signing callback.
+	NATSOptions []nats.Option
+}
+
+// Package installs the nats queue connection.
+type Package struct {
+	configure []func(cfg *Config)
+}
+
+// Install returns the package. Each configure function changes the
+// settings that the package read from the environment.
+func Install(configure ...func(cfg *Config)) *Package {
+	return &Package{configure: configure}
+}
+
+// Register adds the nats queue connection. It checks the settings but
+// doesn't connect: the driver connects when the application first uses
+// the queue.
+func (p *Package) Register(app *laravel.Registrar) error {
+	env := app.Env()
+	cfg := Config{
+		URL:          env.String("NATS_URL", ""),
+		EmbeddedPort: env.Int("NATS_EMBEDDED_PORT", nats.DefaultPort),
+		EmbeddedDir:  env.String("NATS_EMBEDDED_DIR", app.Config().App.StoragePath("nats")),
+		Queue:        env.String("NATS_QUEUE", "default"),
+		Token:        env.String("NATS_TOKEN", ""),
+		User:         env.String("NATS_USER", ""),
+		Password:     env.String("NATS_PASSWORD", ""),
+		NKeySeed:     env.String("NATS_NKEY_SEED", ""),
+		Credentials:  env.String("NATS_CREDS", ""),
+		UserJWT:      env.String("NATS_USER_JWT", ""),
+		UserSeed:     env.String("NATS_USER_SEED", ""),
+		TLSCA:        env.String("NATS_TLS_CA", ""),
+		TLSCert:      env.String("NATS_TLS_CERT", ""),
+		TLSKey:       env.String("NATS_TLS_KEY", ""),
+		TLSFirst:     env.Bool("NATS_TLS_HANDSHAKE_FIRST", false),
+		Driver: Options{
+			Stream:   env.String("NATS_QUEUE_STREAM", "LARAVEL_QUEUES"),
+			Subject:  env.String("NATS_QUEUE_SUBJECT", "laravel.queues"),
+			Replicas: env.Int("NATS_QUEUE_REPLICAS", 1),
+			BlockFor: time.Duration(env.Int("NATS_QUEUE_BLOCK_FOR", 0)) * time.Second,
+		},
+	}
+	for _, change := range p.configure {
+		change(&cfg)
+	}
+
+	options, err := cfg.options()
+	if err != nil {
+		return err
+	}
+	url := cfg.URL
+	shared := cfg.URL == "" && cfg.Embedded == nil
+	if shared {
+		if cfg.authenticates() {
+			return errors.New("laravelnats: the embedded NATS server takes no credentials or TLS: set NATS_URL to use them")
+		}
+		e := &embedded{dir: cfg.EmbeddedDir, port: cfg.EmbeddedPort}
+		url = e.url()
+		options = append(options, nats.SetCustomDialer(e))
+	}
+	d := Connect(url, cfg.Driver, options...)
+	d.embedded = shared || cfg.Embedded != nil
+	d.production = app.Config().App.Env == config.Production
+	app.QueueConnection("nats", queue.Connection{Driver: d, Queue: cfg.Queue})
+
+	return nil
+}
+
+// authenticates reports whether cfg sets credentials or TLS.
+func (cfg Config) authenticates() bool {
+	return cfg.Token != "" || cfg.User != "" || cfg.Password != "" || cfg.NKeySeed != "" ||
+		cfg.Credentials != "" || cfg.UserJWT != "" || cfg.UserSeed != "" ||
+		cfg.TLSCA != "" || cfg.TLSCert != "" || cfg.TLSKey != "" || cfg.TLSFirst
+}
+
+// options returns the connection options for the settings, or an error
+// that names the settings to fix.
+func (cfg Config) options() ([]nats.Option, error) {
+	var ways []string
+	for way, set := range map[string]bool{
+		"NATS_TOKEN":                       cfg.Token != "",
+		"NATS_USER and NATS_PASSWORD":      cfg.User != "" || cfg.Password != "",
+		"NATS_NKEY_SEED":                   cfg.NKeySeed != "",
+		"NATS_CREDS":                       cfg.Credentials != "",
+		"NATS_USER_JWT and NATS_USER_SEED": cfg.UserJWT != "" || cfg.UserSeed != "",
+	} {
+		if set {
+			ways = append(ways, way)
+		}
+	}
+	slices.Sort(ways)
+	switch {
+	case len(ways) > 1:
+		return nil, fmt.Errorf("laravelnats: set only one way to authenticate, not %q", ways)
+	case (cfg.User == "") != (cfg.Password == ""):
+		return nil, errors.New("laravelnats: set both NATS_USER and NATS_PASSWORD")
+	case (cfg.UserJWT == "") != (cfg.UserSeed == ""):
+		return nil, errors.New("laravelnats: set both NATS_USER_JWT and NATS_USER_SEED")
+	case (cfg.TLSCert == "") != (cfg.TLSKey == ""):
+		return nil, errors.New("laravelnats: set both NATS_TLS_CERT and NATS_TLS_KEY")
+	}
+	for name, path := range map[string]string{
+		"NATS_CREDS":     cfg.Credentials,
+		"NATS_NKEY_SEED": cfg.NKeySeed,
+		"NATS_TLS_CA":    cfg.TLSCA,
+		"NATS_TLS_CERT":  cfg.TLSCert,
+		"NATS_TLS_KEY":   cfg.TLSKey,
+	} {
+		if path == "" {
+			continue
+		}
+		if _, err := os.Stat(path); err != nil {
+			return nil, fmt.Errorf("laravelnats: %s: %w", name, err)
+		}
+	}
+
+	options := []nats.Option{nats.Name("laravel")}
+	if cfg.Embedded != nil {
+		options = append(options, nats.InProcessServer(cfg.Embedded))
+	}
+	switch {
+	case cfg.Token != "":
+		options = append(options, nats.Token(cfg.Token))
+	case cfg.User != "":
+		options = append(options, nats.UserInfo(cfg.User, cfg.Password))
+	case cfg.NKeySeed != "":
+		option, err := nats.NkeyOptionFromSeed(cfg.NKeySeed)
+		if err != nil {
+			return nil, fmt.Errorf("laravelnats: NATS_NKEY_SEED: %w", err)
+		}
+		options = append(options, option)
+	case cfg.Credentials != "":
+		options = append(options, nats.UserCredentials(cfg.Credentials))
+	case cfg.UserJWT != "":
+		options = append(options, nats.UserJWTAndSeed(cfg.UserJWT, cfg.UserSeed))
+	}
+	if cfg.TLSCA != "" {
+		options = append(options, nats.RootCAs(cfg.TLSCA))
+	}
+	if cfg.TLSCert != "" {
+		options = append(options, nats.ClientCert(cfg.TLSCert, cfg.TLSKey))
+	}
+	if cfg.TLSFirst {
+		options = append(options, nats.TLSHandshakeFirst())
+	}
+
+	return append(options, cfg.NATSOptions...), nil
+}

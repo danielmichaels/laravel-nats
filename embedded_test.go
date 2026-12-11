@@ -1,0 +1,112 @@
+package laravelnats
+
+import (
+	"net"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/nats-io/nats.go"
+
+	laravel "go.laravel.com"
+	"go.laravel.com/config"
+	"go.laravel.com/laraveltest"
+)
+
+func freePort(t *testing.T) int {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+
+	return l.Addr().(*net.TCPAddr).Port
+}
+
+// laravel dev runs the web server and the worker as separate processes, so
+// a job dispatched by one must reach the other through one server.
+func TestTheWebServerAndWorkerShareOneEmbeddedServer(t *testing.T) {
+	env := map[string]string{"NATS_EMBEDDED_DIR": t.TempDir(), "NATS_EMBEDDED_PORT": strconv.Itoa(freePort(t))}
+	web, worker := newApp(t, env), newApp(t, env)
+
+	assertWorkerRunsFrom(t, web, worker)
+}
+
+// When the process that runs the server stops, as laravel dev's restarts
+// do, another process takes the server over with the jobs it kept.
+func TestAnotherProcessTakesTheEmbeddedServerOver(t *testing.T) {
+	dir, port := t.TempDir(), freePort(t)
+	owner := &embedded{dir: dir, port: port}
+	if _, err := owner.Dial("", ""); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { owner.server.Shutdown() })
+
+	d := Connect(owner.url(), Options{}, nats.SetCustomDialer(&embedded{dir: dir, port: port}), nats.ReconnectWait(100*time.Millisecond))
+	push(t, d, "q", "kept", 0)
+	owner.server.Shutdown()
+	owner.server.WaitForShutdown()
+	_ = owner.lock.Close()
+
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+		job, err := d.Reserve(t.Context(), []string{"q"})
+		if job != nil {
+			if string(job.Payload()) != "kept" {
+				t.Errorf("Reserve returned %q, want the job pushed before the takeover", job.Payload())
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no process took the server over: %v", err)
+		}
+	}
+}
+
+func TestTheEmbeddedServerStartsInProductionButRefusesCredentials(t *testing.T) {
+	start := func(env map[string]string) error {
+		cfg := laraveltest.Config()
+		cfg.App.Env = config.Production
+		_, err := laravel.New(laravel.Options{Config: cfg, Env: config.NewEnv(env), Packages: []laravel.Package{Install()}})
+		return err
+	}
+	if err := start(map[string]string{}); err != nil {
+		t.Errorf("laravel.New without NATS_URL in production returned %v, want it to start", err)
+	}
+	if err := start(map[string]string{"NATS_TOKEN": "t"}); err == nil || !strings.Contains(err.Error(), "takes no credentials") {
+		t.Errorf("laravel.New with NATS_TOKEN and no NATS_URL returned %v, want an error about credentials", err)
+	}
+}
+
+// nats-server doesn't lock its store, so processes that start at once must
+// not both run a server on it.
+func TestProcessesStartingAtOnceRunOneEmbeddedServer(t *testing.T) {
+	dir, port := t.TempDir(), freePort(t)
+	processes := make([]*embedded, 4)
+	var dialing sync.WaitGroup
+	for i := range processes {
+		processes[i] = &embedded{dir: dir, port: port}
+		dialing.Go(func() {
+			conn, err := processes[i].Dial("", "")
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			_ = conn.Close()
+		})
+	}
+	dialing.Wait()
+
+	running := 0
+	for _, p := range processes {
+		if p.server != nil {
+			running++
+			t.Cleanup(p.server.Shutdown)
+		}
+	}
+	if running != 1 {
+		t.Errorf("%d processes run a server on the store, want 1", running)
+	}
+}

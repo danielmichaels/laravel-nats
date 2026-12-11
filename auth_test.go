@@ -1,0 +1,284 @@
+package laravelnats
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"fmt"
+	"math/big"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/nats-io/jwt/v2"
+	"github.com/nats-io/nats-server/v2/server"
+	"github.com/nats-io/nkeys"
+
+	"go.laravel.com/queue"
+)
+
+// TestEachWayToAuthenticateRunsAJob starts a server that requires one way to
+// authenticate, then checks that the package's settings for it get a job
+// through a worker, and that the server rejects an app without them.
+func TestEachWayToAuthenticateRunsAJob(t *testing.T) {
+	dir := t.TempDir()
+	tls := makeCerts(t, dir)
+
+	nkey, _ := nkeys.CreateUser()
+	nkeyPub, _ := nkey.PublicKey()
+	nkeySeed, _ := nkey.Seed()
+	nkeyFile := write(t, dir, "user.nk", nkeySeed)
+
+	operator := newOperator(t)
+	userJWT, userSeed := operator.user(t)
+	creds, err := jwt.FormatUserConfig(userJWT, userSeed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	credsFile := write(t, dir, "user.creds", creds)
+
+	tlsServer := func(handshakeFirst bool) func(o *server.Options) {
+		return func(o *server.Options) {
+			cfg, err := server.GenTLSConfig(&server.TLSConfigOpts{
+				CertFile: tls.serverCert, KeyFile: tls.serverKey, CaFile: tls.ca,
+				Verify: true, Map: true, HandshakeFirst: handshakeFirst,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			o.TLSConfig, o.TLSVerify, o.TLSMap, o.TLSHandshakeFirst = cfg, true, true, handshakeFirst
+			o.Users = []*server.User{{Username: "CN=laravel"}}
+		}
+	}
+
+	for _, c := range []struct {
+		name     string
+		server   func(o *server.Options)
+		tls      bool
+		env      map[string]string
+		rejected map[string]string
+	}{{
+		name:     "token",
+		server:   func(o *server.Options) { o.Authorization = "s3cret" },
+		env:      map[string]string{"NATS_TOKEN": "s3cret"},
+		rejected: map[string]string{"NATS_TOKEN": "wrong"},
+	}, {
+		name:     "user and password",
+		server:   func(o *server.Options) { o.Users = []*server.User{{Username: "laravel", Password: "s3cret"}} },
+		env:      map[string]string{"NATS_USER": "laravel", "NATS_PASSWORD": "s3cret"},
+		rejected: map[string]string{"NATS_USER": "laravel", "NATS_PASSWORD": "wrong"},
+	}, {
+		name: "user and password with only the documented permissions",
+		server: func(o *server.Options) {
+			o.Users = []*server.User{{Username: "laravel", Password: "s3cret", Permissions: &server.Permissions{
+				Publish: &server.SubjectPermission{Allow: []string{
+					"laravel.queues.>", "$KV.LARAVEL_QUEUES_LEASES.>", "$JS.ACK.LARAVEL_QUEUES.>",
+					"$JS.API.INFO", "$JS.API.STREAM.*.LARAVEL_QUEUES", "$JS.API.STREAM.*.KV_LARAVEL_QUEUES_LEASES",
+					"$JS.API.STREAM.MSG.GET.LARAVEL_QUEUES", "$JS.API.CONSUMER.*.LARAVEL_QUEUES.>",
+					"$JS.API.CONSUMER.MSG.NEXT.LARAVEL_QUEUES.*",
+					"$JS.API.DIRECT.GET.KV_LARAVEL_QUEUES_LEASES.>",
+				}},
+				Subscribe: &server.SubjectPermission{Allow: []string{"_INBOX.>", "laravel.queues.*.jobs"}},
+			}}}
+		},
+		env:      map[string]string{"NATS_USER": "laravel", "NATS_PASSWORD": "s3cret", "NATS_QUEUE_BLOCK_FOR": "1"},
+		rejected: map[string]string{},
+	}, {
+		name:     "NKey",
+		server:   func(o *server.Options) { o.Nkeys = []*server.NkeyUser{{Nkey: nkeyPub}} },
+		env:      map[string]string{"NATS_NKEY_SEED": nkeyFile},
+		rejected: map[string]string{},
+	}, {
+		name:     "decentralized JWT with a credentials file",
+		server:   operator.configure,
+		env:      map[string]string{"NATS_CREDS": credsFile},
+		rejected: map[string]string{},
+	}, {
+		name:     "decentralized JWT given directly",
+		server:   operator.configure,
+		env:      map[string]string{"NATS_USER_JWT": userJWT, "NATS_USER_SEED": string(userSeed)},
+		rejected: map[string]string{},
+	}, {
+		name:     "TLS client certificate mapped to a user",
+		server:   tlsServer(false),
+		tls:      true,
+		env:      map[string]string{"NATS_TLS_CA": tls.ca, "NATS_TLS_CERT": tls.clientCert, "NATS_TLS_KEY": tls.clientKey},
+		rejected: map[string]string{"NATS_TLS_CA": tls.ca},
+	}, {
+		name:   "TLS handshake first",
+		server: tlsServer(true),
+		tls:    true,
+		env: map[string]string{
+			"NATS_TLS_CA": tls.ca, "NATS_TLS_CERT": tls.clientCert, "NATS_TLS_KEY": tls.clientKey,
+			"NATS_TLS_HANDSHAKE_FIRST": "true",
+		},
+		rejected: map[string]string{"NATS_TLS_CA": tls.ca, "NATS_TLS_CERT": tls.clientCert, "NATS_TLS_KEY": tls.clientKey},
+	}} {
+		t.Run(c.name, func(t *testing.T) {
+			s := runServer(t, c.server)
+			url := s.ClientURL()
+			if c.tls {
+				url = fmt.Sprintf("tls://127.0.0.1:%d", s.Addr().(*net.TCPAddr).Port)
+			}
+			with := func(env map[string]string) map[string]string {
+				all := map[string]string{"NATS_URL": url}
+				for k, v := range env {
+					all[k] = v
+				}
+				return all
+			}
+
+			client := newApp(t, with(c.env))
+			assertWorkerRuns(t, client)
+			if _, _, err := queue.From(client.Context()).Sizes(client.Context(), "nats", ""); err != nil {
+				t.Errorf("Sizes returned %v", err)
+			}
+			if _, err := queue.From(client.Context()).Clear(client.Context(), "nats", ""); err != nil {
+				t.Errorf("Clear returned %v", err)
+			}
+
+			rejected := newApp(t, with(c.rejected))
+			if _, err := queue.Dispatch(rejected.Context(), recordJob{Key: t.Name() + ":rejected"}); err == nil {
+				t.Error("the server took a job without the credentials, want it to refuse the connection")
+			}
+		})
+	}
+}
+
+func TestAnEmbeddedServerNeedsNoNetwork(t *testing.T) {
+	s := runServer(t, func(o *server.Options) { o.DontListen = true })
+	assertWorkerRuns(t, newApp(t, nil, func(cfg *Config) { cfg.Embedded = s }))
+}
+
+func TestIncompleteOrConflictingSettingsStopTheApp(t *testing.T) {
+	seed := write(t, t.TempDir(), "user.nk", []byte("seed"))
+	for _, c := range []struct {
+		cfg  Config
+		want string
+	}{
+		{Config{Token: "t", User: "u", Password: "p"}, "only one way"},
+		{Config{User: "u"}, "both NATS_USER and NATS_PASSWORD"},
+		{Config{UserJWT: "jwt"}, "both NATS_USER_JWT and NATS_USER_SEED"},
+		{Config{TLSCert: seed}, "both NATS_TLS_CERT and NATS_TLS_KEY"},
+		{Config{Credentials: "/missing.creds"}, "NATS_CREDS"},
+	} {
+		if _, err := c.cfg.options(); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("options() for %+v returned %v, want an error about %s", c.cfg, err, c.want)
+		}
+	}
+}
+
+type operator struct {
+	claims   *jwt.OperatorClaims
+	account  nkeys.KeyPair
+	pub, jwt string
+	// system is the system account, which JetStream needs in operator mode.
+	systemPub, systemJWT string
+}
+
+// newOperator makes an operator and an account with JetStream for
+// decentralized JWT authentication.
+func newOperator(t *testing.T) *operator {
+	t.Helper()
+	okp, _ := nkeys.CreateOperator()
+	opub, _ := okp.PublicKey()
+	claims := jwt.NewOperatorClaims(opub)
+	if _, err := claims.Encode(okp); err != nil {
+		t.Fatal(err)
+	}
+	akp, _ := nkeys.CreateAccount()
+	apub, _ := akp.PublicKey()
+	account := jwt.NewAccountClaims(apub)
+	account.Limits.JetStreamLimits = jwt.JetStreamLimits{MemoryStorage: -1, DiskStorage: -1, Streams: -1, Consumer: -1}
+	ajwt, err := account.Encode(okp)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	skp, _ := nkeys.CreateAccount()
+	spub, _ := skp.PublicKey()
+	sjwt, err := jwt.NewAccountClaims(spub).Encode(okp)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return &operator{claims: claims, account: akp, pub: apub, jwt: ajwt, systemPub: spub, systemJWT: sjwt}
+}
+
+func (o *operator) configure(opts *server.Options) {
+	resolver := &server.MemAccResolver{}
+	_ = resolver.Store(o.pub, o.jwt)
+	_ = resolver.Store(o.systemPub, o.systemJWT)
+	opts.SystemAccount = o.systemPub
+	opts.TrustedOperators = []*jwt.OperatorClaims{o.claims}
+	opts.AccountResolver = resolver
+}
+
+// user returns a user JWT that the account signed, and the user's seed.
+func (o *operator) user(t *testing.T) (string, []byte) {
+	t.Helper()
+	ukp, _ := nkeys.CreateUser()
+	upub, _ := ukp.PublicKey()
+	ujwt, err := jwt.NewUserClaims(upub).Encode(o.account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed, _ := ukp.Seed()
+
+	return ujwt, seed
+}
+
+type certs struct{ ca, serverCert, serverKey, clientCert, clientKey string }
+
+// makeCerts writes a CA, a server certificate for 127.0.0.1, and a client
+// certificate for CN=laravel to dir.
+func makeCerts(t *testing.T, dir string) certs {
+	t.Helper()
+	caKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	caTemplate := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "test CA"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca, _ := x509.ParseCertificate(caDER)
+	issue := func(name string, serial int64, usage x509.ExtKeyUsage, ips []net.IP) (string, string) {
+		key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		der, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+			SerialNumber: big.NewInt(serial), Subject: pkix.Name{CommonName: name},
+			NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+			ExtKeyUsage: []x509.ExtKeyUsage{usage}, IPAddresses: ips,
+		}, ca, &key.PublicKey, caKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keyDER, _ := x509.MarshalECPrivateKey(key)
+
+		return write(t, dir, name+".pem", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})),
+			write(t, dir, name+"-key.pem", pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}))
+	}
+	c := certs{ca: write(t, dir, "ca.pem", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}))}
+	c.serverCert, c.serverKey = issue("server", 2, x509.ExtKeyUsageServerAuth, []net.IP{net.ParseIP("127.0.0.1")})
+	c.clientCert, c.clientKey = issue("laravel", 3, x509.ExtKeyUsageClientAuth, nil)
+
+	return c
+}
+
+func write(t *testing.T, dir, name string, data []byte) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	return path
+}
