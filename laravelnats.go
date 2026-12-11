@@ -126,15 +126,19 @@ func (p *Package) Register(app *laravel.Registrar) error {
 	}
 	url := cfg.URL
 	shared := cfg.URL == "" && cfg.Embedded == nil
+	var e *embedded
 	if shared {
 		if cfg.authenticates() {
 			return errors.New("laravelnats: the embedded NATS server takes no credentials or TLS: set NATS_URL to use them")
 		}
-		e := &embedded{dir: cfg.EmbeddedDir, port: cfg.EmbeddedPort}
+		e = &embedded{dir: cfg.EmbeddedDir, port: cfg.EmbeddedPort}
 		url = e.url()
 		options = append(options, nats.SetCustomDialer(e))
 	}
 	d := Connect(url, cfg.Driver, options...)
+	if shared {
+		d.shared = e
+	}
 	d.embedded = shared || cfg.Embedded != nil
 	d.production = app.Config().App.Env == config.Production
 	app.QueueConnection("nats", queue.Connection{Driver: d, Queue: cfg.Queue})
