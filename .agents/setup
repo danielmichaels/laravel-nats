@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+step() {
+  local name=$1
+  shift
+  local start=$SECONDS
+  echo "==> $name"
+  "$@"
+  echo "<== $name ($((SECONDS - start))s)"
+}
+
+go_version="go$(awk '$1 == "go" { print $2; exit }' go.mod)"
+
+install_go() {
+  if [ "$(/usr/local/go/bin/go env GOVERSION 2>/dev/null || true)" = "$go_version" ]; then
+    echo "$go_version is already installed"
+  else
+    local arch
+    case "$(uname -m)" in
+      x86_64) arch=amd64 ;;
+      aarch64 | arm64) arch=arm64 ;;
+      *) echo "unsupported architecture: $(uname -m)" >&2; return 1 ;;
+    esac
+    sudo rm -rf /usr/local/go
+    curl -fsSL --compressed "https://go.dev/dl/${go_version}.linux-${arch}.tar.gz" | sudo tar -C /usr/local -xz
+  fi
+  sudo ln -sf /usr/local/go/bin/go /usr/local/go/bin/gofmt /usr/local/bin/
+}
+
+step "install $go_version" install_go
+step "download modules" go mod download
+step "build tests with the race detector" go test -race -count=1 -run '^$' ./...
