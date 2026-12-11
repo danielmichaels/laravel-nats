@@ -62,12 +62,61 @@ Set one of these. The app refuses to start if you set two, set half of a pair, o
 
 `NATS_TLS_CA` sets the CA that verifies the servers, and `NATS_TLS_HANDSHAKE_FIRST=true` matches servers with `handshake_first`. You can combine TLS with any of the models above. For an auth callout, or a JWT signed by a callback, add your own `nats.Option` values to `Config.NATSOptions`.
 
-A user with the default stream and subject needs these permissions, and no more:
+### Permissions
 
-- Publish: `laravel.queues.>`, `$KV.LARAVEL_QUEUES_LEASES.>`, `$JS.ACK.LARAVEL_QUEUES.>`, `$JS.API.INFO`, `$JS.API.STREAM.*.LARAVEL_QUEUES`, `$JS.API.STREAM.*.KV_LARAVEL_QUEUES_LEASES`, `$JS.API.STREAM.MSG.GET.LARAVEL_QUEUES`, `$JS.API.CONSUMER.*.LARAVEL_QUEUES.>`, `$JS.API.CONSUMER.MSG.NEXT.LARAVEL_QUEUES.*`, `$JS.API.DIRECT.GET.KV_LARAVEL_QUEUES_LEASES.>`
-- Subscribe: `_INBOX.>`, plus `laravel.queues.*.jobs` when `NATS_QUEUE_BLOCK_FOR` is set
+The app's NATS user needs these permissions and no more. They assume the default stream `LARAVEL_QUEUES` and subject `laravel.queues`. If you change either, replace it in each line.
 
-Anyone who can publish to `laravel.queues.>` can queue a job that your workers run, so grant that only to your application.
+| Permission | Why |
+| --- | --- |
+| Publish `laravel.queues.>` | Push jobs |
+| Publish `$JS.ACK.LARAVEL_QUEUES.>` | Delete, release, and renew jobs |
+| Publish `$KV.LARAVEL_QUEUES_LEASES.>`, `$JS.API.DIRECT.GET.KV_LARAVEL_QUEUES_LEASES.>` | Write and read lease records |
+| Publish `$JS.API.INFO`, `$JS.API.STREAM.*.LARAVEL_QUEUES`, `$JS.API.STREAM.*.KV_LARAVEL_QUEUES_LEASES`, `$JS.API.STREAM.MSG.GET.LARAVEL_QUEUES` | Set up the stream and bucket, clear queues, and read sizes |
+| Publish `$JS.API.CONSUMER.*.LARAVEL_QUEUES.>`, `$JS.API.CONSUMER.MSG.NEXT.LARAVEL_QUEUES.*` | Create consumers and reserve jobs |
+| Subscribe `_INBOX.>` | Receive replies |
+| Subscribe `laravel.queues.*.jobs` | Wake up on new jobs. Only needed with `NATS_QUEUE_BLOCK_FOR` |
+
+**Anyone who can publish to `laravel.queues.>` can queue a job that your workers run**, so grant it only to your application.
+
+In a server config file:
+
+```conf copy Copy Server Config
+authorization {
+  users = [
+    {
+      user: laravel
+      password: $LARAVEL_NATS_PASSWORD
+      permissions: {
+        publish: {
+          allow: [
+            "laravel.queues.>"
+            "$JS.ACK.LARAVEL_QUEUES.>"
+            "$KV.LARAVEL_QUEUES_LEASES.>"
+            "$JS.API.DIRECT.GET.KV_LARAVEL_QUEUES_LEASES.>"
+            "$JS.API.INFO"
+            "$JS.API.STREAM.*.LARAVEL_QUEUES"
+            "$JS.API.STREAM.*.KV_LARAVEL_QUEUES_LEASES"
+            "$JS.API.STREAM.MSG.GET.LARAVEL_QUEUES"
+            "$JS.API.CONSUMER.*.LARAVEL_QUEUES.>"
+            "$JS.API.CONSUMER.MSG.NEXT.LARAVEL_QUEUES.*"
+          ]
+        }
+        subscribe: {
+          allow: ["_INBOX.>", "laravel.queues.*.jobs"]
+        }
+      }
+    }
+  ]
+}
+```
+
+For a decentralized JWT user, with `nsc`:
+
+```shell copy Copy nsc Command
+nsc edit user --name laravel \
+  --allow-pub 'laravel.queues.>,$JS.ACK.LARAVEL_QUEUES.>,$KV.LARAVEL_QUEUES_LEASES.>,$JS.API.DIRECT.GET.KV_LARAVEL_QUEUES_LEASES.>,$JS.API.INFO,$JS.API.STREAM.*.LARAVEL_QUEUES,$JS.API.STREAM.*.KV_LARAVEL_QUEUES_LEASES,$JS.API.STREAM.MSG.GET.LARAVEL_QUEUES,$JS.API.CONSUMER.*.LARAVEL_QUEUES.>,$JS.API.CONSUMER.MSG.NEXT.LARAVEL_QUEUES.*' \
+  --allow-sub '_INBOX.>,laravel.queues.*.jobs'
+```
 
 ## How it maps to JetStream
 
