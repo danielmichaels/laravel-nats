@@ -142,6 +142,7 @@ nsc edit user --name laravel \
 - `Reserve` fetches from each queue in the order given, so the first queue with a job wins.
 - `Delete` sends `+ACK` and `Release` sends `-NAK` with a delay. `Renew` sends `+WPI`. `Attempts` is the server's delivery count.
 - A delayed `Push` publishes a message schedule (`Nats-Schedule: @at …`). The server publishes it to the queue when it comes due. The job is never delivered early, and its first run is attempt 1.
+- A job dispatched with `queue.DeduplicationID(id)` is published with `Nats-Msg-Id: <prefix>.q.jobs id`, so each queue has its own IDs. The stream drops a job whose ID it stored in the last 5 minutes, the same window as SQS. This holds for delayed jobs too, and the server removes the ID when a delayed job comes due, so the due job isn't dropped.
 - A key-value bucket records which delivery holds each job. The server accepts an ack from any delivery of a message, including a stale one. The bucket lets a lapsed worker's `Renew`, `Delete`, and `Release` return false.
 - `Clear` purges the queue's job and schedule subjects and returns the purged count.
 

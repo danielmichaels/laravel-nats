@@ -29,6 +29,10 @@ const bulkJobs = 1000
 // as a replicated consumer has while it is created or loses a node.
 const electionWait = 5 * time.Second
 
+// duplicateWindow is how long the stream remembers a job's deduplication ID.
+// It matches the five minutes of SQS that queue.DeduplicationID promises.
+const duplicateWindow = 5 * time.Minute
+
 // requestTimeout bounds a request to the server when ctx has no deadline.
 const requestTimeout = 5 * time.Second
 
@@ -167,6 +171,7 @@ func (d *Driver) ready(ctx context.Context) (*backend, error) {
 		Retention:         jetstream.WorkQueuePolicy,
 		Storage:           jetstream.FileStorage,
 		Replicas:          max(replicas, d.options.Replicas),
+		Duplicates:        duplicateWindow,
 		AllowRollup:       true,
 		AllowMsgSchedules: true,
 	})
@@ -250,17 +255,33 @@ func (d *Driver) Push(ctx context.Context, name string, payload []byte, delay ti
 		return err
 	}
 	if delay <= 0 {
-		_, err = b.js.Publish(ctx, d.jobs(name), payload)
+		_, err = b.js.PublishMsg(ctx, d.jobMessage(name, d.jobs(name), payload))
 		return err
 	}
 
-	msg := nats.NewMsg(d.delayed(name) + "." + nuid.Next())
-	msg.Data = payload
+	msg := d.jobMessage(name, d.delayed(name)+"."+nuid.Next(), payload)
 	msg.Header.Set("Nats-Schedule", "@at "+time.Now().Add(delay).UTC().Format(time.RFC3339Nano))
 	msg.Header.Set("Nats-Schedule-Target", d.jobs(name))
 	_, err = b.js.PublishMsg(ctx, msg)
 
 	return err
+}
+
+// jobMessage returns the message that publishes payload, a job on queue, to
+// subject. It gives the job's deduplication ID to the stream, scoped to the
+// queue because one stream holds every queue. The server removes the ID
+// from a delayed job when the job comes due.
+func (d *Driver) jobMessage(queue, subject string, payload []byte) *nats.Msg {
+	msg := nats.NewMsg(subject)
+	msg.Data = payload
+	var p struct {
+		DeduplicationID string `json:"deduplication_id"`
+	}
+	if json.Unmarshal(payload, &p) == nil && p.DeduplicationID != "" {
+		msg.Header.Set(jetstream.MsgIDHeader, d.jobs(queue)+" "+p.DeduplicationID)
+	}
+
+	return msg
 }
 
 // PushBulk publishes payloads to queue in order so they are immediately
@@ -273,7 +294,7 @@ func (d *Driver) PushBulk(ctx context.Context, name string, payloads [][]byte) e
 	for chunk := range slices.Chunk(payloads, bulkJobs) {
 		acks := make([]jetstream.PubAckFuture, 0, len(chunk))
 		for _, payload := range chunk {
-			ack, err := b.js.PublishAsync(d.jobs(name), payload)
+			ack, err := b.js.PublishMsgAsync(d.jobMessage(name, d.jobs(name), payload))
 			if err != nil {
 				return err
 			}
