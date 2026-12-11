@@ -3,7 +3,7 @@ module github.com/danielmichaels/laravel-nats/examples/basic
 go 1.27.5
 
 require (
-	github.com/danielmichaels/laravel-nats v0.0.0
+	github.com/danielmichaels/laravel-nats v0.2.0
 	go.laravel.com v0.3.0
 )
 
@@ -49,5 +49,3 @@ require (
 	google.golang.org/grpc v1.83.2 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 )
-
-replace github.com/danielmichaels/laravel-nats => ../..
