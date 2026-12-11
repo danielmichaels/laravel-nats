@@ -69,6 +69,11 @@ type Driver struct {
 	// production reports whether the application runs in production, where
 	// an embedded server gets a warning.
 	production bool
+	// ownsConn reports whether the driver made its connection and so closes
+	// it.
+	ownsConn bool
+	// shared is the embedded server that the application's processes share.
+	shared *embedded
 
 	mu      sync.Mutex
 	nc      *nats.Conn
@@ -98,7 +103,25 @@ func New(nc *nats.Conn, options Options) *Driver {
 func Connect(url string, options Options, natsOptions ...nats.Option) *Driver {
 	natsOptions = append([]nats.Option{nats.MaxReconnects(-1)}, natsOptions...)
 
-	return newDriver(func() (*nats.Conn, error) { return nats.Connect(url, natsOptions...) }, options)
+	d := newDriver(func() (*nats.Conn, error) { return nats.Connect(url, natsOptions...) }, options)
+	d.ownsConn = true
+
+	return d
+}
+
+// Close closes the connection that [Connect] made, and stops the shared
+// embedded server if this process runs it.
+func (d *Driver) Close() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.nc != nil && d.ownsConn {
+		d.nc.Close()
+	}
+	if d.shared != nil {
+		d.shared.stop()
+	}
+
+	return nil
 }
 
 func newDriver(connect func() (*nats.Conn, error), options Options) *Driver {
