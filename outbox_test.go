@@ -205,3 +205,35 @@ func testRelaysAtOnce(t *testing.T, databaseURL string) {
 		t.Errorf("got %d different messages, want %d", len(seen), total)
 	}
 }
+
+// A row that can never publish doesn't hold back the rows behind it.
+func TestTheRelayMovesPastARowThatCantPublish(t *testing.T) {
+	s := runServer(t)
+	client := outboxApp(t, s.ClientURL(), "sqlite::memory:", laraveltest.RefreshDatabase)
+	ctx := client.Context()
+	got := subscribe(t, s, "orders.created")
+	if err := db.Table(outboxTable).Insert(ctx,
+		db.Values{"subject": "orders bad", "msg_id": "bad", "data": "{}", "created_at": time.Now()},
+		db.Values{"subject": "orders.created", "msg_id": "good", "data": "{}", "created_at": time.Now()},
+	); err != nil {
+		t.Fatal(err)
+	}
+	client.Travel(outboxGrace + time.Second)
+
+	_ = client.Tick("laravelnats:outbox")
+	select {
+	case msg := <-got:
+		if id := msg.Header.Get(nats.MsgIdHdr); id != "good" {
+			t.Errorf("got the message %s, want good", id)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the row behind the bad one wasn't published")
+	}
+	if n, err := db.Table(outboxTable).Count(ctx); err != nil || n != 0 {
+		t.Errorf("the outbox has %d rows (%v), want 0, because a bad subject can never publish", n, err)
+	}
+	err := db.Transaction(ctx, func(ctx context.Context) error { return Publish(ctx, "orders bad", order{N: 1}) })
+	if !errors.Is(err, nats.ErrBadSubject) {
+		t.Errorf("a publish to a bad subject in a transaction returned %v, want nats.ErrBadSubject", err)
+	}
+}

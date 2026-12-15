@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
@@ -131,6 +132,9 @@ func (c *conn) publish(ctx context.Context, subject, id string, v any, durable b
 // send publishes data to subject: to the stream that stores subject when
 // durable is set, and with a core publish otherwise.
 func (c *conn) send(ctx context.Context, subject, id string, data []byte, durable bool) error {
+	if err := checkSubject(subject); err != nil {
+		return err
+	}
 	nc, err := c.get()
 	if err != nil {
 		return err
@@ -180,4 +184,14 @@ func (c *conn) publishDurable(ctx context.Context, nc *nats.Conn, msg *nats.Msg)
 	}
 
 	return err
+}
+
+// checkSubject returns an error that wraps nats.ErrBadSubject when no
+// message can be published to subject.
+func checkSubject(subject string) error {
+	if !server.IsValidPublishSubject(subject) {
+		return fmt.Errorf("laravelnats: publish to %q: %w", subject, nats.ErrBadSubject)
+	}
+
+	return nil
 }

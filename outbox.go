@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 	"github.com/nats-io/nuid"
 
 	laravel "go.laravel.com"
@@ -57,6 +58,9 @@ type outboxRow struct {
 // one, so a stream drops the copy that a repeated publish sends. The row
 // keeps durable, so the relay publishes it the way it was asked.
 func (c *conn) store(ctx context.Context, subject, id string, data []byte, durable bool) error {
+	if err := checkSubject(subject); err != nil {
+		return err
+	}
 	if id == "" {
 		id = nuid.Next()
 	}
@@ -82,7 +86,8 @@ func (c *conn) store(ctx context.Context, subject, id string, data []byte, durab
 }
 
 // flush publishes row and deletes it. A row that is larger than the
-// server allows can never publish, so flush reports it and deletes it.
+// server allows, or has a subject that no message can have, can never
+// publish, so flush reports it and deletes it.
 func (c *conn) flush(ctx context.Context, row outboxRow) error {
 	err := c.send(ctx, row.Subject, row.MsgID, []byte(row.Data), row.Durable)
 	if err == nil && !row.Durable {
@@ -91,8 +96,8 @@ func (c *conn) flush(ctx context.Context, row outboxRow) error {
 		nc, _ := c.get()
 		err = nc.Flush()
 	}
-	if errors.Is(err, nats.ErrMaxPayload) {
-		laravel.Report(ctx, fmt.Errorf("laravelnats: drop the outbox message %d to %s, which is larger than the server allows: %w", row.ID, row.Subject, err))
+	if errors.Is(err, nats.ErrMaxPayload) || errors.Is(err, nats.ErrBadSubject) {
+		laravel.Report(ctx, fmt.Errorf("laravelnats: drop the outbox message %d to %s, which can never publish: %w", row.ID, row.Subject, err))
 	} else if err != nil {
 		return err
 	}
@@ -106,11 +111,11 @@ func (c *conn) flush(ctx context.Context, row outboxRow) error {
 // relay publishes the rows that are older than outboxGrace, such as the
 // rows of a process that crashed between the commit and the publish. It
 // locks the rows it takes, so processes that relay at once take different
-// rows. It stops at the first row that fails, because the rows behind it
-// would most likely fail the same way, and keeps the deletes of the rows it
-// published.
+// rows. A row that fails stays for the next run, and the relay goes on to
+// the rows behind it, unless NATS can't take messages now. It keeps the
+// deletes of the rows it published.
 func (c *conn) relay(ctx context.Context) error {
-	var failed error
+	var failed []error
 	err := db.Transaction(ctx, func(ctx context.Context) error {
 		rows, err := db.Table(outboxTable).
 			Select("id", "subject", "msg_id", "data", "durable").
@@ -124,14 +129,25 @@ func (c *conn) relay(ctx context.Context) error {
 		}
 		for _, row := range rows {
 			if err := c.flush(ctx, row); err != nil {
-				failed = fmt.Errorf("laravelnats: publish the outbox message %d to %s: %w", row.ID, row.Subject, err)
-				break
+				failed = append(failed, fmt.Errorf("laravelnats: publish the outbox message %d to %s: %w", row.ID, row.Subject, err))
+				if unreachable(err) {
+					break
+				}
 			}
 		}
 		return nil
 	})
 
-	return errors.Join(err, failed)
+	return errors.Join(append(failed, err)...)
+}
+
+// unreachable reports whether err means that NATS, or the stream that
+// stores a subject, can't take messages now, so the rows behind the one
+// that failed would fail the same way.
+func unreachable(err error) bool {
+	return errors.Is(err, nats.ErrNoServers) || errors.Is(err, nats.ErrConnectionClosed) ||
+		errors.Is(err, nats.ErrTimeout) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, jetstream.ErrNoStreamResponse)
 }
 
 // outboxTick runs the relay in each process that runs ticks.
