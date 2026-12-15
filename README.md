@@ -103,7 +103,7 @@ err := event.Dispatch(ctx, OrderCreated{OrderID: 42})
 
 The message is the event's JSON, `{"order_id":42}`, with no Laravel envelope, so any NATS client can read it. An event dispatched in a database transaction publishes after the commit, and a rollback discards it. The publish doesn't need the queue, so it works with any `QUEUE_CONNECTION`.
 
-When a JetStream stream stores the subject, the dispatch waits for the stream to acknowledge the message. Give the event a `PublishID() string` method, and the stream drops copies with the same ID. When no stream stores the subject, clients that aren't connected miss the message. The package checks each subject for a stream once per process. A stream created later still stores the messages, but the process doesn't wait for acknowledgements until it restarts.
+When a JetStream stream stores the subject, the dispatch waits for the stream to acknowledge the message. Give the event a `PublishID() string` method, and the stream drops copies with the same ID. When no stream stores the subject, clients that aren't connected miss the message. The package remembers which subjects a stream stores. When a publish to the stream fails, such as after the stream is deleted, the next publish looks again. A subject without a stream is checked again after a minute, so a stream created later, or JetStream that was still starting, is found then.
 
 A failed publish fails the dispatch, and the event's later listeners don't run. To publish a message that isn't an event, call `laravelnats.Publish(ctx, "audit.login", v)`.
 
@@ -439,7 +439,7 @@ JetStream, which `Durable` and a publish to a stored subject use, stores message
 - **A retried message comes after the messages behind it**, so durable subscriptions don't keep order through failures.
 - **A stored publish waits for the stream's acknowledgement**, so it is slower than a core publish, and a dispatch fails when the stream is unavailable.
 - **A durable subscription goes to one process of each app.** It can't fan out to every process, and it can't serve requests.
-- **The package checks each subject for a stream once per process.** A stream created later stores the messages, but publishers don't wait for its acknowledgement until they restart.
+- **The package checks a subject without a stream again only after a minute.** A stream created in that minute stores the messages, but publishers don't wait for its acknowledgement until the check.
 
 These limits come from the package:
 

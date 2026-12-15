@@ -23,7 +23,7 @@ type conn struct {
 	// muted makes publishing do nothing, as it does in the application's
 	// tests.
 	muted bool
-	// streams maps each subject published to whether a stream stores it.
+	// streams maps each subject published to a streamCheck.
 	streams sync.Map
 	// events is the stream that keeps the subjects of NATS_EVENTS_SUBJECTS.
 	// It has no subjects when the application lists none.

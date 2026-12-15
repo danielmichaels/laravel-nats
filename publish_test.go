@@ -110,3 +110,44 @@ func TestTestsDontPublishUnlessTheyAsk(t *testing.T) {
 		t.Errorf("the server has %d connections, want none from a test that didn't ask to publish", n)
 	}
 }
+
+// After the stream that stores a subject is deleted, one publish fails, and
+// the next goes out without the stream.
+func TestPublishingWorksAgainAfterTheStreamIsDeleted(t *testing.T) {
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests)
+	nc, err := nats.Connect(s.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	js, err := jetstream.New(nc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := js.CreateStream(t.Context(), jetstream.StreamConfig{Name: "ORDERS", Subjects: []string{"orders.>"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := event.Dispatch(client.Context(), orderCreated{OrderID: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := js.DeleteStream(t.Context(), "ORDERS"); err != nil {
+		t.Fatal(err)
+	}
+	got := subscribe(t, s, "orders.created")
+
+	_ = event.Dispatch(client.Context(), orderCreated{OrderID: 2})
+	if err := event.Dispatch(client.Context(), orderCreated{OrderID: 3}); err != nil {
+		t.Fatalf("the second publish after the stream was deleted failed: %v", err)
+	}
+	for {
+		select {
+		case msg := <-got:
+			if msg.Header.Get(nats.MsgIdHdr) == "order-created-3" {
+				return
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("didn't get order-created-3")
+		}
+	}
+}

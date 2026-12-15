@@ -5,6 +5,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
@@ -92,19 +93,35 @@ func (c *conn) publish(ctx context.Context, subject, id string, v any) error {
 		return err
 	}
 	if _, err := js.PublishMsg(ctx, msg); err != nil {
+		// The stream may be gone or no longer store subject, so the next
+		// publish looks for it again.
+		c.streams.Delete(subject)
 		return fmt.Errorf("laravelnats: publish to %s: %w", subject, err)
 	}
 
 	return nil
 }
 
-// stored reports whether a JetStream stream stores subject. It remembers
-// the answer for each subject, so a stream created later doesn't make the
-// process wait for acknowledgements, though the stream still stores the
-// messages.
+// streamCheck is what stored found for a subject.
+type streamCheck struct {
+	stored bool
+	// at is when stored looked.
+	at time.Time
+}
+
+// streamRecheck is how long stored trusts that no stream stores a subject.
+// A stream created later, or JetStream that was starting, is found after
+// it.
+const streamRecheck = time.Minute
+
+// stored reports whether a JetStream stream stores subject. It remembers a
+// stream until a publish to it fails, and the lack of one for
+// streamRecheck.
 func (c *conn) stored(ctx context.Context, nc *nats.Conn, subject string) (bool, error) {
-	if stored, ok := c.streams.Load(subject); ok {
-		return stored.(bool), nil
+	if found, ok := c.streams.Load(subject); ok {
+		if check := found.(streamCheck); check.stored || time.Since(check.at) < streamRecheck {
+			return check.stored, nil
+		}
 	}
 	js, err := jetstream.New(nc)
 	if err != nil {
@@ -114,12 +131,12 @@ func (c *conn) stored(ctx context.Context, nc *nats.Conn, subject string) (bool,
 	switch {
 	case err == nil:
 	case errors.Is(err, jetstream.ErrStreamNotFound), errors.Is(err, jetstream.ErrJetStreamNotEnabled), errors.Is(err, nats.ErrNoResponders):
-		c.streams.Store(subject, false)
+		c.streams.Store(subject, streamCheck{at: time.Now()})
 		return false, nil
 	default:
 		return false, fmt.Errorf("laravelnats: find the stream that stores %s: %w", subject, err)
 	}
-	c.streams.Store(subject, true)
+	c.streams.Store(subject, streamCheck{stored: true, at: time.Now()})
 
 	return true, nil
 }
