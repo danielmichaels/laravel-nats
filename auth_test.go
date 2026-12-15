@@ -339,7 +339,7 @@ func TestEventsWorkWithOnlyTheDocumentedPermissions(t *testing.T) {
 		Subscribe("payments.received", func(context.Context, order) error { shared.Add(1); return nil }).Durable("payments"),
 		Subscribe("payments.received", func(context.Context, order) error { fanout.Add(1); return nil }).Durable("audit").Fanout())
 
-	if err := Publish(client.Context(), "payments.received", order{N: 1}); err != nil {
+	if err := PublishDurable(client.Context(), "payments.received", order{N: 1}); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, func() bool { return shared.Load() == 1 && fanout.Load() == 1 })

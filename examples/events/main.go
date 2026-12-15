@@ -35,8 +35,8 @@ import (
 )
 
 // OrderCreated publishes to orders.created when the app dispatches it.
-// No stream stores the subject, so it is a core publish. PublishID would
-// deduplicate it if a stream stored it.
+// PublishOn makes it a core publish, so a service that isn't connected
+// misses it. PublishID lets a stream that stores the subject drop copies.
 type OrderCreated struct {
 	OrderID int64 `json:"order_id"`
 }

@@ -25,8 +25,6 @@ type conn struct {
 	// muted makes publishing do nothing, as it does in the application's
 	// tests.
 	muted bool
-	// streams maps each subject published to a streamCheck.
-	streams sync.Map
 	// events is the stream that keeps the subjects of NATS_EVENTS_SUBJECTS.
 	// It has no subjects when the application lists none.
 	events jetstream.StreamConfig
@@ -56,8 +54,9 @@ func (c *conn) get() (*nats.Conn, error) {
 	return c.nc, nil
 }
 
-// eventStream creates or updates the events stream the first time it is
-// called, when the application lists subjects for it.
+// eventStream creates or updates the events stream, when the application
+// lists subjects for it. It does nothing after it succeeds, until
+// publishDurable finds the stream gone.
 func (c *conn) eventStream(ctx context.Context, nc *nats.Conn) error {
 	if len(c.events.Subjects) == 0 {
 		return nil

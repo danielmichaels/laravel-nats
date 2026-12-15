@@ -107,7 +107,8 @@ func Event[T any](subject string) Subscription {
 	})
 	var zero T
 	if t := reflect.TypeFor[T](); t.Kind() == reflect.Pointer {
-		// A nil pointer can't call a PublishOn with a value receiver.
+		// A nil pointer can't call a PublishOn or PublishDurableOn with a
+		// value receiver.
 		zero = reflect.New(t.Elem()).Interface().(T)
 	}
 	s.loops = loops(zero, subject)
@@ -117,9 +118,15 @@ func Event[T any](subject string) Subscription {
 
 // loops reports whether e publishes to a subject that matches subject.
 func loops(e any, subject string) bool {
-	p, ok := e.(Publishable)
+	var on string
+	switch p := e.(type) {
+	case Publishable:
+		on = p.PublishOn()
+	case DurablePublishable:
+		on = p.PublishDurableOn()
+	}
 
-	return ok && p.PublishOn() != "" && server.SubjectsCollide(p.PublishOn(), subject)
+	return on != "" && server.SubjectsCollide(on, subject)
 }
 
 // Durable returns a copy of s that reads the messages from the JetStream
