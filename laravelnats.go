@@ -1,10 +1,14 @@
 // Package laravelnats adds a NATS JetStream queue connection named nats to
 // a Laravel application, and publishes the application's [Publishable]
-// and [DurablePublishable] events to NATS. Install it in bootstrap/app.go:
+// and [DurablePublishable] events to NATS. It also adds a cache store named
+// nats that keeps cached values and locks in a JetStream key-value bucket.
+// Install it in bootstrap/app.go:
 //
 //	Packages: []laravel.Package{laravelnats.Install()},
 //
-// and select the queue with QUEUE_CONNECTION=nats.
+// and select the queue with QUEUE_CONNECTION=nats and the cache with
+// CACHE_STORE=nats. It needs nats-server 2.14 or later, and doesn't check
+// the server's version, so features fail on older servers.
 package laravelnats
 
 import (
@@ -12,6 +16,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -87,6 +92,11 @@ type Config struct {
 	// sets it as a duration, such as 72h or 30d, and it defaults to 7 days.
 	EventsMaxAge time.Duration
 
+	// CacheBucket is the key-value bucket of the nats cache store.
+	// NATS_CACHE_BUCKET sets it, and it defaults to LARAVEL_CACHE. It has
+	// the replicas of Driver.Replicas.
+	CacheBucket string
+
 	// PublishInTests publishes events and messages from Publish when the
 	// application runs its tests, where publishing otherwise does nothing.
 	PublishInTests bool
@@ -106,6 +116,9 @@ type Config struct {
 	NATSOptions []nats.Option
 }
 
+// bucketName matches the names that a key-value bucket may have.
+var bucketName = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
+
 // Package installs the nats queue connection.
 type Package struct {
 	configure []func(cfg *Config)
@@ -117,9 +130,9 @@ func Install(configure ...func(cfg *Config)) *Package {
 	return &Package{configure: configure}
 }
 
-// Register adds the nats queue connection. It checks the settings but
-// doesn't connect: the driver connects when the application first uses
-// the queue.
+// Register adds the nats queue connection and cache store. It checks the
+// settings but doesn't connect: each connects when the application first
+// uses it.
 func (p *Package) Register(app *laravel.Registrar) error {
 	env := app.Env()
 	cfg := Config{
@@ -142,6 +155,7 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		EventsStream:   env.String("NATS_EVENTS_STREAM", "LARAVEL_EVENTS"),
 		EventsMaxAge:   env.Value("NATS_EVENTS_MAX_AGE", 7*24*time.Hour, parseAge),
 		Outbox:         env.Bool("NATS_OUTBOX", false),
+		CacheBucket:    env.String("NATS_CACHE_BUCKET", "LARAVEL_CACHE"),
 		Driver: Options{
 			Stream:   env.String("NATS_QUEUE_STREAM", "LARAVEL_QUEUES"),
 			Subject:  env.String("NATS_QUEUE_SUBJECT", "laravel.queues"),
@@ -153,6 +167,9 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		change(&cfg)
 	}
 
+	if !bucketName.MatchString(cfg.CacheBucket) {
+		return fmt.Errorf("laravelnats: NATS_CACHE_BUCKET is %q: use letters, digits, - and _", cfg.CacheBucket)
+	}
 	options, err := cfg.options()
 	if err != nil {
 		return err
@@ -189,6 +206,7 @@ func (p *Package) Register(app *laravel.Registrar) error {
 	d.embedded = shared || cfg.Embedded != nil
 	d.production = app.Config().App.Env == config.Production
 	app.QueueConnection("nats", queue.Connection{Driver: d, Queue: cfg.Queue})
+	app.CacheStore("nats", newCacheStore(c, cfg.CacheBucket, cfg.Driver.Replicas))
 	app.Services(c)
 	if cfg.Outbox {
 		app.Listeners(laravel.ListenAtDispatch(c.publishEvent), laravel.ListenAtDispatch(c.publishDurableEvent))

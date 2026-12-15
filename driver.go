@@ -89,7 +89,7 @@ type backend struct {
 
 // New returns a [*Driver] that uses nc. The caller remains responsible for
 // closing nc. The driver creates or updates its stream, bucket, and
-// consumers on first use, and needs nats-server 2.12 or later.
+// consumers on first use, and needs nats-server 2.14 or later.
 func New(nc *nats.Conn, options Options) *Driver {
 	return newDriver(&conn{connect: func() (*nats.Conn, error) { return nc, nil }}, options)
 }
@@ -165,7 +165,7 @@ func (d *Driver) ready(ctx context.Context) (*backend, error) {
 		return nil, fmt.Errorf("laravelnats: create the stream %s: %w", d.options.Stream, err)
 	}
 	if !stream.CachedInfo().Config.AllowMsgSchedules {
-		return nil, fmt.Errorf("laravelnats: the server didn't enable message schedules on the stream %s, which delayed jobs need: use nats-server 2.12 or later", d.options.Stream)
+		return nil, fmt.Errorf("laravelnats: the server didn't enable message schedules on the stream %s, which delayed jobs need: use nats-server 2.14 or later", d.options.Stream)
 	}
 	replicas, err = replicasOf(ctx, js, "KV_"+d.options.Stream+"_LEASES")
 	if err != nil {
