@@ -14,15 +14,32 @@ import (
 
 	laravel "go.laravel.com"
 	"go.laravel.com/db"
+	"go.laravel.com/db/mysql"
 	"go.laravel.com/db/postgres"
 	"go.laravel.com/db/sqlite"
 	"go.laravel.com/event"
 	"go.laravel.com/laraveltest"
 )
 
-// postgresURL is the PostgreSQL database that the outbox tests use as well
-// as SQLite, from LARAVEL_NATS_TEST_POSTGRES_URL.
-var postgresURL = os.Getenv("LARAVEL_NATS_TEST_POSTGRES_URL")
+// servers are the database servers that the outbox tests use as well as
+// SQLite. A test skips a server whose variable isn't set.
+var servers = []struct{ name, variable string }{
+	{"postgres", "LARAVEL_NATS_TEST_POSTGRES_URL"},
+	{"mysql", "LARAVEL_NATS_TEST_MYSQL_URL"},
+}
+
+// eachServer runs test once for each database server in servers.
+func eachServer(t *testing.T, test func(t *testing.T, databaseURL string)) {
+	for _, server := range servers {
+		t.Run(server.name, func(t *testing.T) {
+			databaseURL := os.Getenv(server.variable)
+			if databaseURL == "" {
+				t.Skip(server.variable + " isn't set")
+			}
+			test(t, databaseURL)
+		})
+	}
+}
 
 // outboxApp returns an application with the outbox on, that connects to
 // NATS at natsURL and to the database at databaseURL.
@@ -31,7 +48,7 @@ func outboxApp(t *testing.T, natsURL, databaseURL string, options ...laraveltest
 
 	return laraveltest.New(t, laravel.Options{
 		Packages: []laravel.Package{Install(publishInTests)},
-		Drivers:  []db.Driver{sqlite.Driver, postgres.Driver},
+		Drivers:  []db.Driver{sqlite.Driver, postgres.Driver, mysql.Driver},
 	}, append([]laraveltest.Option{laraveltest.Env(map[string]string{
 		"NATS_URL":     natsURL,
 		"NATS_OUTBOX":  "true",
@@ -42,14 +59,8 @@ func outboxApp(t *testing.T, natsURL, databaseURL string, options ...laraveltest
 // A committed event reaches NATS even when NATS is down at the commit, and
 // a rolled back one never does.
 func TestTheOutboxPublishesCommittedEventsOnly(t *testing.T) {
-	for name, databaseURL := range map[string]string{"sqlite": "sqlite::memory:", "postgres": postgresURL} {
-		t.Run(name, func(t *testing.T) {
-			if databaseURL == "" {
-				t.Skip("LARAVEL_NATS_TEST_POSTGRES_URL isn't set")
-			}
-			testCommittedEventsOnly(t, databaseURL)
-		})
-	}
+	t.Run("sqlite", func(t *testing.T) { testCommittedEventsOnly(t, "sqlite::memory:") })
+	eachServer(t, testCommittedEventsOnly)
 }
 
 func testCommittedEventsOnly(t *testing.T, databaseURL string) {
@@ -128,12 +139,13 @@ func testCommittedEventsOnly(t *testing.T, databaseURL string) {
 // Two processes that relay at once publish each row once, because each
 // locks the rows it takes.
 func TestRelaysAtOncePublishEachRowOnce(t *testing.T) {
-	if postgresURL == "" {
-		t.Skip("LARAVEL_NATS_TEST_POSTGRES_URL isn't set")
-	}
+	eachServer(t, testRelaysAtOnce)
+}
+
+func testRelaysAtOnce(t *testing.T, databaseURL string) {
 	s := runServer(t)
-	first := outboxApp(t, s.ClientURL(), postgresURL)
-	second := outboxApp(t, s.ClientURL(), postgresURL)
+	first := outboxApp(t, s.ClientURL(), databaseURL)
+	second := outboxApp(t, s.ClientURL(), databaseURL)
 	first.Command("migrate").AssertSuccessful()
 	ctx := first.Context()
 	if _, err := db.Table(outboxTable).Delete(ctx); err != nil {

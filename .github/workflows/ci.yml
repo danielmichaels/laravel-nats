@@ -25,8 +25,21 @@ jobs:
           --health-interval 2s
           --health-timeout 5s
           --health-retries 15
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: mysql
+          MYSQL_DATABASE: laravel_nats
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -pmysql"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
     env:
       LARAVEL_NATS_TEST_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/laravel_nats?sslmode=disable
+      LARAVEL_NATS_TEST_MYSQL_URL: mysql://root:mysql@127.0.0.1:3306/laravel_nats
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
