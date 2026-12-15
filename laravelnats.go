@@ -90,6 +90,11 @@ type Config struct {
 	// PublishInTests publishes events and messages from Publish when the
 	// application runs its tests, where publishing otherwise does nothing.
 	PublishInTests bool
+	// Outbox writes each message published in a database transaction to the
+	// nats_outbox table in that transaction, and publishes it after the
+	// commit. Processes that run ticks publish the rows left by a crash.
+	// The package adds the table's migration. NATS_OUTBOX sets it.
+	Outbox bool
 
 	// Driver holds the stream, subject, replicas, and blocking time.
 	// NATS_QUEUE_STREAM, NATS_QUEUE_SUBJECT, NATS_QUEUE_REPLICAS, and
@@ -136,6 +141,7 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		EventsSubjects: env.List("NATS_EVENTS_SUBJECTS"),
 		EventsStream:   env.String("NATS_EVENTS_STREAM", "LARAVEL_EVENTS"),
 		EventsMaxAge:   env.Value("NATS_EVENTS_MAX_AGE", 7*24*time.Hour, parseAge),
+		Outbox:         env.Bool("NATS_OUTBOX", false),
 		Driver: Options{
 			Stream:   env.String("NATS_QUEUE_STREAM", "LARAVEL_QUEUES"),
 			Subject:  env.String("NATS_QUEUE_SUBJECT", "laravel.queues"),
@@ -165,6 +171,7 @@ func (p *Package) Register(app *laravel.Registrar) error {
 	c := dial(url, options...)
 	c.shared = e
 	c.muted = app.Config().App.Env == config.Testing && !cfg.PublishInTests
+	c.outbox = cfg.Outbox
 	c.events = jetstream.StreamConfig{
 		Name:       cfg.EventsStream,
 		Subjects:   cfg.EventsSubjects,
@@ -183,7 +190,13 @@ func (p *Package) Register(app *laravel.Registrar) error {
 	d.production = app.Config().App.Env == config.Production
 	app.QueueConnection("nats", queue.Connection{Driver: d, Queue: cfg.Queue})
 	app.Services(c)
-	app.Listeners(laravel.Listen(c.publishEvent), laravel.Listen(c.publishDurableEvent))
+	if cfg.Outbox {
+		app.Listeners(laravel.ListenAtDispatch(c.publishEvent), laravel.ListenAtDispatch(c.publishDurableEvent))
+		app.Migrations(outboxMigration)
+		app.Ticks(c.outboxTick())
+	} else {
+		app.Listeners(laravel.Listen(c.publishEvent), laravel.Listen(c.publishDurableEvent))
+	}
 	listen, err := newListen(c, app.Config().App.Name, cfg.Subscriptions)
 	if err != nil {
 		return err

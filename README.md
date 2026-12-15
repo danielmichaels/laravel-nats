@@ -124,6 +124,19 @@ A failed publish fails the dispatch, and the event's later listeners don't run. 
 
 In tests, which run with `APP_ENV=testing`, publishing does nothing, so tests need no NATS server. To publish in a test, set `cfg.PublishInTests = true` in `Install`.
 
+### Transactional outbox
+
+Without an outbox, a crash between the commit and the publish loses the message. Set `NATS_OUTBOX=true`, or `cfg.Outbox = true`, and run the migration it adds:
+
+```shell
+NATS_OUTBOX=true
+go run . migrate
+```
+
+An event dispatched in a database transaction, and a `Publish` or `PublishDurable` in one, then writes the message to the `nats_outbox` table in that transaction. A rollback discards the row with the rest of the transaction's writes. After the commit, the package publishes the message and deletes the row. The row remembers whether the message was a core or a durable publish, and it is always sent that way, so a durable row is deleted only after a stream stores it. When that publish fails, the transaction still succeeds, and the row waits. Each process that runs ticks, `serve`, `queue:work`, and `nats:listen`, publishes rows that are older than 10 seconds every 10 seconds. The rows of a process that crashed after its commit are published the same way. Processes lock the rows they take, with `SKIP LOCKED` on PostgreSQL and MySQL, so two processes don't take the same row.
+
+A message can be published twice, such as when a process crashes after the publish but before it deletes the row. Each outbox message has an ID, the event's `PublishID` or a random one, so a stream that stores the subject drops the copy within its duplicate window. A message that is larger than the server's `max_payload` can never publish, so the relay reports it and deletes it. Outside a transaction, a publish doesn't use the outbox and works as it does without one.
+
 ## Handle messages
 
 List the subjects to handle in `Install`. `Event` decodes each message from JSON and dispatches it as a Laravel event, so your listeners handle it. `Subscribe` calls a handler that takes a context and the decoded message, as a listener does:
@@ -227,6 +240,7 @@ The app's `nats:listen` processes share the requests. When the handler returns a
 | --- | --- | --- |
 | Tell other services something happened, and a missed message is fine | A `PublishOn` event | No |
 | Tell other services something happened, and it must not be lost | A `PublishDurableOn` event, with a stream that stores the subject | Yes |
+| Publish from a transaction, and keep the message through a crash after the commit | The above, with `NATS_OUTBOX=true` | Yes, in the database until it is published |
 | Send a message that isn't a Laravel event | `laravelnats.Publish`, or `laravelnats.PublishDurable` to store it | With `PublishDurable` |
 | Handle each message once in your app | `Subscribe` | No |
 | Turn each message into a Laravel event | `Event[T]` | No |
@@ -486,8 +500,10 @@ JetStream, which `Durable`, `PublishDurable`, and `PublishDurableOn` events use,
 
 These limits come from the package:
 
-- **A publish isn't part of the database transaction.** It runs after the commit, so a crash between the commit and the publish loses the message. A transactional outbox would close the gap, and the package doesn't have one.
-- **A failed publish fails the dispatch**, and the event's later listeners don't run.
+- **Without the outbox, a publish isn't part of the database transaction.** It runs after the commit, so a crash between the commit and the publish loses the message. `NATS_OUTBOX=true` closes the gap for publishes in a transaction.
+- **A failed publish fails the dispatch**, and the event's later listeners don't run. With the outbox, a publish in a transaction can't fail the dispatch after the commit, because the row waits for the relay.
+- **The outbox can publish a message twice and out of order.** The relay sends a row after the publish that follows its commit failed, so later messages can reach NATS first. A stream drops the repeat only within its duplicate window.
+- **The outbox needs a process that runs ticks**, such as `serve`, `queue:work`, or `nats:listen`, to publish rows left by a crash. A row waits at least 10 seconds before the relay takes it. On SQLite, which allows one writer at a time, the relay holds the write lock while it publishes.
 - **Messages are JSON.** The handler's type sets what decodes: unknown fields are ignored, missing fields are zero, and a message that doesn't decode is reported and dropped.
 - **`laravel dev` doesn't run `nats:listen`**, so run it yourself and restart it after a change.
 - **Tests don't publish or request** unless `cfg.PublishInTests` is set.

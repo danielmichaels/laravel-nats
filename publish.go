@@ -10,6 +10,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 
 	laravel "go.laravel.com"
+	"go.laravel.com/db"
 )
 
 // Publishable is an event that the package publishes to NATS with a core
@@ -31,7 +32,9 @@ import (
 // The package publishes as a listener, so an event dispatched in a database
 // transaction publishes after the transaction commits, and a rollback
 // discards it. A failed publish fails the dispatch, and the event's later
-// listeners don't run.
+// listeners don't run. With Config.Outbox, an event dispatched in a
+// transaction is written to the nats_outbox table in that transaction
+// instead, so a crash after the commit can't lose it.
 type Publishable interface {
 	PublishOn() string
 }
@@ -58,8 +61,10 @@ type DurablePublishable interface {
 // Publish publishes the JSON encoding of v to subject with a core publish,
 // on the connection of the application carried by ctx. It doesn't wait for
 // an acknowledgement, and subscribers that aren't connected miss the
-// message. When the application runs its tests, Publish does nothing,
-// unless Config.PublishInTests is set.
+// message. With Config.Outbox, Publish in a database transaction writes
+// the message to the outbox and publishes it after the commit. When the
+// application runs its tests, Publish does nothing, unless
+// Config.PublishInTests is set.
 func Publish(ctx context.Context, subject string, v any) error {
 	return laravel.ServicesOf[*conn](ctx).publish(ctx, subject, "", v, false)
 }
@@ -67,8 +72,10 @@ func Publish(ctx context.Context, subject string, v any) error {
 // PublishDurable publishes the JSON encoding of v to the JetStream stream
 // that stores subject, and waits for the stream to acknowledge it. It fails
 // when no stream stores subject. For a subject of Config.EventsSubjects, it
-// creates the events stream first, and again when the stream is gone. When
-// the application runs its tests, PublishDurable does nothing, unless
+// creates the events stream first, and again when the stream is gone. With
+// Config.Outbox, PublishDurable in a database transaction writes the
+// message to the outbox and publishes it after the commit. When the
+// application runs its tests, PublishDurable does nothing, unless
 // Config.PublishInTests is set.
 func PublishDurable(ctx context.Context, subject string, v any) error {
 	return laravel.ServicesOf[*conn](ctx).publish(ctx, subject, "", v, true)
@@ -114,6 +121,16 @@ func (c *conn) publish(ctx context.Context, subject, id string, v any, durable b
 	if err != nil {
 		return fmt.Errorf("laravelnats: encode the message to %s: %w", subject, err)
 	}
+	if c.outbox && db.InTransaction(ctx) {
+		return c.store(ctx, subject, id, data, durable)
+	}
+
+	return c.send(ctx, subject, id, data, durable)
+}
+
+// send publishes data to subject: to the stream that stores subject when
+// durable is set, and with a core publish otherwise.
+func (c *conn) send(ctx context.Context, subject, id string, data []byte, durable bool) error {
 	nc, err := c.get()
 	if err != nil {
 		return err
