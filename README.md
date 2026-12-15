@@ -38,7 +38,7 @@ To use NATS directly, call `laravelnats.Connection(ctx)`. It returns the connect
 
 ## Try it
 
-[examples/basic](examples/basic/main.go) is a small app with one job and a route that queues it. It uses the embedded server, so it needs only Go. Each example is a separate module that uses the latest release of the driver, except `examples/events`, which uses the code in this repository. From `examples/basic`, run the web server and a worker in two terminals:
+[examples/basic](examples/basic/main.go) is a small app with one job and a route that queues it. It uses the embedded server, so it needs only Go. Each example is a separate module that uses the latest release of the driver, except `examples/events` and `examples/cache`, which use the code in this repository. From `examples/basic`, run the web server and a worker in two terminals:
 
 ```shell
 go run . serve
@@ -90,6 +90,24 @@ curl 'localhost:8000/quote?items=3'
 The order goes to `orders.created`. The service answers with `orders.processed`, which `nats:listen` dispatches as a Laravel event, and with `payments.received`, which the `LARAVEL_EVENTS` stream stores. The service then asks the app for a price, and the app's `Reply` answers. The price change clears the cache in every `nats:listen` process, and the quote is a `Request` that the service answers.
 
 Stop `nats:listen` and place another order to see the difference between core and stored messages. The service still processes the order, but the app loses `orders.processed` and the service's price request gets no responders. When `nats:listen` starts again, it handles the stored payment. This works because `serve` runs the embedded server. If `nats:listen` ran it, stopping `nats:listen` would move the server to another process, and the service would also miss core messages while it reconnected.
+
+[examples/cache](examples/cache/main.go) keeps its cache, locks, and rate limits in NATS with `CACHE_STORE=nats`, and has no NATS queue. From `examples/cache`, run two web servers, as two servers behind a load balancer would:
+
+```shell
+go run . serve
+SERVER_PORT=8001 go run . serve
+```
+
+The first request for the stats takes 2 seconds, and the other server reads them from the cache. Of two reports at once, one runs and the other server says it is already running. The two servers share one limit of 5 pings a minute:
+
+```shell
+curl localhost:8000/stats
+curl localhost:8001/stats
+curl localhost:8000/report & curl localhost:8001/report
+for i in 1 2 3 4 5 6; do curl localhost:800$((i % 2))/ping; done
+```
+
+Run `go run . schedule:work` in two more terminals. Each minute, only one of them logs `digest sent`, because the task uses `OnOneRunner`.
 
 ## Publish events
 
