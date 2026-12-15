@@ -1,0 +1,335 @@
+package laravelnats
+
+import (
+	"context"
+	"errors"
+	"io"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/nats-io/nats-server/v2/server"
+	"github.com/nats-io/nats.go"
+
+	laravel "go.laravel.com"
+	"go.laravel.com/config"
+	"go.laravel.com/console"
+	"go.laravel.com/laraveltest"
+)
+
+type order struct {
+	N int `json:"n"`
+}
+
+// listen runs nats:listen for subs in client's application until the
+// returned stop is called, as SIGTERM would.
+func listen(t *testing.T, _ *server.Server, client *laraveltest.Client, subs ...Subscription) (stop func() error) {
+	t.Helper()
+	l, err := newListen(laravel.ServicesOf[*conn](client.Context()), config.From(client.Context()).App.Name, subs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(client.Context())
+	done := make(chan error, 1)
+	ready := &readyWriter{ready: make(chan struct{})}
+	go func() { done <- l.Run(ctx, console.New(nil, io.Discard, ready)) }()
+	select {
+	case <-ready.ready:
+	case err := <-done:
+		cancel()
+		t.Fatalf("nats:listen stopped before it listened: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("nats:listen didn't start listening")
+	}
+
+	var err2 error
+	var stopped atomic.Bool
+	stop = func() error {
+		if stopped.CompareAndSwap(false, true) {
+			cancel()
+			err2 = <-done
+		}
+		return err2
+	}
+	t.Cleanup(func() { _ = stop() })
+
+	return stop
+}
+
+// readyWriter closes ready when nats:listen says it listens.
+type readyWriter struct {
+	once  sync.Once
+	ready chan struct{}
+}
+
+func (w *readyWriter) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), "Listening") {
+		w.once.Do(func() { close(w.ready) })
+	}
+	return len(p), nil
+}
+
+// send publishes each message to subject from a client outside the
+// application.
+func send(t *testing.T, s *server.Server, subject string, messages ...string) {
+	t.Helper()
+	nc, err := nats.Connect(s.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	for _, m := range messages {
+		if err := nc.Publish(subject, []byte(m)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := nc.Flush(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func waitFor(t *testing.T, done func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); !done(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out")
+		}
+	}
+}
+
+// Two processes of one app split a subscription's messages, and both get
+// every message of a fanout subscription.
+func TestProcessesSplitMessagesUnlessTheSubscriptionFansOut(t *testing.T) {
+	s := runServer(t)
+	var shared, fanout atomic.Int64
+	subs := []Subscription{
+		Subscribe("orders.created", func(context.Context, order) error { shared.Add(1); return nil }),
+		Subscribe("orders.created", func(context.Context, order) error { fanout.Add(1); return nil }).Fanout(),
+	}
+	for range 2 {
+		listen(t, s, newApp(t, map[string]string{"NATS_URL": s.ClientURL()}), subs...)
+	}
+
+	messages := make([]string, 20)
+	for i := range messages {
+		messages[i] = `{"n":1}`
+	}
+	send(t, s, "orders.created", messages...)
+	waitFor(t, func() bool { return shared.Load() >= 20 && fanout.Load() >= 40 })
+	time.Sleep(100 * time.Millisecond)
+	if shared.Load() != 20 || fanout.Load() != 40 {
+		t.Errorf("handled %d shared and %d fanout messages, want 20 and 40", shared.Load(), fanout.Load())
+	}
+}
+
+func TestStoppingWaitsForARunningHandler(t *testing.T) {
+	s := runServer(t)
+	started := make(chan struct{})
+	var finished atomic.Bool
+	var ctxErr error
+	stop := listen(t, s, newApp(t, map[string]string{"NATS_URL": s.ClientURL()}),
+		Subscribe("orders.created", func(ctx context.Context, _ order) error {
+			close(started)
+			time.Sleep(300 * time.Millisecond)
+			ctxErr = ctx.Err()
+			finished.Store(true)
+			return nil
+		}))
+
+	send(t, s, "orders.created", `{"n":1}`)
+	<-started
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	if !finished.Load() || ctxErr != nil {
+		t.Errorf("nats:listen returned with the handler finished %v and its context ended by %v, want it finished with a live context", finished.Load(), ctxErr)
+	}
+}
+
+func TestConcurrencyRunsHandlersAtOnce(t *testing.T) {
+	s := runServer(t)
+	var running atomic.Int64
+	var together atomic.Int64
+	listen(t, s, newApp(t, map[string]string{"NATS_URL": s.ClientURL()}),
+		Subscribe("orders.created", func(context.Context, order) error {
+			running.Add(1)
+			for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+				if running.Load() == 2 {
+					together.Add(1)
+					break
+				}
+			}
+			return nil
+		}).Concurrency(2))
+
+	send(t, s, "orders.created", `{"n":1}`, `{"n":2}`)
+	waitFor(t, func() bool { return together.Load() == 2 })
+}
+
+func TestABadMessageOrAPanicDoesntStopTheListener(t *testing.T) {
+	s := runServer(t)
+	var handled atomic.Int64
+	listen(t, s, newApp(t, map[string]string{"NATS_URL": s.ClientURL()}),
+		Subscribe("orders.created", func(_ context.Context, o order) error {
+			switch o.N {
+			case 1:
+				panic("boom")
+			case 2:
+				return errors.New("failed")
+			}
+			handled.Store(int64(o.N))
+			return nil
+		}))
+
+	send(t, s, "orders.created", `not json`, `{"n":1}`, `{"n":2}`, `{"n":3}`)
+	waitFor(t, func() bool { return handled.Load() == 3 })
+}
+
+// tenantEvent publishes to its tenant's subject, which its zero value
+// doesn't have.
+type tenantEvent struct {
+	Tenant string `json:"tenant"`
+}
+
+func (e tenantEvent) PublishOn() string {
+	if e.Tenant == "" {
+		return ""
+	}
+	return "tenants." + e.Tenant
+}
+
+func TestAMessageBecomesAnEventUnlessItWouldLoop(t *testing.T) {
+	s := runServer(t)
+	var dispatched atomic.Int64
+	var tenant atomic.Value
+	client := laraveltest.New(t, laravel.Options{
+		Packages: []laravel.Package{Install()},
+		Listeners: []laravel.Listener{laravel.Listen(func(_ context.Context, e tenantEvent) error {
+			dispatched.Add(1)
+			tenant.Store(e.Tenant)
+			return nil
+		})},
+	}, laraveltest.Env(map[string]string{"NATS_URL": s.ClientURL()}))
+	listen(t, s, client, Event[tenantEvent]("tenants.*"))
+
+	send(t, s, "tenants.a", `{"tenant":"a"}`, `{"tenant":""}`)
+	waitFor(t, func() bool { return dispatched.Load() > 0 })
+	time.Sleep(50 * time.Millisecond)
+	if dispatched.Load() != 1 || tenant.Load() != "" {
+		t.Errorf("dispatched %d events, the last for tenant %q, want only the one that doesn't publish back", dispatched.Load(), tenant.Load())
+	}
+}
+
+func TestAnEventThatPublishesToItsOwnSubscriptionIsRefused(t *testing.T) {
+	if _, err := newListen(nil, "app", []Subscription{Event[orderCreated]("orders.>")}); err == nil {
+		t.Error("Event[orderCreated] on orders.> is allowed, want an error because orderCreated publishes to orders.created")
+	}
+	if _, err := newListen(nil, "app", []Subscription{Event[*orderCreated]("orders.>")}); err == nil {
+		t.Error("Event[*orderCreated] on orders.> is allowed, want an error because orderCreated publishes to orders.created")
+	}
+	if _, err := newListen(nil, "app", []Subscription{Event[orderCreated]("orders.processed")}); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestSubscriptionsToOneSubjectNeedTheirOwnGroups(t *testing.T) {
+	h := func(context.Context, order) error { return nil }
+	if _, err := newListen(nil, "app", []Subscription{Subscribe("a", h), Subscribe("a", h)}); err == nil {
+		t.Error("two subscriptions to a in one group are allowed, want an error")
+	}
+	if _, err := newListen(nil, "app", []Subscription{Subscribe("a", h), Subscribe("a", h).Queue("audit"), Subscribe("a", h).Fanout()}); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestADurableSubscriptionGetsMessagesSentWhileItWasStopped(t *testing.T) {
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL(), "NATS_EVENTS_SUBJECTS": "payments.>"}, publishInTests)
+	var got atomic.Int64
+	sub := Subscribe("payments.received", func(_ context.Context, o order) error { got.Add(int64(o.N)); return nil }).Durable("payments")
+	if err := listen(t, s, client, sub)(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Publish(client.Context(), "payments.received", order{N: 5}); err != nil {
+		t.Fatal(err)
+	}
+	listen(t, s, client, sub)
+	waitFor(t, func() bool { return got.Load() == 5 })
+}
+
+var badDecodes atomic.Int64
+
+type badOrder struct{}
+
+func (*badOrder) UnmarshalJSON([]byte) error {
+	badDecodes.Add(1)
+	return errors.New("bad message")
+}
+
+func TestADurableSubscriptionRetriesFailuresButNotBadMessages(t *testing.T) {
+	badDecodes.Store(0)
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL(), "NATS_EVENTS_SUBJECTS": "payments.>"})
+	var calls [3]atomic.Int64
+	retry := Subscribe("payments.retry", func(_ context.Context, o order) error {
+		if n := calls[o.N].Add(1); o.N == 2 || n < 2 {
+			return errors.New("failed")
+		}
+		return nil
+	}).Durable("retry")
+	bad := Subscribe("payments.bad", func(context.Context, badOrder) error { return nil }).Durable("bad")
+	for _, sub := range []*Subscription{&retry, &bad} {
+		sub.tries, sub.backoff = 3, []time.Duration{10 * time.Millisecond}
+	}
+	listen(t, s, client, retry, bad)
+
+	send(t, s, "payments.bad", `{}`)
+	send(t, s, "payments.retry", `{"n":1}`, `{"n":2}`)
+	waitFor(t, func() bool { return calls[1].Load() >= 2 && calls[2].Load() >= 3 })
+	time.Sleep(200 * time.Millisecond)
+	if calls[1].Load() != 2 || calls[2].Load() != 3 || badDecodes.Load() != 1 {
+		t.Errorf("handled the message that fails once %d times, the one that always fails %d times, and decoded the bad one %d times, want 2, 3, and 1",
+			calls[1].Load(), calls[2].Load(), badDecodes.Load())
+	}
+}
+
+func TestAppsWithTheSameDurableNameEachGetEveryMessage(t *testing.T) {
+	s := runServer(t)
+	var shop, billing atomic.Int64
+	for name, got := range map[string]*atomic.Int64{"shop": &shop, "billing": &billing} {
+		client := newApp(t, map[string]string{"NATS_URL": s.ClientURL(), "NATS_EVENTS_SUBJECTS": "payments.>", "APP_NAME": name})
+		listen(t, s, client, Subscribe("payments.received", func(context.Context, order) error { got.Add(1); return nil }).Durable("payments"))
+	}
+
+	send(t, s, "payments.received", `{"n":1}`, `{"n":2}`)
+	waitFor(t, func() bool { return shop.Load() == 2 && billing.Load() == 2 })
+}
+
+// A message that waits for a free slot isn't delivered again, because the
+// process tells the server it holds the message while it waits.
+func TestADurableMessageThatWaitsForASlotRunsOnce(t *testing.T) {
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL(), "NATS_EVENTS_SUBJECTS": "payments.>"})
+	var calls [3]atomic.Int64
+	sub := Subscribe("payments.received", func(_ context.Context, o order) error {
+		calls[o.N].Add(1)
+		// Message 2 waits for message 1 longer than the server's ack wait.
+		// When message 1 finishes, the client asks for more messages while
+		// message 2 runs, so a server that thinks message 2 was lost sends
+		// it again.
+		time.Sleep(map[int]time.Duration{1: 3 * time.Second, 2: 500 * time.Millisecond}[o.N])
+		return nil
+	}).Durable("payments")
+	sub.ackWait = time.Second
+	listen(t, s, client, sub)
+
+	send(t, s, "payments.received", `{"n":1}`, `{"n":2}`)
+	waitFor(t, func() bool { return calls[2].Load() > 0 })
+	time.Sleep(2 * time.Second)
+	if calls[1].Load() != 1 || calls[2].Load() != 1 {
+		t.Errorf("handled the slow message %d times and the one that waited for it %d times, want each once", calls[1].Load(), calls[2].Load())
+	}
+}

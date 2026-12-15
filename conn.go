@@ -1,0 +1,102 @@
+package laravelnats
+
+import (
+	"context"
+	"fmt"
+	"sync"
+
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
+
+	laravel "go.laravel.com"
+)
+
+// conn is the NATS connection that the package's features share. It
+// connects on first use, and retries the connection on each later use until
+// it succeeds.
+type conn struct {
+	connect func() (*nats.Conn, error)
+	// owns reports whether conn made its connection and so closes it.
+	owns bool
+	// shared is the embedded server that the application's processes share.
+	shared *embedded
+	// muted makes publishing do nothing, as it does in the application's
+	// tests.
+	muted bool
+	// streams maps each subject published to a streamCheck.
+	streams sync.Map
+	// events is the stream that keeps the subjects of NATS_EVENTS_SUBJECTS.
+	// It has no subjects when the application lists none.
+	events jetstream.StreamConfig
+
+	mu          sync.Mutex
+	nc          *nats.Conn
+	eventsReady bool
+}
+
+// get returns the connection, and connects first if needed.
+func (c *conn) get() (*nats.Conn, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.nc == nil {
+		nc, err := c.connect()
+		if err != nil {
+			return nil, fmt.Errorf("laravelnats: connect: %w", err)
+		}
+		c.nc = nc
+	}
+
+	return c.nc, nil
+}
+
+// eventStream creates or updates the events stream the first time it is
+// called, when the application lists subjects for it.
+func (c *conn) eventStream(ctx context.Context, nc *nats.Conn) error {
+	if len(c.events.Subjects) == 0 {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.eventsReady {
+		return nil
+	}
+	js, err := jetstream.New(nc)
+	if err != nil {
+		return err
+	}
+	replicas, err := replicasOf(ctx, js, c.events.Name)
+	if err != nil {
+		return err
+	}
+	stream := c.events
+	stream.Replicas = max(replicas, stream.Replicas)
+	if _, err := js.CreateOrUpdateStream(ctx, stream); err != nil {
+		return fmt.Errorf("laravelnats: create the stream %s for NATS_EVENTS_SUBJECTS: %w", stream.Name, err)
+	}
+	c.eventsReady = true
+
+	return nil
+}
+
+// Close closes the connection if conn made it, and stops the shared
+// embedded server if this process runs it.
+func (c *conn) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.nc != nil && c.owns {
+		c.nc.Close()
+	}
+	if c.shared != nil {
+		c.shared.stop()
+	}
+
+	return nil
+}
+
+// Connection returns the NATS connection of the application carried by ctx,
+// and connects first if needed. The queue driver uses the same connection.
+// The application closes it when it closes, so don't close it yourself.
+// Connection panics if the application doesn't install the package.
+func Connection(ctx context.Context) (*nats.Conn, error) {
+	return laravel.ServicesOf[*conn](ctx).get()
+}

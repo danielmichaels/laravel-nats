@@ -1,0 +1,153 @@
+package laravelnats
+
+import (
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/nats-io/nats-server/v2/server"
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
+
+	"go.laravel.com/event"
+)
+
+type orderCreated struct {
+	OrderID int64  `json:"order_id"`
+	Secret  string `json:"-"`
+}
+
+func (orderCreated) PublishOn() string { return "orders.created" }
+
+func (e orderCreated) PublishID() string { return "order-created-" + strconv.FormatInt(e.OrderID, 10) }
+
+func publishInTests(cfg *Config) { cfg.PublishInTests = true }
+
+// subscribe returns the messages that a client outside the application
+// receives on subject.
+func subscribe(t *testing.T, s *server.Server, subject string) chan *nats.Msg {
+	t.Helper()
+	nc, err := nats.Connect(s.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(nc.Close)
+	got := make(chan *nats.Msg, 8)
+	if _, err := nc.ChanSubscribe(subject, got); err != nil {
+		t.Fatal(err)
+	}
+	if err := nc.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	return got
+}
+
+func TestADispatchedEventReachesAnotherNATSClient(t *testing.T) {
+	for name, jetStream := range map[string]bool{"jetstream": true, "core only": false} {
+		t.Run(name, func(t *testing.T) {
+			s := runServer(t, func(o *server.Options) { o.JetStream = jetStream })
+			got := subscribe(t, s, "orders.created")
+			client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests)
+
+			if err := event.Dispatch(client.Context(), orderCreated{OrderID: 4, Secret: "x"}); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case msg := <-got:
+				if string(msg.Data) != `{"order_id":4}` || msg.Header.Get("Nats-Msg-Id") != "order-created-4" {
+					t.Errorf("got %s with ID %q, want the event's JSON with ID order-created-4", msg.Data, msg.Header.Get("Nats-Msg-Id"))
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("no message arrived")
+			}
+		})
+	}
+}
+
+func TestAStreamKeepsOneCopyOfARepeatedEvent(t *testing.T) {
+	s := runServer(t)
+	nc, err := nats.Connect(s.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(nc.Close)
+	js, _ := jetstream.New(nc)
+	stream, err := js.CreateStream(t.Context(), jetstream.StreamConfig{Name: "ORDERS", Subjects: []string{"orders.>"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests)
+
+	for _, id := range []int64{1, 1, 2} {
+		if err := event.Dispatch(client.Context(), orderCreated{OrderID: id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	info, err := stream.Info(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.State.Msgs != 2 {
+		t.Errorf("the stream has %d messages right after the dispatches, want 2", info.State.Msgs)
+	}
+}
+
+func TestTestsDontPublishUnlessTheyAsk(t *testing.T) {
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()})
+
+	if err := event.Dispatch(client.Context(), orderCreated{OrderID: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Publish(client.Context(), "orders.direct", 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Request[int](client.Context(), "orders.price", 1); err == nil {
+		t.Error("Request succeeded in a test that didn't ask to publish, want an error")
+	}
+	if n := s.NumClients(); n != 0 {
+		t.Errorf("the server has %d connections, want none from a test that didn't ask to publish", n)
+	}
+}
+
+// After the stream that stores a subject is deleted, one publish fails, and
+// the next goes out without the stream.
+func TestPublishingWorksAgainAfterTheStreamIsDeleted(t *testing.T) {
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests)
+	nc, err := nats.Connect(s.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	js, err := jetstream.New(nc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := js.CreateStream(t.Context(), jetstream.StreamConfig{Name: "ORDERS", Subjects: []string{"orders.>"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := event.Dispatch(client.Context(), orderCreated{OrderID: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := js.DeleteStream(t.Context(), "ORDERS"); err != nil {
+		t.Fatal(err)
+	}
+	got := subscribe(t, s, "orders.created")
+
+	_ = event.Dispatch(client.Context(), orderCreated{OrderID: 2})
+	if err := event.Dispatch(client.Context(), orderCreated{OrderID: 3}); err != nil {
+		t.Fatalf("the second publish after the stream was deleted failed: %v", err)
+	}
+	for {
+		select {
+		case msg := <-got:
+			if msg.Header.Get(nats.MsgIdHdr) == "order-created-3" {
+				return
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("didn't get order-created-3")
+		}
+	}
+}

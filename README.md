@@ -30,9 +30,11 @@ INFO the nats queue connection is ready server=nats://nats-1:4222 stream=LARAVEL
 
 You can also build a driver yourself with `laravelnats.New(nc, laravelnats.Options{...})` and add it to `laravel.Options.QueueConnections`.
 
+To use NATS directly, call `laravelnats.Connection(ctx)`. It returns the connection that the queue uses, and connects first if needed, so it works with the embedded server and the settings above. The application closes it when it stops.
+
 ## Try it
 
-[examples/basic](examples/basic/main.go) is a small app with one job and a route that queues it. It uses the embedded server, so it needs only Go. Each example is a separate module that uses the latest release of the driver. From `examples/basic`, run the web server and a worker in two terminals:
+[examples/basic](examples/basic/main.go) is a small app with one job and a route that queues it. It uses the embedded server, so it needs only Go. Each example is a separate module that uses the latest release of the driver, except `examples/events`, which uses the code in this repository. From `examples/basic`, run the web server and a worker in two terminals:
 
 ```shell
 go run . serve
@@ -58,6 +60,239 @@ curl 'localhost:8000/ship?order=43'
 ```
 
 Each request dispatches the job with `queue.DeduplicationID("ship-order-<order>")`, and each returns success. The worker logs `order shipped` once for order 42 and once for order 43.
+
+[examples/events](examples/events/main.go) is a shop that talks to a fulfilment service in Python, [service.py](examples/events/service.py), over plain NATS. It uses each kind of message: a core publish, a stored publish, `Event[T]`, a durable subscription, a fanout subscription, `Request`, and `Reply`. From `examples/events`, start the web server and change a price, so the web server connects first and runs the embedded server:
+
+```shell
+go run . serve
+curl 'localhost:8000/price?sku=mug&cents=1200'
+```
+
+Run the listener and the service in two more terminals:
+
+```shell
+go run . nats:listen
+uv run service.py
+```
+
+Then place an order, change the price again, and ask for a shipping quote:
+
+```shell
+curl 'localhost:8000/order?id=42'
+curl 'localhost:8000/price?sku=mug&cents=1200'
+curl 'localhost:8000/quote?items=3'
+```
+
+The order goes to `orders.created`. The service answers with `orders.processed`, which `nats:listen` dispatches as a Laravel event, and with `payments.received`, which the `LARAVEL_EVENTS` stream stores. The service then asks the app for a price, and the app's `Reply` answers. The price change clears the cache in every `nats:listen` process, and the quote is a `Request` that the service answers.
+
+Stop `nats:listen` and place another order to see the difference between core and stored messages. The service still processes the order, but the app loses `orders.processed` and the service's price request gets no responders. When `nats:listen` starts again, it handles the stored payment. This works because `serve` runs the embedded server. If `nats:listen` ran it, stopping `nats:listen` would move the server to another process, and the service would also miss core messages while it reconnected.
+
+## Publish events
+
+An event publishes to NATS when it has a `PublishOn` method that returns a subject. Dispatch it as usual:
+
+```go
+type OrderCreated struct {
+	OrderID int64 `json:"order_id"`
+}
+
+func (OrderCreated) PublishOn() string { return "orders.created" }
+
+err := event.Dispatch(ctx, OrderCreated{OrderID: 42})
+```
+
+The message is the event's JSON, `{"order_id":42}`, with no Laravel envelope, so any NATS client can read it. An event dispatched in a database transaction publishes after the commit, and a rollback discards it. The publish doesn't need the queue, so it works with any `QUEUE_CONNECTION`.
+
+When a JetStream stream stores the subject, the dispatch waits for the stream to acknowledge the message. Give the event a `PublishID() string` method, and the stream drops copies with the same ID. When no stream stores the subject, clients that aren't connected miss the message. The package remembers which subjects a stream stores. When a publish to the stream fails, such as after the stream is deleted, the next publish looks again. A subject without a stream is checked again after a minute, so a stream created later, or JetStream that was still starting, is found then.
+
+A failed publish fails the dispatch, and the event's later listeners don't run. To publish a message that isn't an event, call `laravelnats.Publish(ctx, "audit.login", v)`.
+
+In tests, which run with `APP_ENV=testing`, publishing does nothing, so tests need no NATS server. To publish in a test, set `cfg.PublishInTests = true` in `Install`.
+
+## Handle messages
+
+List the subjects to handle in `Install`. `Event` decodes each message from JSON and dispatches it as a Laravel event, so your listeners handle it. `Subscribe` calls a handler that takes a context and the decoded message, as a listener does:
+
+```go
+laravelnats.Install(func(cfg *laravelnats.Config) {
+	cfg.Subscriptions = []laravelnats.Subscription{
+		laravelnats.Event[events.OrderProcessed]("orders.processed"),
+		laravelnats.Subscribe("prices.updated", ForgetPrice).Fanout(),
+		laravelnats.Subscribe("images.uploaded", ResizeImage).Concurrency(8),
+	}
+})
+
+func ForgetPrice(ctx context.Context, e PriceUpdated) error {
+	return cache.Forget(ctx, "price:"+e.SKU)
+}
+```
+
+An event that `Event` dispatches must not publish back to the subject it came from, or it would receive itself forever. The app refuses to start when the event type publishes to a matching subject, and a message whose event would publish to one is reported instead of dispatched.
+
+The `nats:listen` command runs the subscriptions. `laravel dev` doesn't start it, so run it in another terminal, next to the web server and the queue worker, and restart it after you change its code:
+
+```shell
+go run . nats:listen
+```
+
+Run as many `nats:listen` processes as you need. Each subscription joins a queue group named after `APP_NAME`, so each message goes to one process. `nats:listen` warns while `APP_NAME` is still `Laravel`, because other apps may have that name too and would then take some of the messages. `Fanout` gives every process every message, such as to clear a cache each process keeps. To subscribe twice to one subject, give one subscription its own group with `Queue("name")`.
+
+`nats:listen` is the same binary with another argument, so it needs no servers of its own. In Kubernetes, run it as a second container in the pod that runs the queue worker. It then scales with the workers, and each container drains its own work when the pod stops:
+
+```yaml
+containers:
+  - name: worker
+    image: your-app
+    args: ["queue:work"]
+  - name: listener
+    image: your-app
+    args: ["nats:listen"]
+```
+
+Run it in its own deployment only when message load and job load grow apart.
+
+A process handles one message of a subscription at a time, in order, unless `Concurrency(n)` lets it handle `n` at once. When a handler falls behind, the client drops messages, so raise the concurrency or run more processes. On SIGTERM, `nats:listen` stops taking messages, handles the ones it already received, and exits.
+
+These subscriptions don't store messages, so a message sent while no `nats:listen` runs is lost, and the handler's error or a message that doesn't decode is reported, not tried again.
+
+### Durable subscriptions
+
+For messages you must not lose, such as payments, read them from a JetStream stream with `Durable`:
+
+```go
+laravelnats.Event[events.PaymentReceived]("payments.received").Durable("payments"),
+```
+
+```shell
+NATS_EVENTS_SUBJECTS=payments.>
+```
+
+`Durable("payments")` creates a durable consumer on the stream that stores the subject. The consumer is named after `APP_NAME` and `payments`, such as `shop_payments`, so another app that also uses `Durable("payments")` gets every message too. Messages sent while no `nats:listen` runs wait in the stream. The consumer starts with the messages stored after it is first created, so adding a subscription doesn't replay old ones. The app's `nats:listen` processes share the consumer, so each message goes to one of them, and a durable subscription can't use `Fanout` or `Queue`.
+
+When the handler or a listener returns an error or panics, the message is tried again after 1 second, 10 seconds, 1 minute, and 5 minutes. After the fifth try, it is reported and dropped. A message that doesn't decode is reported and dropped at once. A message can arrive more than once, such as after a crash, so make the handlers idempotent. From the moment a message arrives until its handler returns, `nats:listen` tells the server it still has the message, so a slow handler, or a message that waits for one, isn't delivered twice.
+
+The package never creates a stream for subjects it doesn't own. Set `NATS_EVENTS_SUBJECTS` to the subjects the package's stream stores, separated by commas, and it creates `LARAVEL_EVENTS` (or `NATS_EVENTS_STREAM`) for them, with `NATS_QUEUE_REPLICAS` replicas. That stream keeps each message for 7 days. To read a stream that someone else owns, leave its subjects out of `NATS_EVENTS_SUBJECTS`, and `Durable` finds it by subject. The app refuses to start `nats:listen` when no stream stores a durable subscription's subject.
+
+### Request and reply
+
+`Request` sends a message and waits for one answer. Any NATS service can answer it:
+
+```go
+quote, err := laravelnats.Request[ShippingQuote](ctx, "shipping.quote", QuoteRequest{OrderID: 42})
+```
+
+`Request` waits until `ctx` ends, or 5 seconds when `ctx` has no deadline. When nothing listens on the subject, it fails at once with an error that wraps `nats.ErrNoResponders`. When the service answers with an error in the `Nats-Service-Error` header, it returns a `*laravelnats.ServiceError` with the code and description. In tests, `Request` returns an error unless `cfg.PublishInTests` is set.
+
+To answer requests, add a `Reply` to the subscriptions:
+
+```go
+laravelnats.Reply("pricing.quote", func(ctx context.Context, req PriceRequest) (PriceQuote, error) {
+	product, err := model.Find[models.Product](ctx, req.ProductID)
+	if err != nil {
+		return PriceQuote{}, err
+	}
+
+	return PriceQuote{ProductID: product.ID, Cents: product.Price}, nil
+}),
+```
+
+The app's `nats:listen` processes share the requests. When the handler returns an error or panics, the caller gets it in `Nats-Service-Error` with code `500`, and the error is reported. A request that doesn't decode gets code `400`. A reply can use `Queue` and `Concurrency`, but not `Fanout` or `Durable`, because each request needs exactly one answer.
+
+## Choose a pattern
+
+| You want to | Use | Stored? |
+| --- | --- | --- |
+| Tell other services something happened, and a missed message is fine | A `PublishOn` event, no stream | No |
+| Tell other services something happened, and it must not be lost | A `PublishOn` event, with a stream that stores the subject | Yes |
+| Send a message that isn't a Laravel event | `laravelnats.Publish` | If a stream stores the subject |
+| Handle each message once in your app | `Subscribe` | No |
+| Turn each message into a Laravel event | `Event[T]` | No |
+| Update state that every process keeps | `Subscribe(...).Fanout()` | No |
+| Handle one subject in two separate ways | `Subscribe(...).Queue("name")` | No |
+| Handle slow messages in parallel | `Subscribe(...).Concurrency(n)` | No |
+| Handle each message once, even after downtime, with retries | `Subscribe(...).Durable("name")` or `Event[T](...).Durable("name")` | Yes |
+| Ask another service and wait for the answer | `Request[T]` | No |
+| Answer requests from other services | `Reply` | No |
+
+Each example below is a complete use. The subscriptions go in `cfg.Subscriptions` in `Install`.
+
+**Broadcast a change that is stale in seconds.** No stream stores `prices.>`, so this is a core publish. A service that isn't connected misses it, and that's fine because the next change replaces it:
+
+```go
+type PriceChanged struct {
+	SKU   string `json:"sku"`
+	Cents int64  `json:"cents"`
+}
+
+func (PriceChanged) PublishOn() string { return "prices.changed" }
+
+err := event.Dispatch(ctx, PriceChanged{SKU: "mug", Cents: 1200})
+```
+
+**Publish something that must not be lost.** With `NATS_EVENTS_SUBJECTS=payments.>`, the `LARAVEL_EVENTS` stream stores the message, the dispatch waits for its acknowledgement, and `PublishID` drops a repeat within 5 minutes:
+
+```go
+type PaymentReceived struct {
+	PaymentID string `json:"payment_id"`
+	Cents     int64  `json:"cents"`
+}
+
+func (PaymentReceived) PublishOn() string { return "payments.received" }
+
+func (e PaymentReceived) PublishID() string { return "payment-" + e.PaymentID }
+```
+
+**Send a message that isn't an event**, such as an audit record for another system:
+
+```go
+err := laravelnats.Publish(ctx, "audit.login", LoginAudit{UserID: user.ID})
+```
+
+**Handle each message once in your app.** However many `nats:listen` processes run, one of them handles each order:
+
+```go
+laravelnats.Subscribe("orders.created", func(ctx context.Context, e OrderCreated) error {
+	return mail.To(mail.Addr(e.Email)).Send(ctx, mails.OrderReceipt{OrderID: e.OrderID})
+}),
+```
+
+**Turn a message from another service into a Laravel event.** Your `Listen`, `ListenQueued`, and `ListenAtDispatch` listeners for `OrderProcessed` then handle it:
+
+```go
+laravelnats.Event[events.OrderProcessed]("orders.processed"),
+```
+
+**Update state that every process keeps.** Each `nats:listen` process clears its own cache:
+
+```go
+laravelnats.Subscribe("prices.changed", func(ctx context.Context, e PriceChanged) error {
+	localPrices.Delete(e.SKU)
+	return nil
+}).Fanout(),
+```
+
+**Handle one subject in two separate ways.** Without its own group, the audit handler would split the orders with the receipt handler instead of seeing all of them:
+
+```go
+laravelnats.Subscribe("orders.created", SendReceipt),
+laravelnats.Subscribe("orders.created", RecordAudit).Queue("audit"),
+```
+
+**Handle slow messages in parallel.** Each process resizes up to 8 images at once, which also keeps the client from falling behind and dropping messages:
+
+```go
+laravelnats.Subscribe("images.uploaded", ResizeImage).Concurrency(8),
+```
+
+**Handle each message once, even after downtime.** Payments sent while `nats:listen` is down wait in the stream, and a failure is tried again 4 more times:
+
+```go
+laravelnats.Event[events.PaymentReceived]("payments.received").Durable("payments"),
+```
+
+**Give several apps every stored message.** Each app's consumer is named after its `APP_NAME`, so `shop` and `billing` both get every payment from the same `Durable("payments")`.
+
+**Ask another service and wait**, or **answer requests**: see [Request and reply](#request-and-reply).
 
 ## Embedded server
 
@@ -104,6 +339,13 @@ The app's NATS user needs these permissions and no more. They assume the default
 | Publish `$JS.API.CONSUMER.*.LARAVEL_QUEUES.>`, `$JS.API.CONSUMER.MSG.NEXT.LARAVEL_QUEUES.*` | Create consumers and reserve jobs |
 | Subscribe `_INBOX.>` | Receive replies |
 | Subscribe `laravel.queues.*.jobs` | Wake up on new jobs. Only needed with `NATS_QUEUE_BLOCK_FOR` |
+| Publish the subjects of your events, such as `orders.>` | Publish events. Only needed when you publish |
+| Publish the subjects you send requests to, such as `shipping.quote` | Send requests. Only needed with `Request` |
+| Publish `$JS.API.STREAM.NAMES` | Find whether a stream stores a subject. Only needed when you publish or use `Durable` |
+| Subscribe the subjects of your subscriptions, such as `orders.processed` | Handle messages. Only needed for `nats:listen` |
+| Publish `_INBOX.>`, or set `allow_responses` on the user | Answer requests. Only needed with `Reply` |
+| Publish `$JS.API.STREAM.*.LARAVEL_EVENTS` | Set up the events stream. Only needed with `NATS_EVENTS_SUBJECTS` |
+| Publish `$JS.API.CONSUMER.*.<stream>.<consumer>`, `$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>`, `$JS.ACK.<stream>.<consumer>.>` | Create, read, and acknowledge each durable subscription's consumer. Only needed with `Durable` |
 
 **Anyone who can publish to `laravel.queues.>` can queue a job that your workers run**, so grant it only to your application.
 
@@ -179,3 +421,33 @@ These cases differ from the `database` driver:
 - Delays use the NATS server's clock, so `client.Travel` in tests doesn't bring a delayed job forward.
 - `Sizes` reports approximate counts. JetStream keeps released jobs and jobs with expired leases in `Reserved` while they await redelivery, even after an immediate release or once a retry delay ends. `OldestPending` excludes these jobs. If you autoscale workers, don't rely on `Pending` alone to scale to zero. A worker may still be able to take a job.
 - A schedule fires at the earliest 250 ms after it comes due.
+
+## Limits of events and messages
+
+Core NATS, which `Subscribe`, `Event`, `Fanout`, `Queue`, `Request`, `Reply`, and a publish to an unstored subject use, delivers each message at most once:
+
+- **A message sent while no subscriber is connected is lost.** This includes the gap while `nats:listen` restarts, a deploy, a network break, and the moment `laravel dev` hands the embedded server to another process.
+- **A failed handler isn't tried again.** The error is reported, and the message is gone.
+- **A subscriber that falls behind loses messages.** The client keeps up to 500,000 messages or 64 MB for each subscription, then drops new ones, and the server cuts off a client that reads too slowly. Use `Concurrency`, more processes, or `Durable`.
+- **Order holds only within one process and one subscription at a concurrency of 1.** A queue group spreads messages across processes, so two messages can finish in either order.
+- **A message holds at most the server's `max_payload`, 1 MB by default.** A larger publish fails. Put large data, such as images, somewhere else and send a reference.
+
+JetStream, which `Durable` and a publish to a stored subject use, stores messages but brings its own limits:
+
+- **Delivery is at least once.** A message can arrive twice, such as after a crash or a missed acknowledgement, so make durable handlers idempotent.
+- **`PublishID` deduplicates only within the stream's duplicate window.** That is 5 minutes for `LARAVEL_EVENTS` and 2 minutes by default for streams you create. A repeat after the window is stored again.
+- **A stream keeps messages only up to its limits.** `LARAVEL_EVENTS` keeps them for 7 days. A consumer that is down longer misses the older ones, and a stream that reaches a size limit deletes its oldest messages.
+- **A new durable consumer starts with new messages.** It doesn't replay what the stream stored before the consumer was first created.
+- **A retried message comes after the messages behind it**, so durable subscriptions don't keep order through failures.
+- **A stored publish waits for the stream's acknowledgement**, so it is slower than a core publish, and a dispatch fails when the stream is unavailable.
+- **A durable subscription goes to one process of each app.** It can't fan out to every process, and it can't serve requests.
+- **The package checks a subject without a stream again only after a minute.** A stream created in that minute stores the messages, but publishers don't wait for its acknowledgement until the check.
+
+These limits come from the package:
+
+- **A publish isn't part of the database transaction.** It runs after the commit, so a crash between the commit and the publish loses the message. A transactional outbox would close the gap, and the package doesn't have one.
+- **A failed publish fails the dispatch**, and the event's later listeners don't run.
+- **Messages are JSON.** The handler's type sets what decodes: unknown fields are ignored, missing fields are zero, and a message that doesn't decode is reported and dropped.
+- **`laravel dev` doesn't run `nats:listen`**, so run it yourself and restart it after a change.
+- **Tests don't publish or request** unless `cfg.PublishInTests` is set.
+- **NATS can't be a broadcasting connection.** Laravel for Go v0.3.0 accepts only `reverb`, `log`, and `discard` for WebSockets.

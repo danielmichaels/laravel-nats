@@ -1,9 +1,10 @@
 // Package laravelnats adds a NATS JetStream queue connection named nats to
-// a Laravel application. Install it in bootstrap/app.go:
+// a Laravel application, and publishes the application's [Publishable]
+// events to NATS. Install it in bootstrap/app.go:
 //
 //	Packages: []laravel.Package{laravelnats.Install()},
 //
-// and select it with QUEUE_CONNECTION=nats.
+// and select the queue with QUEUE_CONNECTION=nats.
 package laravelnats
 
 import (
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
@@ -67,6 +69,20 @@ type Config struct {
 	// for servers with handshake_first. NATS_TLS_HANDSHAKE_FIRST sets it.
 	TLSFirst bool
 
+	// Subscriptions are the subjects that the nats:listen command handles.
+	Subscriptions []Subscription
+	// EventsSubjects are the subjects that the package's events stream
+	// stores, for durable subscriptions. NATS_EVENTS_SUBJECTS sets them,
+	// separated by commas. Without them, the package creates no stream.
+	EventsSubjects []string
+	// EventsStream is the name of the events stream. NATS_EVENTS_STREAM
+	// sets it, and it defaults to LARAVEL_EVENTS.
+	EventsStream string
+
+	// PublishInTests publishes events and messages from Publish when the
+	// application runs its tests, where publishing otherwise does nothing.
+	PublishInTests bool
+
 	// Driver holds the stream, subject, replicas, and blocking time.
 	// NATS_QUEUE_STREAM, NATS_QUEUE_SUBJECT, NATS_QUEUE_REPLICAS, and
 	// NATS_QUEUE_BLOCK_FOR (in seconds) set them.
@@ -76,6 +92,9 @@ type Config struct {
 	// as nats.UserJWT with a signing callback.
 	NATSOptions []nats.Option
 }
+
+// eventsMaxAge is how long the events stream keeps a message.
+const eventsMaxAge = 7 * 24 * time.Hour
 
 // Package installs the nats queue connection.
 type Package struct {
@@ -94,21 +113,23 @@ func Install(configure ...func(cfg *Config)) *Package {
 func (p *Package) Register(app *laravel.Registrar) error {
 	env := app.Env()
 	cfg := Config{
-		URL:          env.String("NATS_URL", ""),
-		EmbeddedPort: env.Int("NATS_EMBEDDED_PORT", nats.DefaultPort),
-		EmbeddedDir:  env.String("NATS_EMBEDDED_DIR", app.Config().App.StoragePath("nats")),
-		Queue:        env.String("NATS_QUEUE", "default"),
-		Token:        env.String("NATS_TOKEN", ""),
-		User:         env.String("NATS_USER", ""),
-		Password:     env.String("NATS_PASSWORD", ""),
-		NKeySeed:     env.String("NATS_NKEY_SEED", ""),
-		Credentials:  env.String("NATS_CREDS", ""),
-		UserJWT:      env.String("NATS_USER_JWT", ""),
-		UserSeed:     env.String("NATS_USER_SEED", ""),
-		TLSCA:        env.String("NATS_TLS_CA", ""),
-		TLSCert:      env.String("NATS_TLS_CERT", ""),
-		TLSKey:       env.String("NATS_TLS_KEY", ""),
-		TLSFirst:     env.Bool("NATS_TLS_HANDSHAKE_FIRST", false),
+		URL:            env.String("NATS_URL", ""),
+		EmbeddedPort:   env.Int("NATS_EMBEDDED_PORT", nats.DefaultPort),
+		EmbeddedDir:    env.String("NATS_EMBEDDED_DIR", app.Config().App.StoragePath("nats")),
+		Queue:          env.String("NATS_QUEUE", "default"),
+		Token:          env.String("NATS_TOKEN", ""),
+		User:           env.String("NATS_USER", ""),
+		Password:       env.String("NATS_PASSWORD", ""),
+		NKeySeed:       env.String("NATS_NKEY_SEED", ""),
+		Credentials:    env.String("NATS_CREDS", ""),
+		UserJWT:        env.String("NATS_USER_JWT", ""),
+		UserSeed:       env.String("NATS_USER_SEED", ""),
+		TLSCA:          env.String("NATS_TLS_CA", ""),
+		TLSCert:        env.String("NATS_TLS_CERT", ""),
+		TLSKey:         env.String("NATS_TLS_KEY", ""),
+		TLSFirst:       env.Bool("NATS_TLS_HANDSHAKE_FIRST", false),
+		EventsSubjects: env.List("NATS_EVENTS_SUBJECTS"),
+		EventsStream:   env.String("NATS_EVENTS_STREAM", "LARAVEL_EVENTS"),
 		Driver: Options{
 			Stream:   env.String("NATS_QUEUE_STREAM", "LARAVEL_QUEUES"),
 			Subject:  env.String("NATS_QUEUE_SUBJECT", "laravel.queues"),
@@ -135,13 +156,29 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		url = e.url()
 		options = append(options, nats.SetCustomDialer(e))
 	}
-	d := Connect(url, cfg.Driver, options...)
-	if shared {
-		d.shared = e
+	c := dial(url, options...)
+	c.shared = e
+	c.muted = app.Config().App.Env == config.Testing && !cfg.PublishInTests
+	c.events = jetstream.StreamConfig{
+		Name:       cfg.EventsStream,
+		Subjects:   cfg.EventsSubjects,
+		Retention:  jetstream.LimitsPolicy,
+		Storage:    jetstream.FileStorage,
+		Replicas:   max(cfg.Driver.Replicas, 1),
+		Duplicates: duplicateWindow,
+		MaxAge:     eventsMaxAge,
 	}
+	d := newDriver(c, cfg.Driver)
 	d.embedded = shared || cfg.Embedded != nil
 	d.production = app.Config().App.Env == config.Production
 	app.QueueConnection("nats", queue.Connection{Driver: d, Queue: cfg.Queue})
+	app.Services(c)
+	app.Listeners(laravel.Listen(c.publishEvent))
+	listen, err := newListen(c, app.Config().App.Name, cfg.Subscriptions)
+	if err != nil {
+		return err
+	}
+	app.Commands(listen)
 
 	return nil
 }
