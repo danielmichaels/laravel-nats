@@ -490,11 +490,78 @@ func TestTheStoreKeepsTheLimitsOfAnExistingBucket(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := stream.CachedInfo().Config
-	if cfg.Description != "ops" || cfg.MaxMsgsPerSubject != 5 || cfg.MaxBytes != 1<<30 || cfg.MaxMsgSize != 4096 || cfg.Compression != jetstream.S2Compression {
-		t.Errorf("the store reset the bucket's limits to description %q, history %d, max bytes %d, max value %d, compression %v",
-			cfg.Description, cfg.MaxMsgsPerSubject, cfg.MaxBytes, cfg.MaxMsgSize, cfg.Compression)
+	if cfg.Description != "ops" || cfg.MaxBytes != 1<<30 || cfg.MaxMsgSize != 4096 || cfg.Compression != jetstream.S2Compression {
+		t.Errorf("the store reset the bucket's limits to description %q, max bytes %d, max value %d, compression %v",
+			cfg.Description, cfg.MaxBytes, cfg.MaxMsgSize, cfg.Compression)
 	}
-	if !cfg.AllowMsgTTL || cfg.AllowDirect {
-		t.Errorf("the bucket has AllowMsgTTL %v and AllowDirect %v, want true and false", cfg.AllowMsgTTL, cfg.AllowDirect)
+	if !cfg.AllowMsgTTL || cfg.AllowDirect || cfg.MaxMsgsPerSubject != 1 {
+		t.Errorf("the bucket has AllowMsgTTL %v, AllowDirect %v, and history %d, want true, false, and 1",
+			cfg.AllowMsgTTL, cfg.AllowDirect, cfg.MaxMsgsPerSubject)
+	}
+}
+
+// On a bucket that kept history, a key's old revision would become its
+// value again once the purge marker or the newer value expired.
+func TestRemovedKeysStayGoneOnABucketWithHistory(t *testing.T) {
+	srv := runServer(t)
+	js, err := jetstream.New(mustConnect(t, srv.ClientURL()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := js.CreateKeyValue(t.Context(), jetstream.KeyValueConfig{Bucket: "TEST_CACHE", History: 5}); err != nil {
+		t.Fatal(err)
+	}
+	s := cacheStoreOn(t, srv.ClientURL(), 1)
+	ctx := t.Context()
+	for _, key := range []string{"forgotten", "replaced"} {
+		if err := s.Put(ctx, key, []byte("old"), time.Hour); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Forget(ctx, "forgotten"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Put(ctx, "replaced", []byte("new"), time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.AcquireLock(ctx, "lock", "a", time.Hour); !ok || err != nil {
+		t.Fatalf("AcquireLock returned %v, %v", ok, err)
+	}
+	if ok, err := s.ReleaseLock(ctx, "lock", "a"); !ok || err != nil {
+		t.Fatalf("ReleaseLock returned %v, %v", ok, err)
+	}
+
+	for deadline := time.Now().Add(4 * time.Second); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
+		for _, key := range []string{"forgotten", "replaced"} {
+			if got := get(t, s, key); got == "old" {
+				t.Fatalf("the old value of %s came back", key)
+			}
+		}
+		if owner, err := s.LockOwner(ctx, "lock"); owner != "" || err != nil {
+			t.Fatalf("the released lock is held by %q again (%v)", owner, err)
+		}
+	}
+	if ok, err := s.AcquireLock(ctx, "lock", "b", time.Minute); !ok || err != nil {
+		t.Errorf("a new owner couldn't take the released lock: %v, %v", ok, err)
+	}
+}
+
+// Deleting the bucket releases the locks, and the cache keeps working.
+func TestTheStoreSetsUpADeletedBucketAgain(t *testing.T) {
+	s := cacheStores(t, 1)[0]
+	ctx := t.Context()
+	if err := s.Put(ctx, "k", []byte("1"), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.js.DeleteStream(ctx, "KV_TEST_CACHE"); err != nil {
+		t.Fatal(err)
+	}
+	// The first call after the delete fails, and finds the bucket gone.
+	_, _ = s.Get(ctx, "k")
+	if err := s.Put(ctx, "k", []byte("2"), time.Minute); err != nil {
+		t.Fatalf("Put after the bucket was deleted returned %v, want the store to set it up again", err)
+	}
+	if got := get(t, s, "k"); got != "2" {
+		t.Errorf("Get returned %q, want 2", got)
 	}
 }

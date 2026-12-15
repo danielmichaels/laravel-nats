@@ -404,7 +404,7 @@ nats kv get LARAVEL_CACHE 'v.laravel_cache_users=3Acount'
 - `Forget` and a released lock write a purge marker, which the server removes after a second.
 - `Flush`, and so `cache:clear`, purges the `v.>` keys and keeps the locks, so it doesn't release the scheduler's locks.
 - Reads go to the stream's leader, so a process sees a lock or value that another process just wrote.
-- When the bucket already exists, such as one you made with `nats kv add`, the store keeps its limits, such as a size cap or max age. It changes only what it needs: it turns on per-message TTLs, turns off direct reads, and raises the replicas to `NATS_QUEUE_REPLICAS`. It never lowers them.
+- When the bucket already exists, such as one you made with `nats kv add`, the store keeps its limits, such as a size cap. It changes only what it needs: it turns on per-message TTLs, turns off direct reads, sets the history to 1, and raises the replicas to `NATS_QUEUE_REPLICAS`. It never lowers them. Setting the history to 1 discards the older revisions of each key, because an old revision would become a key's value again once a newer one expired or was removed.
 
 ### Limits of the cache
 
@@ -415,7 +415,8 @@ nats kv get LARAVEL_CACHE 'v.laravel_cache_users=3Acount'
 - **Long keys are hashed.** A subject must fit the server's 4 KB control line, so a key longer than 512 bytes once escaped is stored under `=H` and its SHA-256. `nats kv ls` shows the hash rather than the key.
 - **A value holds at most the server's `max_payload`**, 1 MB by default.
 - **Other KV clients ignore `Laravel-Expires`.** `nats kv get` can show a value for up to a second after it expired, until the server removes it.
-- **Purging the bucket releases every lock.** If you purge or delete `KV_LARAVEL_CACHE` by hand, `OnOneRunner` can run a task twice in that minute, and `WithoutOverlapping` can let runs overlap.
+- **Purging the bucket releases every lock.** If you purge or delete `KV_LARAVEL_CACHE` by hand, `OnOneRunner` can run a task twice in that minute, and `WithoutOverlapping` can let runs overlap. After a delete, the next cache call in each process fails, and the call after it creates the bucket again.
+- **A max age on the bucket removes values and locks before they expire.** A lock taken for 24 hours by `WithoutOverlapping` is gone once the bucket's max age passes, so a run can overlap the one before it. The store keeps a max age that you set, such as with `nats kv add --ttl`, and logs a warning when it starts. Leave it unset.
 - **One replica can lose recent writes**, as the queue can. Set `NATS_QUEUE_REPLICAS=3` in production, which the cache bucket shares.
 
 ## Embedded server

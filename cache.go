@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strconv"
 	"strings"
@@ -66,9 +67,11 @@ func (s *cacheStore) ready(ctx context.Context) (jetstream.JetStream, jetstream.
 	name := "KV_" + s.bucket
 	subjects := []string{"$KV." + s.bucket + ".>"}
 	// An existing bucket keeps the limits an operator gave it. The store
-	// turns on per-message TTLs, raises the replicas, and turns off direct
-	// reads, so reads go to the stream's leader and a process reads a lock
-	// or value that another process just wrote.
+	// turns on per-message TTLs, raises the replicas, keeps one revision of
+	// each key, so a removed key's old value doesn't return when its purge
+	// marker expires, and turns off direct reads, so reads go to the
+	// stream's leader and a process reads a lock or value that another
+	// process just wrote.
 	stream, err := js.Stream(ctx, name)
 	switch {
 	case errors.Is(err, jetstream.ErrStreamNotFound):
@@ -84,9 +87,14 @@ func (s *cacheStore) ready(ctx context.Context) (jetstream.JetStream, jetstream.
 		})
 	case err == nil:
 		cfg := stream.CachedInfo().Config
-		if !cfg.AllowMsgTTL || cfg.AllowDirect || cfg.Replicas < s.replicas || !slices.Equal(cfg.Subjects, subjects) {
-			cfg.AllowMsgTTL, cfg.AllowDirect, cfg.Replicas, cfg.Subjects = true, false, max(cfg.Replicas, s.replicas), subjects
+		if !cfg.AllowMsgTTL || cfg.AllowDirect || cfg.MaxMsgsPerSubject != 1 || cfg.Replicas < s.replicas || !slices.Equal(cfg.Subjects, subjects) {
+			cfg.AllowMsgTTL, cfg.AllowDirect, cfg.MaxMsgsPerSubject = true, false, 1
+			cfg.Replicas, cfg.Subjects = max(cfg.Replicas, s.replicas), subjects
 			stream, err = js.UpdateStream(ctx, cfg)
+		}
+		if cfg.MaxAge > 0 {
+			slog.WarnContext(ctx, "the cache bucket has a max age, which removes values and locks before they expire",
+				"bucket", s.bucket, "max_age", cfg.MaxAge)
 		}
 	}
 	if err != nil {
@@ -95,6 +103,18 @@ func (s *cacheStore) ready(ctx context.Context) (jetstream.JetStream, jetstream.
 	s.js, s.stream = js, stream
 
 	return js, stream, nil
+}
+
+// gone returns err, and sets the bucket up again on the next call when err
+// says the bucket no longer exists, such as after someone deleted it.
+func (s *cacheStore) gone(err error) error {
+	if errors.Is(err, jetstream.ErrStreamNotFound) || errors.Is(err, jetstream.ErrNoStreamResponse) {
+		s.mu.Lock()
+		s.js, s.stream = nil, nil
+		s.mu.Unlock()
+	}
+
+	return err
 }
 
 // entry is the last message of a key. A key without a message has
@@ -116,7 +136,7 @@ func (s *cacheStore) read(ctx context.Context, subject string) (entry, error) {
 		return entry{}, nil
 	}
 	if err != nil {
-		return entry{}, err
+		return entry{}, s.gone(err)
 	}
 	e := entry{value: msg.Data, seq: msg.Sequence, live: msg.Header.Get(operationHeader) == ""}
 	if expires := msg.Header.Get(expiresHeader); expires != "" {
@@ -141,7 +161,7 @@ func (s *cacheStore) publish(ctx context.Context, msg *nats.Msg, seq *uint64) er
 	}
 	_, err = js.PublishMsg(ctx, msg, opts...)
 
-	return err
+	return s.gone(err)
 }
 
 // swap reads subject and writes the message that next returns for what it
@@ -307,7 +327,7 @@ func (s *cacheStore) Flush(ctx context.Context) error {
 		return err
 	}
 
-	return stream.Purge(ctx, jetstream.WithPurgeSubject("$KV."+s.bucket+".v.>"))
+	return s.gone(stream.Purge(ctx, jetstream.WithPurgeSubject("$KV."+s.bucket+".v.>")))
 }
 
 // AcquireLock takes the lock name for owner for ttl unless another owner
