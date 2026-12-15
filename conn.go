@@ -56,8 +56,9 @@ func (c *conn) get() (*nats.Conn, error) {
 	return c.nc, nil
 }
 
-// eventStream creates or updates the events stream the first time it is
-// called, when the application lists subjects for it.
+// eventStream creates or updates the events stream, when the application
+// lists subjects for it. It does nothing after it succeeds, until
+// storeEvent finds the stream gone.
 func (c *conn) eventStream(ctx context.Context, nc *nats.Conn) error {
 	if len(c.events.Subjects) == 0 {
 		return nil

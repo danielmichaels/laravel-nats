@@ -105,6 +105,8 @@ The message is the event's JSON, `{"order_id":42}`, with no Laravel envelope, so
 
 When a JetStream stream stores the subject, the dispatch waits for the stream to acknowledge the message. Give the event a `PublishID() string` method, and the stream drops copies with the same ID. When no stream stores the subject, clients that aren't connected miss the message. The package remembers which subjects a stream stores. When a publish to the stream fails, such as after the stream is deleted, the next publish looks again. A subject without a stream is checked again after a minute, so a stream created later, or JetStream that was still starting, is found then.
 
+A subject of `NATS_EVENTS_SUBJECTS` always goes to the events stream, and the publish succeeds only when the stream acknowledges the message. When the stream is gone, such as after someone deletes it while the app runs, the publish creates it again and tries once more. The publish never falls back to a core publish for these subjects, so it fails when no stream stores the message.
+
 A failed publish fails the dispatch, and the event's later listeners don't run. To publish a message that isn't an event, call `laravelnats.Publish(ctx, "audit.login", v)`.
 
 In tests, which run with `APP_ENV=testing`, publishing does nothing, so tests need no NATS server. To publish in a test, set `cfg.PublishInTests = true` in `Install`.
@@ -467,7 +469,7 @@ JetStream, which `Durable` and a publish to a stored subject use, stores message
 - **A stored publish waits for the stream's acknowledgement**, so it is slower than a core publish, and a dispatch fails when the stream is unavailable.
 - **A durable subscription goes to one process of each app**, unless it uses `Fanout`. It can't serve requests.
 - **A durable fanout consumer lives as long as its process.** A process that restarts starts with new messages, so it misses what the stream stored while it was down, unless the subscription replays. A process cut off for more than 5 minutes creates its consumer again and misses nothing that the stream still keeps.
-- **The package checks a subject without a stream again only after a minute.** A stream created in that minute stores the messages, but publishers don't wait for its acknowledgement until the check.
+- **The package checks a subject without a stream again only after a minute.** A stream created in that minute stores the messages, but publishers don't wait for its acknowledgement until the check. Subjects of `NATS_EVENTS_SUBJECTS` aren't checked this way: each publish to them waits for the events stream.
 
 These limits come from the package:
 

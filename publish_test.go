@@ -183,6 +183,45 @@ func TestNATSEventsMaxAgeSetsHowLongTheStreamKeepsMessages(t *testing.T) {
 	}
 }
 
+// After the events stream is deleted, a publish to a subject of
+// NATS_EVENTS_SUBJECTS creates the stream again and stores the message.
+func TestAPublishCreatesTheEventsStreamAgainAfterItIsDeleted(t *testing.T) {
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL(), "NATS_EVENTS_SUBJECTS": "payments.>"}, publishInTests)
+	ctx := client.Context()
+	if err := Publish(ctx, "payments.received", order{N: 1}); err != nil {
+		t.Fatal(err)
+	}
+	nc, err := Connection(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	js, err := jetstream.New(nc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := js.DeleteStream(t.Context(), "LARAVEL_EVENTS"); err != nil {
+		t.Fatal(err)
+	}
+
+	for n := range 2 {
+		if err := Publish(ctx, "payments.received", order{N: n + 2}); err != nil {
+			t.Fatalf("publish %d after the stream was deleted: %v", n+1, err)
+		}
+	}
+	stream, err := js.Stream(t.Context(), "LARAVEL_EVENTS")
+	if err != nil {
+		t.Fatalf("the events stream wasn't created again: %v", err)
+	}
+	info, err := stream.Info(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.State.Msgs != 2 {
+		t.Errorf("the events stream has %d messages, want both publishes after it was deleted", info.State.Msgs)
+	}
+}
+
 // A publish to a subject that NATS_EVENTS_SUBJECTS doesn't list works when
 // the events stream can't be created.
 func TestAnUnrelatedPublishDoesntNeedTheEventsStream(t *testing.T) {

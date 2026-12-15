@@ -40,8 +40,10 @@ type Publishable interface {
 // the application carried by ctx. When a JetStream stream stores subject,
 // Publish waits for the stream to acknowledge the message. Otherwise it
 // sends the message without an acknowledgement, and subscribers that aren't
-// connected miss it. When the application runs its tests, Publish does
-// nothing, unless Config.PublishInTests is set.
+// connected miss it. A subject of Config.EventsSubjects always goes to a
+// stream: Publish creates the events stream again when it is gone, and
+// fails when no stream stores the message. When the application runs its
+// tests, Publish does nothing, unless Config.PublishInTests is set.
 func Publish(ctx context.Context, subject string, v any) error {
 	return laravel.ServicesOf[*conn](ctx).publish(ctx, subject, "", v)
 }
@@ -72,15 +74,13 @@ func (c *conn) publish(ctx context.Context, subject, id string, v any) error {
 	if err != nil {
 		return err
 	}
-	if c.storesEvents(subject) {
-		if err := c.eventStream(ctx, nc); err != nil {
-			return err
-		}
-	}
 	msg := nats.NewMsg(subject)
 	msg.Data = data
 	if id != "" {
 		msg.Header.Set(jetstream.MsgIDHeader, id)
+	}
+	if c.storesEvents(subject) {
+		return c.storeEvent(ctx, nc, msg)
 	}
 
 	stored, err := c.stored(ctx, nc, subject)
@@ -99,6 +99,35 @@ func (c *conn) publish(ctx context.Context, subject, id string, v any) error {
 		// publish looks for it again.
 		c.streams.Delete(subject)
 		return fmt.Errorf("laravelnats: publish to %s: %w", subject, err)
+	}
+
+	return nil
+}
+
+// storeEvent publishes msg to the events stream, and succeeds only when a
+// stream stores it. When no stream takes msg, such as after someone
+// deleted the events stream, storeEvent creates the stream again and
+// publishes msg once more.
+func (c *conn) storeEvent(ctx context.Context, nc *nats.Conn, msg *nats.Msg) error {
+	js, err := jetstream.New(nc)
+	if err != nil {
+		return err
+	}
+	if err := c.eventStream(ctx, nc); err != nil {
+		return err
+	}
+	_, err = js.PublishMsg(ctx, msg)
+	if errors.Is(err, jetstream.ErrNoStreamResponse) {
+		c.eventsMu.Lock()
+		c.eventsReady = false
+		c.eventsMu.Unlock()
+		if err := c.eventStream(ctx, nc); err != nil {
+			return err
+		}
+		_, err = js.PublishMsg(ctx, msg)
+	}
+	if err != nil {
+		return fmt.Errorf("laravelnats: publish to %s: %w", msg.Subject, err)
 	}
 
 	return nil
