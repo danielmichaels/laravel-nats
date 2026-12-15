@@ -83,6 +83,50 @@ A failed publish fails the dispatch, and the event's later listeners don't run. 
 
 In tests, which run with `APP_ENV=testing`, publishing does nothing, so tests need no NATS server. To publish in a test, set `cfg.PublishInTests = true` in `Install`.
 
+## Handle messages
+
+List the subjects to handle in `Install`. Each handler takes a context and the message decoded from JSON, as a listener does:
+
+```go
+laravelnats.Install(func(cfg *laravelnats.Config) {
+	cfg.Subscriptions = []laravelnats.Subscription{
+		laravelnats.Subscribe("orders.processed", MarkOrderComplete),
+		laravelnats.Subscribe("prices.updated", ForgetPrice).Fanout(),
+		laravelnats.Subscribe("images.uploaded", ResizeImage).Concurrency(8),
+	}
+})
+
+func MarkOrderComplete(ctx context.Context, e OrderProcessed) error {
+	return event.Dispatch(ctx, e)
+}
+```
+
+The `nats:listen` command runs the subscriptions. `laravel dev` doesn't start it, so run it in another terminal, next to the web server and the queue worker, and restart it after you change its code:
+
+```shell
+go run . nats:listen
+```
+
+Run as many `nats:listen` processes as you need. Each subscription joins a queue group named after `APP_NAME`, so each message goes to one process. `nats:listen` warns while `APP_NAME` is still `Laravel`, because other apps may have that name too and would then take some of the messages. `Fanout` gives every process every message, such as to clear a cache each process keeps. To subscribe twice to one subject, give one subscription its own group with `Queue("name")`.
+
+`nats:listen` is the same binary with another argument, so it needs no servers of its own. In Kubernetes, run it as a second container in the pod that runs the queue worker. It then scales with the workers, and each container drains its own work when the pod stops:
+
+```yaml
+containers:
+  - name: worker
+    image: your-app
+    args: ["queue:work"]
+  - name: listener
+    image: your-app
+    args: ["nats:listen"]
+```
+
+Run it in its own deployment only when message load and job load grow apart.
+
+A process handles one message of a subscription at a time, in order, unless `Concurrency(n)` lets it handle `n` at once. When a handler falls behind, the client drops messages, so raise the concurrency or run more processes. On SIGTERM, `nats:listen` stops taking messages, handles the ones it already received, and exits.
+
+These subscriptions don't store messages, so a message sent while no `nats:listen` runs is lost, and the handler's error or a message that doesn't decode is reported, not tried again.
+
 ## Embedded server
 
 `laravel dev` runs the web server and the queue worker as separate processes, so they share one embedded server. The first process to use the queue starts the server on `127.0.0.1:4222`, and the others connect to it. When that process stops, as it does each time `laravel dev` rebuilds, the next process to reconnect starts the server again with the jobs it kept. A lock on `storage/nats` keeps two processes from running a server on it at once.
@@ -130,6 +174,7 @@ The app's NATS user needs these permissions and no more. They assume the default
 | Subscribe `laravel.queues.*.jobs` | Wake up on new jobs. Only needed with `NATS_QUEUE_BLOCK_FOR` |
 | Publish the subjects of your events, such as `orders.>` | Publish events. Only needed when you publish |
 | Publish `$JS.API.STREAM.NAMES` | Find whether a stream stores an event's subject. Only needed when you publish |
+| Subscribe the subjects of your subscriptions, such as `orders.processed` | Handle messages. Only needed for `nats:listen` |
 
 **Anyone who can publish to `laravel.queues.>` can queue a job that your workers run**, so grant it only to your application.
 

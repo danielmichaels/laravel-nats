@@ -68,6 +68,9 @@ type Config struct {
 	// for servers with handshake_first. NATS_TLS_HANDSHAKE_FIRST sets it.
 	TLSFirst bool
 
+	// Subscriptions are the subjects that the nats:listen command handles.
+	Subscriptions []Subscription
+
 	// PublishInTests publishes events and messages from Publish when the
 	// application runs its tests, where publishing otherwise does nothing.
 	PublishInTests bool
@@ -149,6 +152,11 @@ func (p *Package) Register(app *laravel.Registrar) error {
 	app.QueueConnection("nats", queue.Connection{Driver: d, Queue: cfg.Queue})
 	app.Services(c)
 	app.Listeners(laravel.Listen(c.publishEvent))
+	listen, err := newListen(c, app.Config().App.Name, cfg.Subscriptions)
+	if err != nil {
+		return err
+	}
+	app.Commands(listen)
 
 	return nil
 }
