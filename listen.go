@@ -5,11 +5,14 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 
 	laravel "go.laravel.com"
 	"go.laravel.com/console"
@@ -32,7 +35,24 @@ type Subscription struct {
 	// loops reports whether the event that the subscription dispatches
 	// publishes to its own subject.
 	loops bool
+	// durable names the JetStream consumer of a durable subscription.
+	durable string
+	// tries is how many times a durable subscription handles a message
+	// before it gives up, and backoff is the wait before each retry.
+	tries   int
+	backoff []time.Duration
 }
+
+// ackWait is how long the server waits for a durable subscription to
+// settle a message. A running handler tells the server it is still
+// working every third of it.
+const ackWait = 30 * time.Second
+
+// permanent is an error that trying the message again can't fix, such as
+// a message that doesn't decode.
+type permanent struct{ error }
+
+func (p permanent) Unwrap() error { return p.error }
 
 // Subscribe returns a [Subscription] that decodes each message on subject
 // from JSON into a T and calls handle with it. subject may have wildcards,
@@ -46,7 +66,7 @@ func Subscribe[T any](subject string, handle func(ctx context.Context, msg T) er
 		handle: func(ctx context.Context, data []byte) error {
 			var msg T
 			if err := json.Unmarshal(data, &msg); err != nil {
-				return fmt.Errorf("decode it into %T: %w", msg, err)
+				return permanent{fmt.Errorf("decode it into %T: %w", msg, err)}
 			}
 			return handle(ctx, msg)
 		},
@@ -66,7 +86,7 @@ func Subscribe[T any](subject string, handle func(ctx context.Context, msg T) er
 func Event[T any](subject string) Subscription {
 	s := Subscribe(subject, func(ctx context.Context, e T) error {
 		if loops(e, subject) {
-			return fmt.Errorf("the event %T would publish to %s, which the subscription receives, so it isn't dispatched", e, subject)
+			return permanent{fmt.Errorf("the event %T would publish to %s, which the subscription receives, so it isn't dispatched", e, subject)}
 		}
 		return event.Dispatch(ctx, e)
 	})
@@ -81,6 +101,26 @@ func loops(e any, subject string) bool {
 	p, ok := e.(Publishable)
 
 	return ok && p.PublishOn() != "" && server.SubjectsCollide(p.PublishOn(), subject)
+}
+
+// Durable returns a copy of s that reads the messages from the JetStream
+// stream that stores its subject, through the durable consumer name.
+// Messages sent while no nats:listen runs wait in the stream. The
+// consumer starts with the messages stored after it is first created. Its
+// name starts with APP_NAME, so another application that uses the same name
+// gets every message too.
+// When the handler returns an error or panics, the message is tried again
+// after 1s, 10s, 1m, and 5m, and after the fifth try it is reported and
+// dropped. A message that doesn't decode is reported and dropped at once.
+// The application's nats:listen processes share the consumer, so each
+// message goes to one of them, and a durable subscription can't fan out.
+// Handlers must be idempotent, because a message can arrive twice.
+func (s Subscription) Durable(name string) Subscription {
+	s.durable = name
+	s.tries = 5
+	s.backoff = []time.Duration{time.Second, 10 * time.Second, time.Minute, 5 * time.Minute}
+
+	return s
 }
 
 // Fanout returns a copy of s that gives every message to every nats:listen
@@ -137,6 +177,17 @@ func newListen(c *conn, appName string, subscriptions []Subscription) (*listenCo
 			return nil, fmt.Errorf("laravelnats: the event of the subscription to %s publishes to a subject that %s matches, so it would receive its own messages forever: publish it to another subject", s.subject, s.subject)
 		case s.concurrency < 1:
 			return nil, fmt.Errorf("laravelnats: the subscription to %s has a concurrency of %d: give it 1 or more", s.subject, s.concurrency)
+		case s.durable != "" && (s.fanout || s.queue != ""):
+			return nil, fmt.Errorf("laravelnats: the durable subscription to %s also fans out or has a queue group: a durable consumer gives each message to one process, so remove Fanout and Queue", s.subject)
+		case s.durable != "":
+			s.durable = group + "_" + s.durable
+			key := [2]string{"durable", s.durable}
+			if seen[key] {
+				return nil, fmt.Errorf("laravelnats: two subscriptions use the durable consumer %s: give each its own name", s.durable)
+			}
+			seen[key] = true
+			l.subscriptions = append(l.subscriptions, s)
+			continue
 		case s.fanout && s.queue != "":
 			return nil, fmt.Errorf("laravelnats: the subscription to %s fans out and has the queue group %s: choose one", s.subject, s.queue)
 		case s.fanout:
@@ -178,30 +229,49 @@ func (l *listenCommand) Run(ctx context.Context, c *console.Console) error {
 		return err
 	}
 	if l.defaultName {
-		c.Warn("APP_NAME is Laravel, so the queue groups may be shared with other apps' listeners, which would take some of the messages: set APP_NAME")
+		c.Warn("APP_NAME is Laravel, so the queue groups and durable consumers may be shared with other apps' listeners, which would take some of the messages: set APP_NAME")
+	}
+
+	if err := l.conn.eventStream(ctx, nc); err != nil {
+		return err
 	}
 
 	// Handlers keep the application but not the cancellation, so a handler
 	// that is running when the process is told to stop can finish.
 	work := context.WithoutCancel(ctx)
 	var running sync.WaitGroup
-	subs := make([]*nats.Subscription, 0, len(l.subscriptions))
+	stops := make([]func(), 0, len(l.subscriptions))
 	defer func() {
-		for _, sub := range subs {
-			closed := sub.StatusChanged(nats.SubscriptionClosed)
-			if sub.Drain() == nil {
-				<-closed
-			}
+		for _, stop := range stops {
+			stop()
 		}
 		running.Wait()
 	}()
 	for _, s := range l.subscriptions {
 		slots := make(chan struct{}, s.concurrency)
-		sub, err := nc.QueueSubscribe(s.subject, s.queue, func(msg *nats.Msg) {
+		start := func(handle func()) {
 			slots <- struct{}{}
 			running.Go(func() {
 				defer func() { <-slots }()
-				if err := handle(work, s, msg); err != nil {
+				handle()
+			})
+		}
+		if s.durable != "" {
+			cc, err := consume(ctx, nc, s, func(msg jetstream.Msg) {
+				start(func() { settle(work, s, msg) })
+			})
+			if err != nil {
+				return err
+			}
+			stops = append(stops, func() {
+				cc.Drain()
+				<-cc.Closed()
+			})
+			continue
+		}
+		sub, err := nc.QueueSubscribe(s.subject, s.queue, func(msg *nats.Msg) {
+			start(func() {
+				if err := handle(work, s, msg.Data); err != nil {
 					laravel.Report(work, fmt.Errorf("laravelnats: handle a message on %s: %w", msg.Subject, err))
 				}
 			})
@@ -209,25 +279,101 @@ func (l *listenCommand) Run(ctx context.Context, c *console.Console) error {
 		if err != nil {
 			return fmt.Errorf("laravelnats: subscribe to %s: %w", s.subject, err)
 		}
-		subs = append(subs, sub)
+		stops = append(stops, func() {
+			closed := sub.StatusChanged(nats.SubscriptionClosed)
+			if sub.Drain() == nil {
+				<-closed
+			}
+		})
 	}
 	if err := nc.Flush(); err != nil {
 		return fmt.Errorf("laravelnats: subscribe: %w", err)
 	}
-	c.Infof("Listening to %d NATS subscriptions.", len(subs))
+	c.Infof("Listening to %d NATS subscriptions.", len(stops))
 	<-ctx.Done()
 
 	return nil
 }
 
+// consume creates or updates the durable consumer of s on the stream that
+// stores its subject, and passes each message to handle.
+func consume(ctx context.Context, nc *nats.Conn, s Subscription, handle jetstream.MessageHandler) (jetstream.ConsumeContext, error) {
+	js, err := jetstream.New(nc)
+	if err != nil {
+		return nil, err
+	}
+	stream, err := js.StreamNameBySubject(ctx, s.subject)
+	switch {
+	case errors.Is(err, jetstream.ErrStreamNotFound):
+		return nil, fmt.Errorf("laravelnats: no stream stores %s, which the durable subscription %s reads: add the subject to NATS_EVENTS_SUBJECTS, or create a stream for it", s.subject, s.durable)
+	case err != nil:
+		return nil, fmt.Errorf("laravelnats: find the stream that stores %s: %w", s.subject, err)
+	}
+	consumer, err := js.CreateOrUpdateConsumer(ctx, stream, jetstream.ConsumerConfig{
+		Durable:       s.durable,
+		FilterSubject: s.subject,
+		DeliverPolicy: jetstream.DeliverNewPolicy,
+		AckPolicy:     jetstream.AckExplicitPolicy,
+		AckWait:       ackWait,
+		MaxDeliver:    s.tries,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("laravelnats: create the consumer %s on the stream %s: %w", s.durable, stream, err)
+	}
+	cc, err := consumer.Consume(handle, jetstream.PullMaxMessages(s.concurrency))
+	if err != nil {
+		return nil, fmt.Errorf("laravelnats: read the consumer %s: %w", s.durable, err)
+	}
+
+	return cc, nil
+}
+
+// settle handles msg of the durable subscription s, then acknowledges it,
+// tries it again later, or reports it and drops it after its last try.
+func settle(ctx context.Context, s Subscription, msg jetstream.Msg) {
+	done := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(ackWait / 3)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				_ = msg.InProgress()
+			}
+		}
+	}()
+	err := handle(ctx, s, msg.Data())
+	close(done)
+	if err == nil {
+		if err := msg.Ack(); err != nil {
+			laravel.Report(ctx, fmt.Errorf("laravelnats: acknowledge a message on %s: %w", msg.Subject(), err))
+		}
+		return
+	}
+
+	tries := s.tries
+	if meta, err := msg.Metadata(); err == nil {
+		tries = int(meta.NumDelivered)
+	}
+	if errors.As(err, new(permanent)) || tries >= s.tries {
+		_ = msg.Term()
+		laravel.Report(ctx, fmt.Errorf("laravelnats: handle a message on %s, try %d of %d: %w", msg.Subject(), tries, s.tries, err))
+		return
+	}
+	slog.WarnContext(ctx, "a NATS message failed and will be tried again", "subject", msg.Subject(), "try", tries, "error", err)
+	_ = msg.NakWithDelay(s.backoff[min(max(tries, 1), len(s.backoff))-1])
+}
+
 // handle runs s's handler for msg, and returns a panic as an error so one
 // message can't stop the process.
-func handle(ctx context.Context, s Subscription, msg *nats.Msg) (err error) {
+func handle(ctx context.Context, s Subscription, data []byte) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("the handler panicked: %v", r)
 		}
 	}()
 
-	return s.handle(ctx, msg.Data)
+	return s.handle(ctx, data)
 }

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -12,6 +14,7 @@ import (
 	"github.com/nats-io/nats.go"
 
 	laravel "go.laravel.com"
+	"go.laravel.com/config"
 	"go.laravel.com/console"
 	"go.laravel.com/laraveltest"
 )
@@ -22,17 +25,24 @@ type order struct {
 
 // listen runs nats:listen for subs in client's application until the
 // returned stop is called, as SIGTERM would.
-func listen(t *testing.T, s *server.Server, client *laraveltest.Client, subs ...Subscription) (stop func() error) {
+func listen(t *testing.T, _ *server.Server, client *laraveltest.Client, subs ...Subscription) (stop func() error) {
 	t.Helper()
-	l, err := newListen(laravel.ServicesOf[*conn](client.Context()), "My App", subs)
+	l, err := newListen(laravel.ServicesOf[*conn](client.Context()), config.From(client.Context()).App.Name, subs)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(client.Context())
 	done := make(chan error, 1)
-	before := s.NumSubscriptions()
-	go func() { done <- l.Run(ctx, console.New(nil, io.Discard, io.Discard)) }()
-	waitFor(t, func() bool { return s.NumSubscriptions() >= before+uint32(len(subs)) })
+	ready := &readyWriter{ready: make(chan struct{})}
+	go func() { done <- l.Run(ctx, console.New(nil, io.Discard, ready)) }()
+	select {
+	case <-ready.ready:
+	case err := <-done:
+		cancel()
+		t.Fatalf("nats:listen stopped before it listened: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("nats:listen didn't start listening")
+	}
 
 	var err2 error
 	var stopped atomic.Bool
@@ -46,6 +56,19 @@ func listen(t *testing.T, s *server.Server, client *laraveltest.Client, subs ...
 	t.Cleanup(func() { _ = stop() })
 
 	return stop
+}
+
+// readyWriter closes ready when nats:listen says it listens.
+type readyWriter struct {
+	once  sync.Once
+	ready chan struct{}
+}
+
+func (w *readyWriter) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), "Listening") {
+		w.once.Do(func() { close(w.ready) })
+	}
+	return len(p), nil
 }
 
 // send publishes each message to subject from a client outside the
@@ -216,4 +239,68 @@ func TestSubscriptionsToOneSubjectNeedTheirOwnGroups(t *testing.T) {
 	if _, err := newListen(nil, "app", []Subscription{Subscribe("a", h), Subscribe("a", h).Queue("audit"), Subscribe("a", h).Fanout()}); err != nil {
 		t.Error(err)
 	}
+}
+
+func TestADurableSubscriptionGetsMessagesSentWhileItWasStopped(t *testing.T) {
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL(), "NATS_EVENTS_SUBJECTS": "payments.>"}, publishInTests)
+	var got atomic.Int64
+	sub := Subscribe("payments.received", func(_ context.Context, o order) error { got.Add(int64(o.N)); return nil }).Durable("payments")
+	if err := listen(t, s, client, sub)(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Publish(client.Context(), "payments.received", order{N: 5}); err != nil {
+		t.Fatal(err)
+	}
+	listen(t, s, client, sub)
+	waitFor(t, func() bool { return got.Load() == 5 })
+}
+
+var badDecodes atomic.Int64
+
+type badOrder struct{}
+
+func (*badOrder) UnmarshalJSON([]byte) error {
+	badDecodes.Add(1)
+	return errors.New("bad message")
+}
+
+func TestADurableSubscriptionRetriesFailuresButNotBadMessages(t *testing.T) {
+	badDecodes.Store(0)
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL(), "NATS_EVENTS_SUBJECTS": "payments.>"})
+	var calls [3]atomic.Int64
+	retry := Subscribe("payments.retry", func(_ context.Context, o order) error {
+		if n := calls[o.N].Add(1); o.N == 2 || n < 2 {
+			return errors.New("failed")
+		}
+		return nil
+	}).Durable("retry")
+	bad := Subscribe("payments.bad", func(context.Context, badOrder) error { return nil }).Durable("bad")
+	for _, sub := range []*Subscription{&retry, &bad} {
+		sub.tries, sub.backoff = 3, []time.Duration{10 * time.Millisecond}
+	}
+	listen(t, s, client, retry, bad)
+
+	send(t, s, "payments.bad", `{}`)
+	send(t, s, "payments.retry", `{"n":1}`, `{"n":2}`)
+	waitFor(t, func() bool { return calls[1].Load() >= 2 && calls[2].Load() >= 3 })
+	time.Sleep(200 * time.Millisecond)
+	if calls[1].Load() != 2 || calls[2].Load() != 3 || badDecodes.Load() != 1 {
+		t.Errorf("handled the message that fails once %d times, the one that always fails %d times, and decoded the bad one %d times, want 2, 3, and 1",
+			calls[1].Load(), calls[2].Load(), badDecodes.Load())
+	}
+}
+
+func TestAppsWithTheSameDurableNameEachGetEveryMessage(t *testing.T) {
+	s := runServer(t)
+	var shop, billing atomic.Int64
+	for name, got := range map[string]*atomic.Int64{"shop": &shop, "billing": &billing} {
+		client := newApp(t, map[string]string{"NATS_URL": s.ClientURL(), "NATS_EVENTS_SUBJECTS": "payments.>", "APP_NAME": name})
+		listen(t, s, client, Subscribe("payments.received", func(context.Context, order) error { got.Add(1); return nil }).Durable("payments"))
+	}
+
+	send(t, s, "payments.received", `{"n":1}`, `{"n":2}`)
+	waitFor(t, func() bool { return shop.Load() == 2 && billing.Load() == 2 })
 }

@@ -129,6 +129,24 @@ A process handles one message of a subscription at a time, in order, unless `Con
 
 These subscriptions don't store messages, so a message sent while no `nats:listen` runs is lost, and the handler's error or a message that doesn't decode is reported, not tried again.
 
+### Durable subscriptions
+
+For messages you must not lose, such as payments, read them from a JetStream stream with `Durable`:
+
+```go
+laravelnats.Event[events.PaymentReceived]("payments.received").Durable("payments"),
+```
+
+```shell
+NATS_EVENTS_SUBJECTS=payments.>
+```
+
+`Durable("payments")` creates a durable consumer on the stream that stores the subject. The consumer is named after `APP_NAME` and `payments`, such as `shop_payments`, so another app that also uses `Durable("payments")` gets every message too. Messages sent while no `nats:listen` runs wait in the stream. The consumer starts with the messages stored after it is first created, so adding a subscription doesn't replay old ones. The app's `nats:listen` processes share the consumer, so each message goes to one of them, and a durable subscription can't use `Fanout` or `Queue`.
+
+When the handler or a listener returns an error or panics, the message is tried again after 1 second, 10 seconds, 1 minute, and 5 minutes. After the fifth try, it is reported and dropped. A message that doesn't decode is reported and dropped at once. A message can arrive more than once, such as after a crash, so make the handlers idempotent. While a handler runs, `nats:listen` tells the server it is still working, so slow handlers aren't delivered twice.
+
+The package never creates a stream for subjects it doesn't own. Set `NATS_EVENTS_SUBJECTS` to the subjects the package's stream stores, separated by commas, and it creates `LARAVEL_EVENTS` (or `NATS_EVENTS_STREAM`) for them, with `NATS_QUEUE_REPLICAS` replicas. That stream keeps each message for 7 days. To read a stream that someone else owns, leave its subjects out of `NATS_EVENTS_SUBJECTS`, and `Durable` finds it by subject. The app refuses to start `nats:listen` when no stream stores a durable subscription's subject.
+
 ## Embedded server
 
 `laravel dev` runs the web server and the queue worker as separate processes, so they share one embedded server. The first process to use the queue starts the server on `127.0.0.1:4222`, and the others connect to it. When that process stops, as it does each time `laravel dev` rebuilds, the next process to reconnect starts the server again with the jobs it kept. A lock on `storage/nats` keeps two processes from running a server on it at once.
@@ -177,6 +195,8 @@ The app's NATS user needs these permissions and no more. They assume the default
 | Publish the subjects of your events, such as `orders.>` | Publish events. Only needed when you publish |
 | Publish `$JS.API.STREAM.NAMES` | Find whether a stream stores an event's subject. Only needed when you publish |
 | Subscribe the subjects of your subscriptions, such as `orders.processed` | Handle messages. Only needed for `nats:listen` |
+| Publish `$JS.API.STREAM.*.LARAVEL_EVENTS` | Set up the events stream. Only needed with `NATS_EVENTS_SUBJECTS` |
+| Publish `$JS.API.CONSUMER.*.<stream>.<consumer>`, `$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>`, `$JS.ACK.<stream>.<consumer>.>` | Create, read, and acknowledge each durable subscription's consumer. Only needed with `Durable` |
 
 **Anyone who can publish to `laravel.queues.>` can queue a job that your workers run**, so grant it only to your application.
 

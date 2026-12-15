@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 
 	laravel "go.laravel.com"
 )
@@ -24,9 +25,13 @@ type conn struct {
 	muted bool
 	// streams maps each subject published to whether a stream stores it.
 	streams sync.Map
+	// events is the stream that keeps the subjects of NATS_EVENTS_SUBJECTS.
+	// It has no subjects when the application lists none.
+	events jetstream.StreamConfig
 
-	mu sync.Mutex
-	nc *nats.Conn
+	mu          sync.Mutex
+	nc          *nats.Conn
+	eventsReady bool
 }
 
 // get returns the connection, and connects first if needed.
@@ -42,6 +47,35 @@ func (c *conn) get() (*nats.Conn, error) {
 	}
 
 	return c.nc, nil
+}
+
+// eventStream creates or updates the events stream the first time it is
+// called, when the application lists subjects for it.
+func (c *conn) eventStream(ctx context.Context, nc *nats.Conn) error {
+	if len(c.events.Subjects) == 0 {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.eventsReady {
+		return nil
+	}
+	js, err := jetstream.New(nc)
+	if err != nil {
+		return err
+	}
+	replicas, err := replicasOf(ctx, js, c.events.Name)
+	if err != nil {
+		return err
+	}
+	stream := c.events
+	stream.Replicas = max(replicas, stream.Replicas)
+	if _, err := js.CreateOrUpdateStream(ctx, stream); err != nil {
+		return fmt.Errorf("laravelnats: create the stream %s for NATS_EVENTS_SUBJECTS: %w", stream.Name, err)
+	}
+	c.eventsReady = true
+
+	return nil
 }
 
 // Close closes the connection if conn made it, and stops the shared

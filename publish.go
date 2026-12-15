@@ -71,6 +71,9 @@ func (c *conn) publish(ctx context.Context, subject, id string, v any) error {
 	if err != nil {
 		return err
 	}
+	if err := c.eventStream(ctx, nc); err != nil {
+		return err
+	}
 	msg := nats.NewMsg(subject)
 	msg.Data = data
 	if id != "" {
