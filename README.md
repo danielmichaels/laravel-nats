@@ -138,7 +138,7 @@ Now send 100 catalog snapshots of about 1 MB each with a core `Publish`, which n
 curl 'localhost:8000/catalog?count=100'
 ```
 
-Each `nats:listen` process falls behind, and the client drops the snapshots past its limit of 64 MB. Each process logs a warning, sometimes more than once, with the total it dropped so far:
+Each `nats:listen` process falls behind, and the client drops the snapshots past its limit of 64 MB. Each process logs a warning with the number of snapshots it had dropped when it warned. The first warning comes as soon as dropping begins, so its count can be well below the final total, and later warnings may follow:
 
 ```text
 WARN a NATS subscription fell behind and dropped messages: raise its Concurrency, run more nats:listen processes, or make it Durable subject=catalog.snapshot dropped=18
@@ -187,7 +187,7 @@ The order still succeeds, after about 5 seconds, while the publish waits for NAT
 
 ```text
 messages in the outbox: 1
-message 2 to orders.placed: durable publish, 0 failed attempts, next try at 12:36:13
+message 2 to orders.placed: durable publish, 0 failed attempts, next try at 12:36:13 UTC
 ```
 
 Stop the web server, as if it crashed. The outbox relay in `nats:listen` tries the row every 10 seconds and logs an error each time, but a try while NATS is down doesn't count as a failed attempt. Start NATS again. The relay publishes the row within about 10 seconds, and `nats:listen` logs `shipping the order` for the second order. The example keeps its database in `examples/outbox/database.sqlite` and NATS in `examples/outbox/storage/nats`.

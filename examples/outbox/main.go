@@ -122,7 +122,7 @@ func showOutbox(r *web.Request) *web.Response {
 		if row.Durable {
 			publish = "durable"
 		}
-		text += fmt.Sprintf("message %d to %s: %s publish, %d failed attempts, next try at %s\n", row.ID, row.Subject, publish, row.Attempts, row.AvailableAt.Format(time.TimeOnly))
+		text += fmt.Sprintf("message %d to %s: %s publish, %d failed attempts, next try at %s UTC\n", row.ID, row.Subject, publish, row.Attempts, row.AvailableAt.UTC().Format(time.TimeOnly))
 	}
 
 	return web.Text(text)
