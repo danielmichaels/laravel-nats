@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -286,4 +287,28 @@ func testRelayAfterCommit(t *testing.T, databaseURL string) {
 	if n := len(got); n != 1 {
 		t.Errorf("the message was published %d times, want once", n)
 	}
+}
+
+// longEvent has a PublishID longer than a database's default string column.
+type longEvent struct{}
+
+func (longEvent) PublishOn() string { return "orders.created" }
+
+func (longEvent) PublishID() string { return strings.Repeat("x", 300) }
+
+func TestTheOutboxTakesALongPublishID(t *testing.T) {
+	eachServer(t, func(t *testing.T, databaseURL string) {
+		s := runServer(t)
+		client := outboxApp(t, s.ClientURL(), databaseURL, laraveltest.RefreshDatabase)
+		got := subscribe(t, s, "orders.created")
+		err := db.Transaction(client.Context(), func(ctx context.Context) error { return event.Dispatch(ctx, longEvent{}) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-got:
+		case <-time.After(5 * time.Second):
+			t.Fatal("didn't get the message")
+		}
+	})
 }
