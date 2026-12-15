@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
+	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -12,6 +14,7 @@ import (
 
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
@@ -331,5 +334,167 @@ func TestADurableMessageThatWaitsForASlotRunsOnce(t *testing.T) {
 	time.Sleep(2 * time.Second)
 	if calls[1].Load() != 1 || calls[2].Load() != 1 {
 		t.Errorf("handled the slow message %d times and the one that waited for it %d times, want each once", calls[1].Load(), calls[2].Load())
+	}
+}
+
+// awayDialer can't reach the server while away is set.
+type awayDialer struct{ away atomic.Bool }
+
+func (d *awayDialer) Dial(network, address string) (net.Conn, error) {
+	if d.away.Load() {
+		return nil, errors.New("away")
+	}
+	return net.Dial(network, address)
+}
+
+// consumers returns how many consumers the stream has.
+func consumers(t *testing.T, s *server.Server, stream string) int {
+	t.Helper()
+	nc, err := nats.Connect(s.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	js, err := jetstream.New(nc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := js.Stream(context.Background(), stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info.CachedInfo().State.Consumers
+}
+
+// Each process of a durable fanout subscription gets every message stored
+// after it starts, even while it is away longer than the server keeps its
+// consumer, and deletes its consumer when it stops.
+func TestADurableFanoutGivesEachProcessEveryMessage(t *testing.T) {
+	s := runServer(t)
+	env := map[string]string{"NATS_URL": s.ClientURL(), "NATS_EVENTS_SUBJECTS": "prices.>"}
+	var got [2]atomic.Int64
+	sub := func(i int) Subscription {
+		return Subscribe("prices.changed", func(_ context.Context, o order) error { got[i].Add(int64(o.N)); return nil }).Durable("prices").Fanout()
+	}
+	stopOther := listen(t, s, newApp(t, env), sub(1))
+	send(t, s, "prices.changed", `{"n":100}`)
+
+	dialer := &awayDialer{}
+	client := newApp(t, env, func(cfg *Config) {
+		cfg.NATSOptions = append(cfg.NATSOptions, nats.SetCustomDialer(dialer), nats.ReconnectWait(50*time.Millisecond))
+	})
+	away := sub(0)
+	away.idle = time.Second
+	listen(t, s, client, away)
+	send(t, s, "prices.changed", `{"n":10}`)
+	waitFor(t, func() bool { return got[0].Load() == 10 })
+
+	nc, err := Connection(client.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dialer.away.Store(true)
+	if err := nc.ForceReconnect(); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return consumers(t, s, "LARAVEL_EVENTS") == 1 })
+	send(t, s, "prices.changed", `{"n":1}`, `{"n":2}`)
+	dialer.away.Store(false)
+	waitFor(t, func() bool { return got[0].Load() >= 13 && got[1].Load() >= 113 })
+	time.Sleep(200 * time.Millisecond)
+	if got[0].Load() != 13 || got[1].Load() != 113 {
+		t.Errorf("the processes handled messages that add up to %d and %d, want 13 for the one that started later and was away, and 113", got[0].Load(), got[1].Load())
+	}
+
+	if err := stopOther(); err != nil {
+		t.Fatal(err)
+	}
+	if n := consumers(t, s, "LARAVEL_EVENTS"); n != 1 {
+		t.Errorf("the stream has %d consumers after one process stopped, want 1", n)
+	}
+}
+
+func TestADurableSubscriptionCanReplayStoredMessages(t *testing.T) {
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL(), "NATS_EVENTS_SUBJECTS": "payments.>"}, publishInTests)
+	var existing, all, since atomic.Int64
+	record := func(got *atomic.Int64) func(context.Context, order) error {
+		return func(_ context.Context, o order) error { got.Add(int64(o.N)); return nil }
+	}
+	if err := listen(t, s, client, Subscribe("payments.received", record(&existing)).Durable("existing"))(); err != nil {
+		t.Fatal(err)
+	}
+	if err := Publish(client.Context(), "payments.received", order{N: 1}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(10 * time.Millisecond)
+	from := time.Now()
+	if err := Publish(client.Context(), "payments.received", order{N: 2}); err != nil {
+		t.Fatal(err)
+	}
+
+	listen(t, s, client,
+		Subscribe("payments.received", record(&existing)).Durable("existing").ReplayAll(),
+		Subscribe("payments.received", record(&all)).Durable("all").ReplayAll(),
+		Subscribe("payments.received", record(&since)).Durable("since").ReplayFrom(from))
+	waitFor(t, func() bool { return existing.Load() >= 3 && all.Load() >= 3 && since.Load() >= 2 })
+	time.Sleep(100 * time.Millisecond)
+	if existing.Load() != 3 || all.Load() != 3 || since.Load() != 2 {
+		t.Errorf("the consumers handled messages that add up to %d, %d, and %d, want 3, 3, and 2", existing.Load(), all.Load(), since.Load())
+	}
+}
+
+func TestReplayNeedsADurableSubscriptionWithoutAQueue(t *testing.T) {
+	h := func(context.Context, order) error { return nil }
+	for _, sub := range []Subscription{Subscribe("a", h).ReplayAll(), Subscribe("a", h).Durable("a").Queue("q")} {
+		if _, err := newListen(nil, "app", []Subscription{sub}); err == nil {
+			t.Errorf("%+v is allowed, want an error", sub)
+		}
+	}
+}
+
+// logs records the messages that the default logger writes.
+type logs struct {
+	mu   sync.Mutex
+	text strings.Builder
+}
+
+func (l *logs) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.text.Write(p)
+}
+
+func (l *logs) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.text.String()
+}
+
+func TestASubscriptionThatFallsBehindLogsAWarning(t *testing.T) {
+	written := &logs{}
+	defaultLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(written, nil)))
+	t.Cleanup(func() { slog.SetDefault(defaultLogger) })
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()})
+	nc, err := Connection(client.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := make(chan struct{})
+	defer close(release)
+	sub, err := nc.Subscribe("orders.created", func(*nats.Msg) { <-release })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sub.SetPendingLimits(1, -1); err != nil {
+		t.Fatal(err)
+	}
+
+	send(t, s, "orders.created", `{"n":1}`, `{"n":2}`, `{"n":3}`, `{"n":4}`)
+	waitFor(t, func() bool { return strings.Contains(written.String(), "fell behind") })
+	if !strings.Contains(written.String(), "subject=orders.created") {
+		t.Errorf("the warning is %q, want it to name the subject", written.String())
 	}
 }

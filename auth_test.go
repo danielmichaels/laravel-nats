@@ -14,11 +14,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/nats-io/jwt/v2"
 	"github.com/nats-io/nats-server/v2/server"
+	"github.com/nats-io/nats.go/jetstream"
 	"github.com/nats-io/nkeys"
 
 	"go.laravel.com/laraveltest"
@@ -314,5 +316,49 @@ func TestRequestAndReplyWorkWithOnlyTheDocumentedPermissions(t *testing.T) {
 				t.Errorf("Request returned %+v, %v, want 250 cents", got, err)
 			}
 		})
+	}
+}
+
+// A user with only the documented permissions for events publishes to a
+// stored subject and runs a shared and a fanout durable subscription.
+func TestEventsWorkWithOnlyTheDocumentedPermissions(t *testing.T) {
+	s := runServer(t, func(o *server.Options) {
+		o.Users = []*server.User{{Username: "laravel", Password: "s3cret", Permissions: &server.Permissions{
+			Publish: &server.SubjectPermission{Allow: []string{
+				"payments.>", "$JS.API.STREAM.NAMES", "$JS.API.STREAM.*.LARAVEL_EVENTS",
+				"$JS.API.CONSUMER.*.LARAVEL_EVENTS.>", "$JS.API.CONSUMER.MSG.NEXT.LARAVEL_EVENTS.*", "$JS.ACK.LARAVEL_EVENTS.>",
+			}},
+			Subscribe: &server.SubjectPermission{Allow: []string{"_INBOX.>"}},
+		}}}
+	})
+	client := newApp(t, map[string]string{
+		"NATS_URL": s.ClientURL(), "NATS_USER": "laravel", "NATS_PASSWORD": "s3cret", "NATS_EVENTS_SUBJECTS": "payments.>",
+	}, publishInTests)
+	var shared, fanout atomic.Int64
+	stop := listen(t, s, client,
+		Subscribe("payments.received", func(context.Context, order) error { shared.Add(1); return nil }).Durable("payments"),
+		Subscribe("payments.received", func(context.Context, order) error { fanout.Add(1); return nil }).Durable("audit").Fanout())
+
+	if err := Publish(client.Context(), "payments.received", order{N: 1}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return shared.Load() == 1 && fanout.Load() == 1 })
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	nc, err := Connection(client.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	js, err := jetstream.New(nc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := js.Stream(t.Context(), "LARAVEL_EVENTS")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := stream.CachedInfo().State.Consumers; n != 1 {
+		t.Errorf("the stream has %d consumers after nats:listen stopped, want only the shared one", n)
 	}
 }
