@@ -38,7 +38,7 @@ To use NATS directly, call `laravelnats.Connection(ctx)`. It returns the connect
 
 ## Try it
 
-[examples/basic](examples/basic/main.go) is a small app with one job and a route that queues it. It uses the embedded server, so it needs only Go. Each example is a separate module that uses the latest release of the driver, except `examples/events` and `examples/cache`, which use the code in this repository. From `examples/basic`, run the web server and a worker in two terminals:
+[examples/basic](examples/basic/main.go) is a small app with one job and a route that queues it. It uses the embedded server, so it needs only Go. Each example is a separate module that uses the latest release of the driver, except `examples/events`, `examples/cache`, `examples/stream`, and `examples/outbox`, which use the code in this repository. From `examples/basic`, run the web server and a worker in two terminals:
 
 ```shell
 go run . serve
@@ -108,6 +108,89 @@ for i in 1 2 3 4 5 6; do curl localhost:800$((i % 2))/ping; done
 ```
 
 Run `go run . schedule:work` in two more terminals. Each minute, one of them logs `digest sent` and the other logs `digest skipped`, because the task uses `OnOneRunner`.
+
+[examples/stream](examples/stream/main.go) shows what the `LARAVEL_EVENTS` stream adds: a durable fanout subscription, replay, the stream's max age, and the warning a slow subscription logs. `PriceChanged` has `PublishDurableOn`, so each price change waits until the stream stores it. From `examples/stream`, start the web server and change a price:
+
+```shell
+go run . serve
+curl 'localhost:8000/price?sku=mug&cents=1200'
+```
+
+Wait a minute, change two more prices, and then start `nats:listen` in two more terminals, one after the other:
+
+```shell
+curl 'localhost:8000/price?sku=mug&cents=1300'
+curl 'localhost:8000/price?sku=pen&cents=250'
+go run . nats:listen
+```
+
+The cache subscription is `Durable("prices").Fanout().ReplayFrom(t)`, where `t` is a minute before the process started. So each process logs `cached the price` for the two newer prices, but not for the first one. The history subscription is `Durable("price-history").ReplayAll()`, and one consumer serves both processes, so only the first process logs `recorded the price in the history`, for all three prices. Then change a price:
+
+```shell
+curl 'localhost:8000/price?sku=mug&cents=1400'
+```
+
+Both processes log `cached the price`, because each has its own consumer, and one of them logs `recorded the price in the history`. Stop one `nats:listen` and start it again. It warms its cache again with the prices of the last minute, but the history doesn't replay, because its consumer already exists.
+
+Now send 100 catalog snapshots of about 1 MB each with a core `Publish`, which no stream stores, to a `Fanout` subscription that takes 100 ms for each:
+
+```shell
+curl 'localhost:8000/catalog?count=100'
+```
+
+Each `nats:listen` process falls behind, and the client drops the snapshots past its limit of 64 MB. Each process logs a warning, sometimes more than once, with the total it dropped so far:
+
+```text
+WARN a NATS subscription fell behind and dropped messages: raise its Concurrency, run more nats:listen processes, or make it Durable subject=catalog.snapshot dropped=18
+```
+
+Last, see how long the stream keeps messages:
+
+```shell
+curl 'localhost:8000/stream'
+```
+
+It keeps them for `168h0m0s`, the default of 7 days. Stop everything, start the web server with a max age of a minute, and change a price:
+
+```shell
+NATS_EVENTS_MAX_AGE=1m go run . serve
+curl 'localhost:8000/price?sku=cup&cents=900'
+curl 'localhost:8000/stream'
+```
+
+The web server applies the new max age when it connects, and the stream deletes the prices older than a minute at once. A minute later, `/stream` reports 0 messages. The app keeps the stream in `examples/stream/storage/nats`, so delete that directory to start again.
+
+[examples/outbox](examples/outbox/main.go) places orders in SQLite and publishes each one through the transactional outbox, so an order placed while NATS is down still reaches NATS. Its [.env](examples/outbox/.env) sets `NATS_OUTBOX=true`, the database, and `NATS_URL`, because the example runs its own NATS server, which you can stop while the app runs. From `examples/outbox`, run NATS, the migrations, the web server, and the listener, each in its own terminal:
+
+```shell
+go run github.com/nats-io/nats-server/v2 -a 127.0.0.1 -js -sd storage/nats
+go run . migrate
+go run . serve
+go run . nats:listen
+```
+
+Place an order:
+
+```shell
+curl 'localhost:8000/order?sku=mug'
+curl 'localhost:8000/outbox'
+```
+
+The order and its `OrderPlaced` message are written in one transaction. `OrderPlaced` has `PublishDurableOn`, so its row is a durable publish. After the commit, the package publishes the message to `orders.placed`, waits until the `LARAVEL_EVENTS` stream stores it, and then deletes the row. So `nats:listen` logs `shipping the order`, and the outbox is empty. Now stop NATS and place another order:
+
+```shell
+curl 'localhost:8000/order?sku=pen'
+curl 'localhost:8000/outbox'
+```
+
+The order still succeeds, after about 5 seconds, while the publish waits for NATS. The web server logs that the message wasn't published, and `/outbox` shows the row that waits:
+
+```text
+messages in the outbox: 1
+message 2 to orders.placed: durable publish, 0 failed attempts, next try at 12:36:13
+```
+
+Stop the web server, as if it crashed. The outbox relay in `nats:listen` tries the row every 10 seconds and logs an error each time, but a try while NATS is down doesn't count as a failed attempt. Start NATS again. The relay publishes the row within about 10 seconds, and `nats:listen` logs `shipping the order` for the second order. The example keeps its database in `examples/outbox/database.sqlite` and NATS in `examples/outbox/storage/nats`.
 
 ## Publish events
 
