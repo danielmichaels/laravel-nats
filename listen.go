@@ -439,23 +439,16 @@ func (r *reader) start(ctx context.Context, resume bool) error {
 	case r.s.replay:
 		cfg.DeliverPolicy, cfg.OptStartTime = jetstream.DeliverByStartTimePolicy, &r.s.replayFrom
 	}
+	var consumer jetstream.Consumer
+	var err error
 	if r.s.fanout {
 		// Each process has its own consumer, which it can create again, so
 		// one replica is enough.
 		cfg.Replicas = 1
+		consumer, err = r.js.CreateOrUpdateConsumer(ctx, r.stream, cfg)
 	} else {
-		// The server refuses to change where a consumer starts, so a
-		// shared consumer that exists keeps its start.
-		existing, err := r.js.Consumer(ctx, r.stream, r.name)
-		switch {
-		case err == nil:
-			info := existing.CachedInfo().Config
-			cfg.DeliverPolicy, cfg.OptStartSeq, cfg.OptStartTime = info.DeliverPolicy, info.OptStartSeq, info.OptStartTime
-		case !errors.Is(err, jetstream.ErrConsumerNotFound):
-			return fmt.Errorf("laravelnats: read the consumer %s on the stream %s: %w", r.name, r.stream, err)
-		}
+		consumer, err = r.shared(ctx, cfg)
 	}
-	consumer, err := r.js.CreateOrUpdateConsumer(ctx, r.stream, cfg)
 	if err != nil {
 		return fmt.Errorf("laravelnats: create the consumer %s on the stream %s: %w", r.name, r.stream, err)
 	}
@@ -474,6 +467,28 @@ func (r *reader) start(ctx context.Context, resume bool) error {
 	r.cc = cc
 
 	return nil
+}
+
+// shared creates the consumer that the application's processes share, or
+// updates it. The server refuses to change where a consumer starts, so a
+// consumer that exists keeps its start, even one that another process
+// created a moment ago with another replay time.
+func (r *reader) shared(ctx context.Context, cfg jetstream.ConsumerConfig) (jetstream.Consumer, error) {
+	for {
+		existing, err := r.js.Consumer(ctx, r.stream, r.name)
+		switch {
+		case err == nil:
+			info := existing.CachedInfo().Config
+			cfg.DeliverPolicy, cfg.OptStartSeq, cfg.OptStartTime = info.DeliverPolicy, info.OptStartSeq, info.OptStartTime
+			return r.js.CreateOrUpdateConsumer(ctx, r.stream, cfg)
+		case !errors.Is(err, jetstream.ErrConsumerNotFound):
+			return nil, fmt.Errorf("read the consumer: %w", err)
+		}
+		consumer, err := r.js.CreateConsumer(ctx, r.stream, cfg)
+		if !errors.Is(err, jetstream.ErrConsumerExists) {
+			return consumer, err
+		}
+	}
 }
 
 // finished returns the stream sequence up to which the process finished

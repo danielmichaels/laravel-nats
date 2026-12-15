@@ -3,6 +3,7 @@ package laravelnats
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -496,5 +497,64 @@ func TestASubscriptionThatFallsBehindLogsAWarning(t *testing.T) {
 	waitFor(t, func() bool { return strings.Contains(written.String(), "fell behind") })
 	if !strings.Contains(written.String(), "subject=orders.created") {
 		t.Errorf("the warning is %q, want it to name the subject", written.String())
+	}
+}
+
+// Processes that create a shared consumer at once with different replay
+// times all start, with the start of the one that created it.
+func TestProcessesThatCreateAReplayingConsumerAtOnceAllStart(t *testing.T) {
+	s := runServer(t)
+	// The test makes the stream, so the processes don't update it while
+	// others create consumers, which races inside the embedded server.
+	nc, err := nats.Connect(s.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	js, err := jetstream.New(nc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := js.CreateStream(t.Context(), jetstream.StreamConfig{Name: "PAYMENTS", Subjects: []string{"payments.>"}}); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{"NATS_URL": s.ClientURL()}
+	const processes = 4
+	for round := range 5 {
+		errs := make(chan error, processes)
+		var stops sync.WaitGroup
+		var cancels []context.CancelFunc
+		for i := range processes {
+			client := newApp(t, env)
+			sub := Subscribe("payments.received", func(context.Context, order) error { return nil }).
+				Durable(fmt.Sprintf("replay-%d", round)).ReplayFrom(time.Now().Add(-time.Duration(i+1) * time.Minute))
+			l, err := newListen(laravel.ServicesOf[*conn](client.Context()), "app", []Subscription{sub})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ready := &readyWriter{ready: make(chan struct{})}
+			ctx, cancel := context.WithCancel(client.Context())
+			cancels = append(cancels, cancel)
+			stops.Go(func() {
+				done := make(chan error, 1)
+				go func() { done <- l.Run(ctx, console.New(nil, io.Discard, ready)) }()
+				select {
+				case <-ready.ready:
+					errs <- nil
+					<-done
+				case err := <-done:
+					errs <- err
+				}
+			})
+		}
+		for range processes {
+			if err := <-errs; err != nil {
+				t.Errorf("a process didn't start: %v", err)
+			}
+		}
+		for _, cancel := range cancels {
+			cancel()
+		}
+		stops.Wait()
 	}
 }
