@@ -103,6 +103,9 @@ func TestTestsDontPublishUnlessTheyAsk(t *testing.T) {
 	if err := Publish(client.Context(), "orders.direct", 1); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := Request[int](client.Context(), "orders.price", 1); err == nil {
+		t.Error("Request succeeded in a test that didn't ask to publish, want an error")
+	}
 	if n := s.NumClients(); n != 0 {
 		t.Errorf("the server has %d connections, want none from a test that didn't ask to publish", n)
 	}

@@ -147,6 +147,31 @@ When the handler or a listener returns an error or panics, the message is tried 
 
 The package never creates a stream for subjects it doesn't own. Set `NATS_EVENTS_SUBJECTS` to the subjects the package's stream stores, separated by commas, and it creates `LARAVEL_EVENTS` (or `NATS_EVENTS_STREAM`) for them, with `NATS_QUEUE_REPLICAS` replicas. That stream keeps each message for 7 days. To read a stream that someone else owns, leave its subjects out of `NATS_EVENTS_SUBJECTS`, and `Durable` finds it by subject. The app refuses to start `nats:listen` when no stream stores a durable subscription's subject.
 
+### Request and reply
+
+`Request` sends a message and waits for one answer. Any NATS service can answer it:
+
+```go
+quote, err := laravelnats.Request[ShippingQuote](ctx, "shipping.quote", QuoteRequest{OrderID: 42})
+```
+
+`Request` waits until `ctx` ends, or 5 seconds when `ctx` has no deadline. When nothing listens on the subject, it fails at once with an error that wraps `nats.ErrNoResponders`. When the service answers with an error in the `Nats-Service-Error` header, it returns a `*laravelnats.ServiceError` with the code and description. In tests, `Request` returns an error unless `cfg.PublishInTests` is set.
+
+To answer requests, add a `Reply` to the subscriptions:
+
+```go
+laravelnats.Reply("pricing.quote", func(ctx context.Context, req PriceRequest) (PriceQuote, error) {
+	product, err := model.Find[models.Product](ctx, req.ProductID)
+	if err != nil {
+		return PriceQuote{}, err
+	}
+
+	return PriceQuote{ProductID: product.ID, Cents: product.Price}, nil
+}),
+```
+
+The app's `nats:listen` processes share the requests. When the handler returns an error or panics, the caller gets it in `Nats-Service-Error` with code `500`, and the error is reported. A request that doesn't decode gets code `400`. A reply can use `Queue` and `Concurrency`, but not `Fanout` or `Durable`, because each request needs exactly one answer.
+
 ## Embedded server
 
 `laravel dev` runs the web server and the queue worker as separate processes, so they share one embedded server. The first process to use the queue starts the server on `127.0.0.1:4222`, and the others connect to it. When that process stops, as it does each time `laravel dev` rebuilds, the next process to reconnect starts the server again with the jobs it kept. A lock on `storage/nats` keeps two processes from running a server on it at once.
@@ -272,3 +297,4 @@ These cases differ from the `database` driver:
 - Delays use the NATS server's clock, so `client.Travel` in tests doesn't bring a delayed job forward.
 - `Sizes` reports approximate counts. JetStream keeps released jobs and jobs with expired leases in `Reserved` while they await redelivery, even after an immediate release or once a retry delay ends. `OldestPending` excludes these jobs. If you autoscale workers, don't rely on `Pending` alone to scale to zero. A worker may still be able to take a job.
 - A schedule fires at the earliest 250 ms after it comes due.
+

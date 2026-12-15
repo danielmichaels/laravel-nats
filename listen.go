@@ -32,6 +32,8 @@ type Subscription struct {
 	fanout      bool
 	concurrency int
 	handle      func(ctx context.Context, data []byte) error
+	// reply answers a request, for a subscription made with Reply.
+	reply func(ctx context.Context, data []byte) ([]byte, error)
 	// loops reports whether the event that the subscription dispatches
 	// publishes to its own subject.
 	loops bool
@@ -171,12 +173,14 @@ func newListen(c *conn, appName string, subscriptions []Subscription) (*listenCo
 	seen := map[[2]string]bool{}
 	for i, s := range subscriptions {
 		switch {
-		case s.handle == nil || s.subject == "":
+		case (s.handle == nil && s.reply == nil) || s.subject == "":
 			return nil, fmt.Errorf("laravelnats: Config.Subscriptions[%d] has no subject: make it with laravelnats.Subscribe", i)
 		case s.loops:
 			return nil, fmt.Errorf("laravelnats: the event of the subscription to %s publishes to a subject that %s matches, so it would receive its own messages forever: publish it to another subject", s.subject, s.subject)
 		case s.concurrency < 1:
 			return nil, fmt.Errorf("laravelnats: the subscription to %s has a concurrency of %d: give it 1 or more", s.subject, s.concurrency)
+		case s.reply != nil && (s.fanout || s.durable != ""):
+			return nil, fmt.Errorf("laravelnats: the reply on %s fans out or is durable: each request needs one answer, so remove Fanout and Durable", s.subject)
 		case s.durable != "" && (s.fanout || s.queue != ""):
 			return nil, fmt.Errorf("laravelnats: the durable subscription to %s also fans out or has a queue group: a durable consumer gives each message to one process, so remove Fanout and Queue", s.subject)
 		case s.durable != "":
@@ -271,6 +275,10 @@ func (l *listenCommand) Run(ctx context.Context, c *console.Console) error {
 		}
 		sub, err := nc.QueueSubscribe(s.subject, s.queue, func(msg *nats.Msg) {
 			start(func() {
+				if s.reply != nil {
+					respond(work, s, msg)
+					return
+				}
 				if err := handle(work, s, msg.Data); err != nil {
 					laravel.Report(work, fmt.Errorf("laravelnats: handle a message on %s: %w", msg.Subject, err))
 				}
@@ -366,14 +374,19 @@ func settle(ctx context.Context, s Subscription, msg jetstream.Msg) {
 	_ = msg.NakWithDelay(s.backoff[min(max(tries, 1), len(s.backoff))-1])
 }
 
-// handle runs s's handler for msg, and returns a panic as an error so one
-// message can't stop the process.
-func handle(ctx context.Context, s Subscription, data []byte) (err error) {
+// handle runs s's handler for data, and returns a panic as an error so
+// one message can't stop the process.
+func handle(ctx context.Context, s Subscription, data []byte) error {
+	return recovered(func() error { return s.handle(ctx, data) })
+}
+
+// recovered runs run and returns a panic as an error.
+func recovered(run func() error) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("the handler panicked: %v", r)
 		}
 	}()
 
-	return s.handle(ctx, data)
+	return run()
 }
