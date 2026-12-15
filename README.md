@@ -177,5 +177,5 @@ These cases differ from the `database` driver:
 ## Limits
 
 - Delays use the NATS server's clock, so `client.Travel` in tests doesn't bring a delayed job forward.
-- `Sizes` reports a job in a release delay, or with a lapsed lease that no worker has taken yet, as reserved. The server keeps those jobs on the consumer's pending list.
+- `Sizes` reports approximate counts. JetStream keeps released jobs and jobs with expired leases in `Reserved` while they await redelivery, even after an immediate release or once a retry delay ends. `OldestPending` excludes these jobs. If you autoscale workers, don't rely on `Pending` alone to scale to zero. A worker may still be able to take a job.
 - A schedule fires at the earliest 250 ms after it comes due.

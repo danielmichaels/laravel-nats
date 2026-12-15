@@ -489,9 +489,10 @@ func (d *Driver) Clear(ctx context.Context, name string) (int64, error) {
 	return delayed + jobs, nil
 }
 
-// Sizes returns the job counts of queue. The server counts a job whose
-// release delay hasn't passed, or whose lease ran out before another
-// worker took it, as reserved.
+// Sizes returns approximate job counts for the queue. Released jobs and
+// jobs with expired leases count as Reserved while awaiting redelivery.
+// OldestPending excludes them, and Pending can be zero even when a worker
+// can reserve a job immediately.
 func (d *Driver) Sizes(ctx context.Context, name string) (queue.Sizes, error) {
 	b, err := d.ready(ctx)
 	if err != nil {
