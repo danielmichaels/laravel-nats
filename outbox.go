@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go"
-	"github.com/nats-io/nats.go/jetstream"
 	"github.com/nats-io/nuid"
 
 	laravel "go.laravel.com"
@@ -28,6 +27,18 @@ const outboxGrace = 10 * time.Second
 // outboxBatch is how many rows the relay publishes in each run.
 const outboxBatch = 100
 
+// outboxAttempts is how many times the relay tries a row before it reports
+// it and deletes it. With the delays of outboxDelay, that takes about 12
+// hours.
+const outboxAttempts = 20
+
+// outboxDelay is how long the relay waits before it tries a row again
+// after its attempts failed. The wait doubles from 20 seconds up to an
+// hour.
+func outboxDelay(attempts int) time.Duration {
+	return min(outboxGrace<<attempts, time.Hour)
+}
+
 // outboxMigration creates the outbox table.
 var outboxMigration = db.Migration{
 	Name: "2026_12_15_000000_create_nats_outbox_table",
@@ -39,6 +50,8 @@ var outboxMigration = db.Migration{
 			table.Text("msg_id")
 			table.LongText("data")
 			table.Boolean("durable").Default(false)
+			table.Integer("attempts").Default(0)
+			table.Timestamp("available_at").Index()
 			table.Timestamp("created_at")
 		})
 	},
@@ -46,11 +59,12 @@ var outboxMigration = db.Migration{
 
 // outboxRow is a message that waits in the outbox.
 type outboxRow struct {
-	ID      int64  `db:"id"`
-	Subject string `db:"subject"`
-	MsgID   string `db:"msg_id"`
-	Data    string `db:"data"`
-	Durable bool   `db:"durable"`
+	ID       int64  `db:"id"`
+	Subject  string `db:"subject"`
+	MsgID    string `db:"msg_id"`
+	Data     string `db:"data"`
+	Durable  bool   `db:"durable"`
+	Attempts int    `db:"attempts"`
 }
 
 // store writes the message to the outbox in ctx's transaction, and
@@ -66,13 +80,15 @@ func (c *conn) store(ctx context.Context, subject, id string, data []byte, durab
 		id = nuid.Next()
 	}
 	row := outboxRow{Subject: subject, MsgID: id, Data: string(data), Durable: durable}
+	now := date.Now(ctx)
 	var err error
 	row.ID, err = db.Table(outboxTable).InsertGetID(ctx, db.Values{
-		"subject":    subject,
-		"msg_id":     id,
-		"data":       row.Data,
-		"durable":    durable,
-		"created_at": date.Now(ctx),
+		"subject":      subject,
+		"msg_id":       id,
+		"data":         row.Data,
+		"durable":      durable,
+		"available_at": now.Add(outboxGrace),
+		"created_at":   now,
 	})
 	if err != nil {
 		return fmt.Errorf("laravelnats: write the message to %s to the outbox: %w", subject, err)
@@ -121,18 +137,22 @@ func (c *conn) flush(ctx context.Context, row outboxRow) error {
 	return nil
 }
 
-// relay publishes the rows that are older than outboxGrace, such as the
-// rows of a process that crashed between the commit and the publish. It
-// locks the rows it takes, so processes that relay at once take different
-// rows. A row that fails stays for the next run, and the relay goes on to
-// the rows behind it, unless NATS can't take messages now. It keeps the
-// deletes of the rows it published.
+// relay publishes the rows that are due, such as the rows of a process
+// that crashed between the commit and the publish. It locks the rows it
+// takes, so processes that relay at once take different rows. A row that
+// fails waits longer before each next attempt, and the relay goes on to
+// the rows behind it. It stops early only when NATS itself is unreachable.
+// It keeps the deletes of the rows it published.
 func (c *conn) relay(ctx context.Context) error {
+	nc, err := c.get()
+	if err != nil {
+		return err
+	}
 	var failed []error
-	err := db.Transaction(ctx, func(ctx context.Context) error {
+	err = db.Transaction(ctx, func(ctx context.Context) error {
 		rows, err := db.Table(outboxTable).
-			Select("id", "subject", "msg_id", "data", "durable").
-			Where("created_at", "<", date.Now(ctx).Add(-outboxGrace)).
+			Select("id", "subject", "msg_id", "data", "durable", "attempts").
+			Where("available_at", "<=", date.Now(ctx)).
 			OrderBy("id").
 			Limit(outboxBatch).
 			SkipLocked().
@@ -141,11 +161,18 @@ func (c *conn) relay(ctx context.Context) error {
 			return fmt.Errorf("laravelnats: read the outbox: %w", err)
 		}
 		for _, row := range rows {
-			if err := c.flush(ctx, row); err != nil {
-				failed = append(failed, fmt.Errorf("laravelnats: publish the outbox message %d to %s: %w", row.ID, row.Subject, err))
-				if unreachable(err) {
-					break
-				}
+			err := c.flush(ctx, row)
+			if err == nil {
+				continue
+			}
+			failed = append(failed, fmt.Errorf("laravelnats: publish the outbox message %d to %s: %w", row.ID, row.Subject, err))
+			// The rows behind would fail the same way, and this row isn't
+			// at fault, so it keeps its attempts.
+			if !nc.IsConnected() {
+				break
+			}
+			if err := c.retryLater(ctx, row, err); err != nil {
+				return err
 			}
 		}
 		return nil
@@ -154,13 +181,28 @@ func (c *conn) relay(ctx context.Context) error {
 	return errors.Join(append(failed, err)...)
 }
 
-// unreachable reports whether err means that NATS, or the stream that
-// stores a subject, can't take messages now, so the rows behind the one
-// that failed would fail the same way.
-func unreachable(err error) bool {
-	return errors.Is(err, nats.ErrNoServers) || errors.Is(err, nats.ErrConnectionClosed) ||
-		errors.Is(err, nats.ErrTimeout) || errors.Is(err, context.DeadlineExceeded) ||
-		errors.Is(err, jetstream.ErrNoStreamResponse)
+// retryLater counts the failed attempt of row, which failed with cause, and
+// delays its next attempt. After outboxAttempts, it reports the row and
+// deletes it.
+func (c *conn) retryLater(ctx context.Context, row outboxRow, cause error) error {
+	query := db.Table(outboxTable).Where("id", "=", row.ID)
+	attempts := row.Attempts + 1
+	if attempts >= outboxAttempts {
+		laravel.Report(ctx, fmt.Errorf("laravelnats: drop the outbox message %d to %s after %d attempts: %w", row.ID, row.Subject, attempts, cause))
+		if _, err := query.Delete(ctx); err != nil {
+			return fmt.Errorf("laravelnats: delete the outbox message %d: %w", row.ID, err)
+		}
+		return nil
+	}
+	_, err := query.Update(ctx, db.Values{
+		"attempts":     attempts,
+		"available_at": date.Now(ctx).Add(outboxDelay(attempts)),
+	})
+	if err != nil {
+		return fmt.Errorf("laravelnats: delay the outbox message %d: %w", row.ID, err)
+	}
+
+	return nil
 }
 
 // outboxTick runs the relay in each process that runs ticks.

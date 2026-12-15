@@ -13,6 +13,7 @@ import (
 
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 
 	laravel "go.laravel.com"
 	"go.laravel.com/db"
@@ -157,10 +158,11 @@ func testRelaysAtOnce(t *testing.T, databaseURL string) {
 	rows := make([]db.Values, total)
 	for i := range rows {
 		rows[i] = db.Values{
-			"subject":    "orders.created",
-			"msg_id":     strconv.Itoa(i),
-			"data":       "{}",
-			"created_at": time.Now().Add(-time.Minute),
+			"subject":      "orders.created",
+			"msg_id":       strconv.Itoa(i),
+			"data":         "{}",
+			"available_at": time.Now().Add(-time.Minute),
+			"created_at":   time.Now().Add(-time.Minute),
 		}
 	}
 	if err := db.Table(outboxTable).Insert(ctx, rows...); err != nil {
@@ -214,10 +216,7 @@ func TestTheRelayMovesPastARowThatCantPublish(t *testing.T) {
 	client := outboxApp(t, s.ClientURL(), "sqlite::memory:", laraveltest.RefreshDatabase)
 	ctx := client.Context()
 	got := subscribe(t, s, "orders.created")
-	if err := db.Table(outboxTable).Insert(ctx,
-		db.Values{"subject": "orders bad", "msg_id": "bad", "data": "{}", "created_at": time.Now()},
-		db.Values{"subject": "orders.created", "msg_id": "good", "data": "{}", "created_at": time.Now()},
-	); err != nil {
+	if err := db.Table(outboxTable).Insert(ctx, outboxRowValues("orders bad", "bad", "{}", false), outboxRowValues("orders.created", "good", "{}", false)); err != nil {
 		t.Fatal(err)
 	}
 	client.Travel(outboxGrace + time.Second)
@@ -311,4 +310,107 @@ func TestTheOutboxTakesALongPublishID(t *testing.T) {
 			t.Fatal("didn't get the message")
 		}
 	})
+}
+
+// outboxRowValues returns a row that was written a minute ago and is due.
+func outboxRowValues(subject, id, data string, durable bool) db.Values {
+	at := time.Now().Add(-time.Minute)
+	return db.Values{"subject": subject, "msg_id": id, "data": data, "durable": durable, "available_at": at, "created_at": at}
+}
+
+// tooLarge is a message larger than the ORDERS streams of the tests take.
+var tooLarge = `"` + strings.Repeat("x", 1000) + `"`
+
+// Rows that a stream keeps rejecting wait longer after each attempt, so
+// the rows behind them are published, and the relay drops them after
+// outboxAttempts.
+func TestRowsThatFailDontHoldBackTheRowsBehindThem(t *testing.T) {
+	t.Run("sqlite", func(t *testing.T) { testRowsThatFail(t, "sqlite::memory:") })
+	eachServer(t, testRowsThatFail)
+}
+
+func testRowsThatFail(t *testing.T, databaseURL string) {
+	s := runServer(t)
+	client := outboxApp(t, s.ClientURL(), databaseURL, laraveltest.RefreshDatabase)
+	ctx := client.Context()
+	nc, err := nats.Connect(s.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	js, err := jetstream.New(nc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := js.CreateStream(t.Context(), jetstream.StreamConfig{Name: "ORDERS", Subjects: []string{"orders.>"}, MaxMsgSize: 100}); err != nil {
+		t.Fatal(err)
+	}
+	got := subscribe(t, s, "audit.login")
+	rows := make([]db.Values, 0, outboxBatch+1)
+	for i := range outboxBatch {
+		rows = append(rows, outboxRowValues("orders.created", strconv.Itoa(i), tooLarge, true))
+	}
+	rows = append(rows, outboxRowValues("audit.login", "healthy", "{}", false))
+	if err := db.Table(outboxTable).Insert(ctx, rows...); err != nil {
+		t.Fatal(err)
+	}
+	count := func() int {
+		t.Helper()
+		n, err := db.Table(outboxTable).Count(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	for range 2 {
+		_ = client.Tick("laravelnats:outbox")
+	}
+	select {
+	case <-got:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("the row behind %d rows that fail wasn't published", outboxBatch)
+	}
+	for range outboxAttempts - 2 {
+		client.Travel(time.Hour)
+		_ = client.Tick("laravelnats:outbox")
+	}
+	if n := count(); n != outboxBatch {
+		t.Fatalf("the outbox has %d rows after %d attempts, want the %d rows that fail", n, outboxAttempts-1, outboxBatch)
+	}
+	client.Travel(time.Hour)
+	_ = client.Tick("laravelnats:outbox")
+	if n := count(); n != 0 {
+		t.Errorf("the outbox has %d rows after %d attempts, want 0", n, outboxAttempts)
+	}
+	client.AssertReported(jetstream.ErrStreamMessageExceedsMaximum)
+}
+
+// A durable event's row that no stream answers fails only itself, so the relay
+// goes on to the rows behind it in the same run, and the row stays instead
+// of going out as a core publish.
+func TestAStreamThatDoesntAnswerDoesntEndTheRelayRun(t *testing.T) {
+	s := runServer(t)
+	client := outboxApp(t, s.ClientURL(), "sqlite::memory:", laraveltest.RefreshDatabase)
+	ctx := client.Context()
+	got := subscribe(t, s, "audit.login")
+	if err := db.Transaction(ctx, func(ctx context.Context) error { return event.Dispatch(ctx, orderPaid{OrderID: 1}) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Table(outboxTable).Insert(ctx, outboxRowValues("audit.login", "healthy", "{}", false)); err != nil {
+		t.Fatal(err)
+	}
+	client.Travel(outboxGrace + time.Second)
+
+	if err := client.Tick("laravelnats:outbox"); !errors.Is(err, jetstream.ErrNoStreamResponse) {
+		t.Errorf("the relay returned %v, want jetstream.ErrNoStreamResponse", err)
+	}
+	select {
+	case <-got:
+	case <-time.After(time.Second):
+		t.Fatal("the row behind the one for a stream that doesn't answer wasn't published in the same run")
+	}
+	if n, err := db.Table(outboxTable).Count(ctx); err != nil || n != 1 {
+		t.Errorf("the outbox has %d rows (%v), want the row for the stream that doesn't answer", n, err)
+	}
 }
