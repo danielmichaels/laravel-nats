@@ -34,7 +34,7 @@ To use NATS directly, call `laravelnats.Connection(ctx)`. It returns the connect
 
 ## Try it
 
-[examples/basic](examples/basic/main.go) is a small app with one job and a route that queues it. It uses the embedded server, so it needs only Go. Each example is a separate module that uses the latest release of the driver. From `examples/basic`, run the web server and a worker in two terminals:
+[examples/basic](examples/basic/main.go) is a small app with one job and a route that queues it. It uses the embedded server, so it needs only Go. Each example is a separate module that uses the latest release of the driver, except `examples/events`, which uses the code in this repository. From `examples/basic`, run the web server and a worker in two terminals:
 
 ```shell
 go run . serve
@@ -60,6 +60,32 @@ curl 'localhost:8000/ship?order=43'
 ```
 
 Each request dispatches the job with `queue.DeduplicationID("ship-order-<order>")`, and each returns success. The worker logs `order shipped` once for order 42 and once for order 43.
+
+[examples/events](examples/events/main.go) is a shop that talks to a fulfilment service in Python, [service.py](examples/events/service.py), over plain NATS. It uses each kind of message: a core publish, a stored publish, `Event[T]`, a durable subscription, a fanout subscription, `Request`, and `Reply`. From `examples/events`, start the web server and change a price, so the web server connects first and runs the embedded server:
+
+```shell
+go run . serve
+curl 'localhost:8000/price?sku=mug&cents=1200'
+```
+
+Run the listener and the service in two more terminals:
+
+```shell
+go run . nats:listen
+uv run service.py
+```
+
+Then place an order, change the price again, and ask for a shipping quote:
+
+```shell
+curl 'localhost:8000/order?id=42'
+curl 'localhost:8000/price?sku=mug&cents=1200'
+curl 'localhost:8000/quote?items=3'
+```
+
+The order goes to `orders.created`. The service answers with `orders.processed`, which `nats:listen` dispatches as a Laravel event, and with `payments.received`, which the `LARAVEL_EVENTS` stream stores. The service then asks the app for a price, and the app's `Reply` answers. The price change clears the cache in every `nats:listen` process, and the quote is a `Request` that the service answers.
+
+Stop `nats:listen` and place another order to see the difference between core and stored messages. The service still processes the order, but the app loses `orders.processed` and the service's price request gets no responders. When `nats:listen` starts again, it handles the stored payment. This works because `serve` runs the embedded server. If `nats:listen` ran it, stopping `nats:listen` would move the server to another process, and the service would also miss core messages while it reconnected.
 
 ## Publish events
 
