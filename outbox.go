@@ -78,10 +78,22 @@ func (c *conn) store(ctx context.Context, subject, id string, data []byte, durab
 	}
 
 	return db.AfterCommit(ctx, func(ctx context.Context) error {
-		if err := c.flush(ctx, row); err != nil {
+		if err := c.claim(ctx, row); err != nil {
 			slog.WarnContext(ctx, "a committed NATS message wasn't published, so the outbox will try again", "subject", subject, "error", err)
 		}
 		return nil
+	})
+}
+
+// claim locks row and publishes it, unless a relay has taken it or already
+// published it, such as when the transaction took longer than outboxGrace.
+func (c *conn) claim(ctx context.Context, row outboxRow) error {
+	return db.Transaction(ctx, func(ctx context.Context) error {
+		rows, err := db.Table(outboxTable).Select("id").Where("id", "=", row.ID).SkipLocked().Get[outboxRow](ctx)
+		if err != nil || len(rows) == 0 {
+			return err
+		}
+		return c.flush(ctx, row)
 	})
 }
 

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
@@ -235,5 +236,54 @@ func TestTheRelayMovesPastARowThatCantPublish(t *testing.T) {
 	err := db.Transaction(ctx, func(ctx context.Context) error { return Publish(ctx, "orders bad", order{N: 1}) })
 	if !errors.Is(err, nats.ErrBadSubject) {
 		t.Errorf("a publish to a bad subject in a transaction returned %v, want nats.ErrBadSubject", err)
+	}
+}
+
+// A relay that takes a row after its transaction commits, but before the
+// publish that follows the commit, publishes it once between them. This
+// happens when a transaction takes longer than the grace period.
+func TestARowIsPublishedOnceWhenARelayTakesItAfterTheCommit(t *testing.T) {
+	t.Run("sqlite", func(t *testing.T) {
+		testRelayAfterCommit(t, "sqlite://"+filepath.Join(t.TempDir(), "app.sqlite"))
+	})
+	eachServer(t, testRelayAfterCommit)
+}
+
+func testRelayAfterCommit(t *testing.T, databaseURL string) {
+	s := runServer(t)
+	app := outboxApp(t, s.ClientURL(), databaseURL)
+	relay := outboxApp(t, s.ClientURL(), databaseURL)
+	app.Command("migrate").AssertSuccessful()
+	ctx := app.Context()
+	if _, err := db.Table(outboxTable).Delete(ctx); err != nil {
+		t.Fatal(err)
+	}
+	relay.Travel(outboxGrace + time.Second)
+	nc, err := nats.Connect(s.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	got := make(chan *nats.Msg, 8)
+	if _, err := nc.ChanSubscribe("orders.created", got); err != nil {
+		t.Fatal(err)
+	}
+	if err := nc.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	err = db.Transaction(ctx, func(ctx context.Context) error {
+		if err := db.AfterCommit(ctx, func(context.Context) error { return relay.Tick("laravelnats:outbox") }); err != nil {
+			return err
+		}
+		return event.Dispatch(ctx, orderCreated{OrderID: 1})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	time.Sleep(300 * time.Millisecond)
+	if n := len(got); n != 1 {
+		t.Errorf("the message was published %d times, want once", n)
 	}
 }
