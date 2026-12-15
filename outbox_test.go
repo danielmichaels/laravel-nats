@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
 	"strconv"
 	"testing"
 	"time"
@@ -13,28 +14,52 @@ import (
 
 	laravel "go.laravel.com"
 	"go.laravel.com/db"
+	"go.laravel.com/db/postgres"
 	"go.laravel.com/db/sqlite"
 	"go.laravel.com/event"
 	"go.laravel.com/laraveltest"
 )
 
+// postgresURL is the PostgreSQL database that the outbox tests use as well
+// as SQLite, from LARAVEL_NATS_TEST_POSTGRES_URL.
+var postgresURL = os.Getenv("LARAVEL_NATS_TEST_POSTGRES_URL")
+
+// outboxApp returns an application with the outbox on, that connects to
+// NATS at natsURL and to the database at databaseURL.
+func outboxApp(t *testing.T, natsURL, databaseURL string, options ...laraveltest.Option) *laraveltest.Client {
+	t.Helper()
+
+	return laraveltest.New(t, laravel.Options{
+		Packages: []laravel.Package{Install(publishInTests)},
+		Drivers:  []db.Driver{sqlite.Driver, postgres.Driver},
+	}, append([]laraveltest.Option{laraveltest.Env(map[string]string{
+		"NATS_URL":     natsURL,
+		"NATS_OUTBOX":  "true",
+		"DATABASE_URL": databaseURL,
+	})}, options...)...)
+}
+
 // A committed event reaches NATS even when NATS is down at the commit, and
 // a rolled back one never does.
 func TestTheOutboxPublishesCommittedEventsOnly(t *testing.T) {
+	for name, databaseURL := range map[string]string{"sqlite": "sqlite::memory:", "postgres": postgresURL} {
+		t.Run(name, func(t *testing.T) {
+			if databaseURL == "" {
+				t.Skip("LARAVEL_NATS_TEST_POSTGRES_URL isn't set")
+			}
+			testCommittedEventsOnly(t, databaseURL)
+		})
+	}
+}
+
+func testCommittedEventsOnly(t *testing.T, databaseURL string) {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	port := l.Addr().(*net.TCPAddr).Port
 	l.Close()
-	client := laraveltest.New(t, laravel.Options{
-		Packages: []laravel.Package{Install(publishInTests)},
-		Drivers:  []db.Driver{sqlite.Driver},
-	}, laraveltest.Env(map[string]string{
-		"NATS_URL":     "nats://127.0.0.1:" + strconv.Itoa(port),
-		"NATS_OUTBOX":  "true",
-		"DATABASE_URL": "sqlite::memory:",
-	}), laraveltest.RefreshDatabase)
+	client := outboxApp(t, "nats://127.0.0.1:"+strconv.Itoa(port), databaseURL, laraveltest.RefreshDatabase)
 	ctx := client.Context()
 	order := func(id int64, commit bool) {
 		t.Helper()
@@ -97,5 +122,74 @@ func TestTheOutboxPublishesCommittedEventsOnly(t *testing.T) {
 	}
 	if n := rows(); n != 0 {
 		t.Errorf("the outbox has %d rows after every message was published, want 0", n)
+	}
+}
+
+// Two processes that relay at once publish each row once, because each
+// locks the rows it takes.
+func TestRelaysAtOncePublishEachRowOnce(t *testing.T) {
+	if postgresURL == "" {
+		t.Skip("LARAVEL_NATS_TEST_POSTGRES_URL isn't set")
+	}
+	s := runServer(t)
+	first := outboxApp(t, s.ClientURL(), postgresURL)
+	second := outboxApp(t, s.ClientURL(), postgresURL)
+	first.Command("migrate").AssertSuccessful()
+	ctx := first.Context()
+	if _, err := db.Table(outboxTable).Delete(ctx); err != nil {
+		t.Fatal(err)
+	}
+	const total = 2 * outboxBatch
+	rows := make([]db.Values, total)
+	for i := range rows {
+		rows[i] = db.Values{
+			"subject":    "orders.created",
+			"msg_id":     strconv.Itoa(i),
+			"data":       "{}",
+			"created_at": time.Now().Add(-time.Minute),
+		}
+	}
+	if err := db.Table(outboxTable).Insert(ctx, rows...); err != nil {
+		t.Fatal(err)
+	}
+	nc, err := nats.Connect(s.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	got := make(chan *nats.Msg, 2*total)
+	if _, err := nc.ChanSubscribe("orders.created", got); err != nil {
+		t.Fatal(err)
+	}
+	if err := nc.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	errs := make(chan error, 2)
+	for _, client := range []*laraveltest.Client{first, second} {
+		go func() { errs <- client.Tick("laravelnats:outbox") }()
+	}
+	for range 2 {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	seen := map[string]int{}
+	for done := false; !done; {
+		select {
+		case msg := <-got:
+			seen[msg.Header.Get(nats.MsgIdHdr)]++
+		case <-time.After(500 * time.Millisecond):
+			done = true
+		}
+	}
+	for id, n := range seen {
+		if n > 1 {
+			t.Errorf("the message %s was published %d times, want once", id, n)
+		}
+	}
+	if len(seen) != total {
+		t.Errorf("got %d different messages, want %d", len(seen), total)
 	}
 }
