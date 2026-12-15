@@ -226,6 +226,9 @@ func TestAnEventThatPublishesToItsOwnSubscriptionIsRefused(t *testing.T) {
 	if _, err := newListen(nil, "app", []Subscription{Event[orderCreated]("orders.>")}); err == nil {
 		t.Error("Event[orderCreated] on orders.> is allowed, want an error because orderCreated publishes to orders.created")
 	}
+	if _, err := newListen(nil, "app", []Subscription{Event[*orderCreated]("orders.>")}); err == nil {
+		t.Error("Event[*orderCreated] on orders.> is allowed, want an error because orderCreated publishes to orders.created")
+	}
 	if _, err := newListen(nil, "app", []Subscription{Event[orderCreated]("orders.processed")}); err != nil {
 		t.Error(err)
 	}

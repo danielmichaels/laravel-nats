@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -92,6 +93,10 @@ func Event[T any](subject string) Subscription {
 		return event.Dispatch(ctx, e)
 	})
 	var zero T
+	if t := reflect.TypeFor[T](); t.Kind() == reflect.Pointer {
+		// A nil pointer can't call a PublishOn with a value receiver.
+		zero = reflect.New(t.Elem()).Interface().(T)
+	}
 	s.loops = loops(zero, subject)
 
 	return s
