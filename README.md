@@ -151,7 +151,7 @@ containers:
 
 Run it in its own deployment only when message load and job load grow apart.
 
-A process handles one message of a subscription at a time, in order, unless `Concurrency(n)` lets it handle `n` at once. When a handler falls behind, the client drops messages, so raise the concurrency or run more processes. On SIGTERM, `nats:listen` stops taking messages, handles the ones it already received, and exits.
+A process handles one message of a subscription at a time, in order, unless `Concurrency(n)` lets it handle `n` at once. When a handler falls behind, the client drops messages and logs a warning that names the subject and how many it dropped, so raise the concurrency or run more processes. On SIGTERM, `nats:listen` stops taking messages, handles the ones it already received, and exits.
 
 These subscriptions don't store messages, so a message sent while no `nats:listen` runs is lost, and the handler's error or a message that doesn't decode is reported, not tried again.
 
@@ -167,11 +167,19 @@ laravelnats.Event[events.PaymentReceived]("payments.received").Durable("payments
 NATS_EVENTS_SUBJECTS=payments.>
 ```
 
-`Durable("payments")` creates a durable consumer on the stream that stores the subject. The consumer is named after `APP_NAME` and `payments`, such as `shop_payments`, so another app that also uses `Durable("payments")` gets every message too. Messages sent while no `nats:listen` runs wait in the stream. The consumer starts with the messages stored after it is first created, so adding a subscription doesn't replay old ones. The app's `nats:listen` processes share the consumer, so each message goes to one of them, and a durable subscription can't use `Fanout` or `Queue`.
+`Durable("payments")` creates a durable consumer on the stream that stores the subject. The consumer is named after `APP_NAME` and `payments`, such as `shop_payments`, so another app that also uses `Durable("payments")` gets every message too. Messages sent while no `nats:listen` runs wait in the stream. The consumer starts with the messages stored after it is first created, so adding a subscription doesn't replay old ones. The app's `nats:listen` processes share the consumer, so each message goes to one of them. A durable subscription can't use `Queue`.
+
+To start a new consumer with older messages, add `ReplayAll()` for everything the stream keeps, or `ReplayFrom(t)` for the messages stored at or after `t`. Replay applies only when the consumer is created. A consumer that exists keeps its place, so adding `ReplayAll` to a subscription that already runs changes nothing. To replay again, give the subscription a new name:
+
+```go
+laravelnats.Event[events.PaymentReceived]("payments.received").Durable("payments-backfill").ReplayAll(),
+```
+
+`Durable("name").Fanout()` gives every `nats:listen` process every stored message, for state that each process keeps. Each process creates its own consumer when it starts and deletes it when it stops. The consumer keeps messages for its process through a network break or a server restart, and retries failures as a shared consumer does. When a process crashes, the server deletes its consumer after 5 minutes without a reader. A process that is cut off longer than that creates its consumer again after the last message it finished. A process that restarts gets a new consumer, which starts with new messages, unless the subscription also uses `ReplayAll` or `ReplayFrom`.
 
 When the handler or a listener returns an error or panics, the message is tried again after 1 second, 10 seconds, 1 minute, and 5 minutes. After the fifth try, it is reported and dropped. A message that doesn't decode is reported and dropped at once. A message can arrive more than once, such as after a crash, so make the handlers idempotent. From the moment a message arrives until its handler returns, `nats:listen` tells the server it still has the message, so a slow handler, or a message that waits for one, isn't delivered twice.
 
-The package never creates a stream for subjects it doesn't own. Set `NATS_EVENTS_SUBJECTS` to the subjects the package's stream stores, separated by commas, and it creates `LARAVEL_EVENTS` (or `NATS_EVENTS_STREAM`) for them, with `NATS_QUEUE_REPLICAS` replicas. That stream keeps each message for 7 days. To read a stream that someone else owns, leave its subjects out of `NATS_EVENTS_SUBJECTS`, and `Durable` finds it by subject. The app refuses to start `nats:listen` when no stream stores a durable subscription's subject.
+The package never creates a stream for subjects it doesn't own. Set `NATS_EVENTS_SUBJECTS` to the subjects the package's stream stores, separated by commas, and it creates `LARAVEL_EVENTS` (or `NATS_EVENTS_STREAM`) for them, with `NATS_QUEUE_REPLICAS` replicas. That stream keeps each message for 7 days, or for `NATS_EVENTS_MAX_AGE`, such as `72h` or `30d`. Set it to `0` to keep messages until the stream reaches another limit. A max age under 5 minutes also shortens the stream's duplicate window to the max age. The package applies the value each time it connects, so lowering it deletes older messages. To read a stream that someone else owns, leave its subjects out of `NATS_EVENTS_SUBJECTS`, and `Durable` finds it by subject. The app refuses to start `nats:listen` when no stream stores a durable subscription's subject.
 
 ### Request and reply
 
@@ -211,6 +219,8 @@ The app's `nats:listen` processes share the requests. When the handler returns a
 | Handle one subject in two separate ways | `Subscribe(...).Queue("name")` | No |
 | Handle slow messages in parallel | `Subscribe(...).Concurrency(n)` | No |
 | Handle each message once, even after downtime, with retries | `Subscribe(...).Durable("name")` or `Event[T](...).Durable("name")` | Yes |
+| Update state that every process keeps, without losing messages during a network break | `Subscribe(...).Durable("name").Fanout()` | Yes |
+| Handle messages the stream stored before the subscription existed | `.Durable("name").ReplayAll()` or `.ReplayFrom(t)` | Yes |
 | Ask another service and wait for the answer | `Request[T]` | No |
 | Answer requests from other services | `Reply` | No |
 
@@ -290,6 +300,21 @@ laravelnats.Subscribe("images.uploaded", ResizeImage).Concurrency(8),
 laravelnats.Event[events.PaymentReceived]("payments.received").Durable("payments"),
 ```
 
+**Update state in every process, and keep messages through a network break.** Each `nats:listen` process has its own consumer, so each one gets every stored price change:
+
+```go
+laravelnats.Subscribe("prices.changed", func(ctx context.Context, e PriceChanged) error {
+	localPrices.Delete(e.SKU)
+	return nil
+}).Durable("prices").Fanout(),
+```
+
+**Process the history a stream already keeps**, such as when you add a report that needs every past payment:
+
+```go
+laravelnats.Event[events.PaymentReceived]("payments.received").Durable("payment-report").ReplayAll(),
+```
+
 **Give several apps every stored message.** Each app's consumer is named after its `APP_NAME`, so `shop` and `billing` both get every payment from the same `Durable("payments")`.
 
 **Ask another service and wait**, or **answer requests**: see [Request and reply](#request-and-reply).
@@ -345,7 +370,7 @@ The app's NATS user needs these permissions and no more. They assume the default
 | Subscribe the subjects of your subscriptions, such as `orders.processed` | Handle messages. Only needed for `nats:listen` |
 | Publish `_INBOX.>`, or set `allow_responses` on the user | Answer requests. Only needed with `Reply` |
 | Publish `$JS.API.STREAM.*.LARAVEL_EVENTS` | Set up the events stream. Only needed with `NATS_EVENTS_SUBJECTS` |
-| Publish `$JS.API.CONSUMER.*.<stream>.<consumer>`, `$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>`, `$JS.ACK.<stream>.<consumer>.>` | Create, read, and acknowledge each durable subscription's consumer. Only needed with `Durable` |
+| Publish `$JS.API.CONSUMER.*.<stream>.>`, `$JS.API.CONSUMER.MSG.NEXT.<stream>.*`, `$JS.ACK.<stream>.>` | Create, read, acknowledge, and delete the consumers of durable subscriptions, such as `$JS.API.CONSUMER.*.LARAVEL_EVENTS.>`. The create subject ends with the filter subject, and a fanout consumer's name ends with a random ID, so name the stream, not the consumer. Only needed with `Durable` |
 
 **Anyone who can publish to `laravel.queues.>` can queue a job that your workers run**, so grant it only to your application.
 
@@ -428,19 +453,20 @@ Core NATS, which `Subscribe`, `Event`, `Fanout`, `Queue`, `Request`, `Reply`, an
 
 - **A message sent while no subscriber is connected is lost.** This includes the gap while `nats:listen` restarts, a deploy, a network break, and the moment `laravel dev` hands the embedded server to another process.
 - **A failed handler isn't tried again.** The error is reported, and the message is gone.
-- **A subscriber that falls behind loses messages.** The client keeps up to 500,000 messages or 64 MB for each subscription, then drops new ones, and the server cuts off a client that reads too slowly. Use `Concurrency`, more processes, or `Durable`.
+- **A subscriber that falls behind loses messages.** The client keeps up to 500,000 messages or 64 MB for each subscription, then drops new ones and logs a warning, and the server cuts off a client that reads too slowly. Use `Concurrency`, more processes, or `Durable`.
 - **Order holds only within one process and one subscription at a concurrency of 1.** A queue group spreads messages across processes, so two messages can finish in either order.
 - **A message holds at most the server's `max_payload`, 1 MB by default.** A larger publish fails. Put large data, such as images, somewhere else and send a reference.
 
 JetStream, which `Durable` and a publish to a stored subject use, stores messages but brings its own limits:
 
 - **Delivery is at least once.** A message can arrive twice, such as after a crash or a missed acknowledgement, so make durable handlers idempotent.
-- **`PublishID` deduplicates only within the stream's duplicate window.** That is 5 minutes for `LARAVEL_EVENTS` and 2 minutes by default for streams you create. A repeat after the window is stored again.
-- **A stream keeps messages only up to its limits.** `LARAVEL_EVENTS` keeps them for 7 days. A consumer that is down longer misses the older ones, and a stream that reaches a size limit deletes its oldest messages.
-- **A new durable consumer starts with new messages.** It doesn't replay what the stream stored before the consumer was first created.
+- **`PublishID` deduplicates only within the stream's duplicate window.** That is 5 minutes for `LARAVEL_EVENTS`, or `NATS_EVENTS_MAX_AGE` when that is shorter, and 2 minutes by default for streams you create. A repeat after the window is stored again.
+- **A stream keeps messages only up to its limits.** `LARAVEL_EVENTS` keeps them for `NATS_EVENTS_MAX_AGE`, 7 days by default. A consumer that is down longer misses the older ones, and a stream that reaches a size limit deletes its oldest messages.
+- **A new durable consumer starts with new messages**, unless it uses `ReplayAll` or `ReplayFrom`. Replay happens only when the consumer is created, so it can't rewind a consumer that exists.
 - **A retried message comes after the messages behind it**, so durable subscriptions don't keep order through failures.
 - **A stored publish waits for the stream's acknowledgement**, so it is slower than a core publish, and a dispatch fails when the stream is unavailable.
-- **A durable subscription goes to one process of each app.** It can't fan out to every process, and it can't serve requests.
+- **A durable subscription goes to one process of each app**, unless it uses `Fanout`. It can't serve requests.
+- **A durable fanout consumer lives as long as its process.** A process that restarts starts with new messages, so it misses what the stream stored while it was down, unless the subscription replays. A process cut off for more than 5 minutes creates its consumer again and misses nothing that the stream still keeps.
 - **The package checks a subject without a stream again only after a minute.** A stream created in that minute stores the messages, but publishers don't wait for its acknowledgement until the check.
 
 These limits come from the package:

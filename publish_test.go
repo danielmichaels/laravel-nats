@@ -151,3 +151,54 @@ func TestPublishingWorksAgainAfterTheStreamIsDeleted(t *testing.T) {
 		}
 	}
 }
+
+func TestNATSEventsMaxAgeSetsHowLongTheStreamKeepsMessages(t *testing.T) {
+	for value, want := range map[string]time.Duration{"": 7 * 24 * time.Hour, "30d": 30 * 24 * time.Hour, "90m": 90 * time.Minute, "1m": time.Minute, "0": 0} {
+		t.Run(value, func(t *testing.T) {
+			s := runServer(t)
+			env := map[string]string{"NATS_URL": s.ClientURL(), "NATS_EVENTS_SUBJECTS": "payments.>"}
+			if value != "" {
+				env["NATS_EVENTS_MAX_AGE"] = value
+			}
+			client := newApp(t, env, publishInTests)
+			if err := Publish(client.Context(), "payments.received", order{N: 1}); err != nil {
+				t.Fatal(err)
+			}
+			nc, err := Connection(client.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			js, err := jetstream.New(nc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stream, err := js.Stream(t.Context(), "LARAVEL_EVENTS")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := stream.CachedInfo().Config.MaxAge; got != want {
+				t.Errorf("the stream keeps messages for %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+// A publish to a subject that NATS_EVENTS_SUBJECTS doesn't list works when
+// the events stream can't be created.
+func TestAnUnrelatedPublishDoesntNeedTheEventsStream(t *testing.T) {
+	s := runServer(t, func(o *server.Options) { o.JetStream = false })
+	got := subscribe(t, s, "audit.login")
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL(), "NATS_EVENTS_SUBJECTS": "payments.>"}, publishInTests)
+
+	if err := Publish(client.Context(), "audit.login", order{N: 1}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-got:
+	case <-time.After(5 * time.Second):
+		t.Fatal("didn't get the message")
+	}
+	if err := Publish(client.Context(), "payments.received", order{N: 1}); err == nil {
+		t.Error("a publish to a subject of NATS_EVENTS_SUBJECTS worked without the events stream, want an error")
+	}
+}

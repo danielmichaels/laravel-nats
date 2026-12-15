@@ -10,8 +10,11 @@ package laravelnats
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -78,6 +81,10 @@ type Config struct {
 	// EventsStream is the name of the events stream. NATS_EVENTS_STREAM
 	// sets it, and it defaults to LARAVEL_EVENTS.
 	EventsStream string
+	// EventsMaxAge is how long the events stream keeps a message, and 0
+	// keeps it until the stream reaches another limit. NATS_EVENTS_MAX_AGE
+	// sets it as a duration, such as 72h or 30d, and it defaults to 7 days.
+	EventsMaxAge time.Duration
 
 	// PublishInTests publishes events and messages from Publish when the
 	// application runs its tests, where publishing otherwise does nothing.
@@ -92,9 +99,6 @@ type Config struct {
 	// as nats.UserJWT with a signing callback.
 	NATSOptions []nats.Option
 }
-
-// eventsMaxAge is how long the events stream keeps a message.
-const eventsMaxAge = 7 * 24 * time.Hour
 
 // Package installs the nats queue connection.
 type Package struct {
@@ -130,6 +134,7 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		TLSFirst:       env.Bool("NATS_TLS_HANDSHAKE_FIRST", false),
 		EventsSubjects: env.List("NATS_EVENTS_SUBJECTS"),
 		EventsStream:   env.String("NATS_EVENTS_STREAM", "LARAVEL_EVENTS"),
+		EventsMaxAge:   env.Value("NATS_EVENTS_MAX_AGE", 7*24*time.Hour, parseAge),
 		Driver: Options{
 			Stream:   env.String("NATS_QUEUE_STREAM", "LARAVEL_QUEUES"),
 			Subject:  env.String("NATS_QUEUE_SUBJECT", "laravel.queues"),
@@ -166,7 +171,11 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		Storage:    jetstream.FileStorage,
 		Replicas:   max(cfg.Driver.Replicas, 1),
 		Duplicates: duplicateWindow,
-		MaxAge:     eventsMaxAge,
+		MaxAge:     cfg.EventsMaxAge,
+	}
+	if cfg.EventsMaxAge > 0 {
+		// The server refuses a duplicate window longer than the max age.
+		c.events.Duplicates = min(duplicateWindow, cfg.EventsMaxAge)
 	}
 	d := newDriver(c, cfg.Driver)
 	d.embedded = shared || cfg.Embedded != nil
@@ -181,6 +190,21 @@ func (p *Package) Register(app *laravel.Registrar) error {
 	app.Commands(listen)
 
 	return nil
+}
+
+// parseAge parses a duration such as 72h, and also takes days, such as 30d.
+func parseAge(value string) (time.Duration, error) {
+	if days, ok := strings.CutSuffix(value, "d"); ok {
+		if n, err := strconv.Atoi(days); err == nil && n >= 0 {
+			return time.Duration(n) * 24 * time.Hour, nil
+		}
+	}
+	age, err := time.ParseDuration(value)
+	if err != nil || age < 0 {
+		return 0, errors.New("isn't a duration of 0 or more, such as 72h or 30d")
+	}
+
+	return age, nil
 }
 
 // authenticates reports whether cfg sets credentials or TLS.
@@ -231,7 +255,7 @@ func (cfg Config) options() ([]nats.Option, error) {
 		}
 	}
 
-	options := []nats.Option{nats.Name("laravel")}
+	options := []nats.Option{nats.Name("laravel"), nats.ErrorHandler(warn)}
 	if cfg.Embedded != nil {
 		options = append(options, nats.InProcessServer(cfg.Embedded))
 	}
@@ -262,4 +286,20 @@ func (cfg Config) options() ([]nats.Option, error) {
 	}
 
 	return append(options, cfg.NATSOptions...), nil
+}
+
+// warn logs an error that the connection reports outside a call, such as
+// a subscription whose handler fell behind and lost messages.
+func warn(_ *nats.Conn, sub *nats.Subscription, err error) {
+	if sub == nil {
+		slog.Warn("NATS reported an error", "error", err)
+		return
+	}
+	if errors.Is(err, nats.ErrSlowConsumer) {
+		dropped, _ := sub.Dropped()
+		slog.Warn("a NATS subscription fell behind and dropped messages: raise its Concurrency, run more nats:listen processes, or make it Durable",
+			"subject", sub.Subject, "dropped", dropped)
+		return
+	}
+	slog.Warn("NATS reported an error for a subscription", "subject", sub.Subject, "error", err)
 }
