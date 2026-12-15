@@ -1,9 +1,10 @@
 // Package laravelnats adds a NATS JetStream queue connection named nats to
-// a Laravel application. Install it in bootstrap/app.go:
+// a Laravel application, and publishes the application's [Publishable]
+// events to NATS. Install it in bootstrap/app.go:
 //
 //	Packages: []laravel.Package{laravelnats.Install()},
 //
-// and select it with QUEUE_CONNECTION=nats.
+// and select the queue with QUEUE_CONNECTION=nats.
 package laravelnats
 
 import (
@@ -66,6 +67,10 @@ type Config struct {
 	// TLSFirst starts the TLS handshake before the server sends its INFO,
 	// for servers with handshake_first. NATS_TLS_HANDSHAKE_FIRST sets it.
 	TLSFirst bool
+
+	// PublishInTests publishes events and messages from Publish when the
+	// application runs its tests, where publishing otherwise does nothing.
+	PublishInTests bool
 
 	// Driver holds the stream, subject, replicas, and blocking time.
 	// NATS_QUEUE_STREAM, NATS_QUEUE_SUBJECT, NATS_QUEUE_REPLICAS, and
@@ -137,11 +142,13 @@ func (p *Package) Register(app *laravel.Registrar) error {
 	}
 	c := dial(url, options...)
 	c.shared = e
+	c.muted = app.Config().App.Env == config.Testing && !cfg.PublishInTests
 	d := newDriver(c, cfg.Driver)
 	d.embedded = shared || cfg.Embedded != nil
 	d.production = app.Config().App.Env == config.Production
 	app.QueueConnection("nats", queue.Connection{Driver: d, Queue: cfg.Queue})
 	app.Services(c)
+	app.Listeners(laravel.Listen(c.publishEvent))
 
 	return nil
 }

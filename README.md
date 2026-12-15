@@ -61,6 +61,28 @@ curl 'localhost:8000/ship?order=43'
 
 Each request dispatches the job with `queue.DeduplicationID("ship-order-<order>")`, and each returns success. The worker logs `order shipped` once for order 42 and once for order 43.
 
+## Publish events
+
+An event publishes to NATS when it has a `PublishOn` method that returns a subject. Dispatch it as usual:
+
+```go
+type OrderCreated struct {
+	OrderID int64 `json:"order_id"`
+}
+
+func (OrderCreated) PublishOn() string { return "orders.created" }
+
+err := event.Dispatch(ctx, OrderCreated{OrderID: 42})
+```
+
+The message is the event's JSON, `{"order_id":42}`, with no Laravel envelope, so any NATS client can read it. An event dispatched in a database transaction publishes after the commit, and a rollback discards it. The publish doesn't need the queue, so it works with any `QUEUE_CONNECTION`.
+
+When a JetStream stream stores the subject, the dispatch waits for the stream to acknowledge the message. Give the event a `PublishID() string` method, and the stream drops copies with the same ID. When no stream stores the subject, clients that aren't connected miss the message. The package checks each subject for a stream once per process. A stream created later still stores the messages, but the process doesn't wait for acknowledgements until it restarts.
+
+A failed publish fails the dispatch, and the event's later listeners don't run. To publish a message that isn't an event, call `laravelnats.Publish(ctx, "audit.login", v)`.
+
+In tests, which run with `APP_ENV=testing`, publishing does nothing, so tests need no NATS server. To publish in a test, set `cfg.PublishInTests = true` in `Install`.
+
 ## Embedded server
 
 `laravel dev` runs the web server and the queue worker as separate processes, so they share one embedded server. The first process to use the queue starts the server on `127.0.0.1:4222`, and the others connect to it. When that process stops, as it does each time `laravel dev` rebuilds, the next process to reconnect starts the server again with the jobs it kept. A lock on `storage/nats` keeps two processes from running a server on it at once.
@@ -106,6 +128,8 @@ The app's NATS user needs these permissions and no more. They assume the default
 | Publish `$JS.API.CONSUMER.*.LARAVEL_QUEUES.>`, `$JS.API.CONSUMER.MSG.NEXT.LARAVEL_QUEUES.*` | Create consumers and reserve jobs |
 | Subscribe `_INBOX.>` | Receive replies |
 | Subscribe `laravel.queues.*.jobs` | Wake up on new jobs. Only needed with `NATS_QUEUE_BLOCK_FOR` |
+| Publish the subjects of your events, such as `orders.>` | Publish events. Only needed when you publish |
+| Publish `$JS.API.STREAM.NAMES` | Find whether a stream stores an event's subject. Only needed when you publish |
 
 **Anyone who can publish to `laravel.queues.>` can queue a job that your workers run**, so grant it only to your application.
 

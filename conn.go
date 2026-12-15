@@ -19,6 +19,11 @@ type conn struct {
 	owns bool
 	// shared is the embedded server that the application's processes share.
 	shared *embedded
+	// muted makes publishing do nothing, as it does in the application's
+	// tests.
+	muted bool
+	// streams maps each subject published to whether a stream stores it.
+	streams sync.Map
 
 	mu sync.Mutex
 	nc *nats.Conn
