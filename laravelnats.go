@@ -1,6 +1,6 @@
 // Package laravelnats adds a NATS JetStream queue connection named nats to
 // a Laravel application, and publishes the application's [Publishable]
-// events to NATS. Install it in bootstrap/app.go:
+// and [DurablePublishable] events to NATS. Install it in bootstrap/app.go:
 //
 //	Packages: []laravel.Package{laravelnats.Install()},
 //
@@ -75,8 +75,9 @@ type Config struct {
 	// Subscriptions are the subjects that the nats:listen command handles.
 	Subscriptions []Subscription
 	// EventsSubjects are the subjects that the package's events stream
-	// stores, for durable subscriptions. NATS_EVENTS_SUBJECTS sets them,
-	// separated by commas. Without them, the package creates no stream.
+	// stores, for PublishDurable, DurablePublishable events, and durable
+	// subscriptions. NATS_EVENTS_SUBJECTS sets them, separated by commas.
+	// Without them, the package creates no stream.
 	EventsSubjects []string
 	// EventsStream is the name of the events stream. NATS_EVENTS_STREAM
 	// sets it, and it defaults to LARAVEL_EVENTS.
@@ -182,7 +183,7 @@ func (p *Package) Register(app *laravel.Registrar) error {
 	d.production = app.Config().App.Env == config.Production
 	app.QueueConnection("nats", queue.Connection{Driver: d, Queue: cfg.Queue})
 	app.Services(c)
-	app.Listeners(laravel.Listen(c.publishEvent))
+	app.Listeners(laravel.Listen(c.publishEvent), laravel.Listen(c.publishDurableEvent))
 	listen, err := newListen(c, app.Config().App.Name, cfg.Subscriptions)
 	if err != nil {
 		return err

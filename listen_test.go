@@ -257,7 +257,7 @@ func TestADurableSubscriptionGetsMessagesSentWhileItWasStopped(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := Publish(client.Context(), "payments.received", order{N: 5}); err != nil {
+	if err := PublishDurable(client.Context(), "payments.received", order{N: 5}); err != nil {
 		t.Fatal(err)
 	}
 	listen(t, s, client, sub)
@@ -425,12 +425,12 @@ func TestADurableSubscriptionCanReplayStoredMessages(t *testing.T) {
 	if err := listen(t, s, client, Subscribe("payments.received", record(&existing)).Durable("existing"))(); err != nil {
 		t.Fatal(err)
 	}
-	if err := Publish(client.Context(), "payments.received", order{N: 1}); err != nil {
+	if err := PublishDurable(client.Context(), "payments.received", order{N: 1}); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(10 * time.Millisecond)
 	from := time.Now()
-	if err := Publish(client.Context(), "payments.received", order{N: 2}); err != nil {
+	if err := PublishDurable(client.Context(), "payments.received", order{N: 2}); err != nil {
 		t.Fatal(err)
 	}
 
