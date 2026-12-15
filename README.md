@@ -107,7 +107,7 @@ curl localhost:8000/report & curl localhost:8001/report
 for i in 1 2 3 4 5 6; do curl localhost:800$((i % 2))/ping; done
 ```
 
-Run `go run . schedule:work` in two more terminals. Each minute, only one of them logs `digest sent`, because the task uses `OnOneRunner`.
+Run `go run . schedule:work` in two more terminals. Each minute, one of them logs `digest sent` and the other logs `digest skipped`, because the task uses `OnOneRunner`.
 
 ## Publish events
 

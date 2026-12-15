@@ -19,7 +19,7 @@
 //	for i in 1 2 3 4 5 6; do curl localhost:800$((i % 2))/ping; done
 //
 // Run the scheduler in two more terminals. Each minute, one of them sends
-// the digest:
+// the digest and the other skips it:
 //
 //	go run . schedule:work
 //	go run . schedule:work
@@ -66,6 +66,7 @@ func main() {
 				route.Get("/ping", ping)
 			},
 		},
+		Listeners: []laravel.Listener{laravel.Listen(digestSkipped)},
 		Schedule: func(ctx context.Context, s *schedule.Schedule) {
 			s.Call("digest", func(ctx context.Context) error {
 				slog.InfoContext(ctx, "digest sent", "pid", os.Getpid())
@@ -73,6 +74,16 @@ func main() {
 			}).EveryMinute().OnOneRunner().WithoutOverlapping()
 		},
 	})
+}
+
+// digestSkipped logs the scheduler that another scheduler beat to the
+// digest.
+func digestSkipped(ctx context.Context, e schedule.TaskSkipped) error {
+	if e.Task.Name == "digest" {
+		slog.InfoContext(ctx, "digest skipped", "pid", os.Getpid())
+	}
+
+	return nil
 }
 
 // stats takes 2 seconds to compute, and then comes from the cache for 30
