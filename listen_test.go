@@ -304,3 +304,29 @@ func TestAppsWithTheSameDurableNameEachGetEveryMessage(t *testing.T) {
 	send(t, s, "payments.received", `{"n":1}`, `{"n":2}`)
 	waitFor(t, func() bool { return shop.Load() == 2 && billing.Load() == 2 })
 }
+
+// A message that waits for a free slot isn't delivered again, because the
+// process tells the server it holds the message while it waits.
+func TestADurableMessageThatWaitsForASlotRunsOnce(t *testing.T) {
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL(), "NATS_EVENTS_SUBJECTS": "payments.>"})
+	var calls [3]atomic.Int64
+	sub := Subscribe("payments.received", func(_ context.Context, o order) error {
+		calls[o.N].Add(1)
+		// Message 2 waits for message 1 longer than the server's ack wait.
+		// When message 1 finishes, the client asks for more messages while
+		// message 2 runs, so a server that thinks message 2 was lost sends
+		// it again.
+		time.Sleep(map[int]time.Duration{1: 3 * time.Second, 2: 500 * time.Millisecond}[o.N])
+		return nil
+	}).Durable("payments")
+	sub.ackWait = time.Second
+	listen(t, s, client, sub)
+
+	send(t, s, "payments.received", `{"n":1}`, `{"n":2}`)
+	waitFor(t, func() bool { return calls[2].Load() > 0 })
+	time.Sleep(2 * time.Second)
+	if calls[1].Load() != 1 || calls[2].Load() != 1 {
+		t.Errorf("handled the slow message %d times and the one that waited for it %d times, want each once", calls[1].Load(), calls[2].Load())
+	}
+}

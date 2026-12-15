@@ -43,12 +43,11 @@ type Subscription struct {
 	// before it gives up, and backoff is the wait before each retry.
 	tries   int
 	backoff []time.Duration
+	// ackWait is how long the server waits for a durable subscription to
+	// settle a message. While the process holds a message, it tells the
+	// server it is still working every third of it.
+	ackWait time.Duration
 }
-
-// ackWait is how long the server waits for a durable subscription to
-// settle a message. A running handler tells the server it is still
-// working every third of it.
-const ackWait = 30 * time.Second
 
 // permanent is an error that trying the message again can't fix, such as
 // a message that doesn't decode.
@@ -121,6 +120,7 @@ func (s Subscription) Durable(name string) Subscription {
 	s.durable = name
 	s.tries = 5
 	s.backoff = []time.Duration{time.Second, 10 * time.Second, time.Minute, 5 * time.Minute}
+	s.ackWait = 30 * time.Second
 
 	return s
 }
@@ -262,7 +262,8 @@ func (l *listenCommand) Run(ctx context.Context, c *console.Console) error {
 		}
 		if s.durable != "" {
 			cc, err := consume(ctx, nc, s, func(msg jetstream.Msg) {
-				start(func() { settle(work, s, msg) })
+				release := hold(s, msg)
+				start(func() { settle(work, s, msg, release) })
 			})
 			if err != nil {
 				return err
@@ -322,7 +323,7 @@ func consume(ctx context.Context, nc *nats.Conn, s Subscription, handle jetstrea
 		FilterSubject: s.subject,
 		DeliverPolicy: jetstream.DeliverNewPolicy,
 		AckPolicy:     jetstream.AckExplicitPolicy,
-		AckWait:       ackWait,
+		AckWait:       s.ackWait,
 		MaxDeliver:    s.tries,
 	})
 	if err != nil {
@@ -336,12 +337,13 @@ func consume(ctx context.Context, nc *nats.Conn, s Subscription, handle jetstrea
 	return cc, nil
 }
 
-// settle handles msg of the durable subscription s, then acknowledges it,
-// tries it again later, or reports it and drops it after its last try.
-func settle(ctx context.Context, s Subscription, msg jetstream.Msg) {
+// hold tells the server every third of the ack wait that the process
+// still has msg, until release is called. It starts when the message
+// arrives, so a message that waits for a free slot isn't sent again.
+func hold(s Subscription, msg jetstream.Msg) (release func()) {
 	done := make(chan struct{})
 	go func() {
-		ticker := time.NewTicker(ackWait / 3)
+		ticker := time.NewTicker(s.ackWait / 3)
 		defer ticker.Stop()
 		for {
 			select {
@@ -352,8 +354,16 @@ func settle(ctx context.Context, s Subscription, msg jetstream.Msg) {
 			}
 		}
 	}()
+
+	return func() { close(done) }
+}
+
+// settle handles msg of the durable subscription s, then acknowledges it,
+// tries it again later, or reports it and drops it after its last try. It
+// calls release once the handler returns.
+func settle(ctx context.Context, s Subscription, msg jetstream.Msg, release func()) {
 	err := handle(ctx, s, msg.Data())
-	close(done)
+	release()
 	if err == nil {
 		if err := msg.Ack(); err != nil {
 			laravel.Report(ctx, fmt.Errorf("laravelnats: acknowledge a message on %s: %w", msg.Subject(), err))
