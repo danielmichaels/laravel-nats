@@ -25,6 +25,9 @@ type conn struct {
 	// muted makes publishing do nothing, as it does in the application's
 	// tests.
 	muted bool
+	// outbox makes a publish in a database transaction go through the
+	// outbox table.
+	outbox bool
 	// events is the stream that keeps the subjects of NATS_EVENTS_SUBJECTS.
 	// It has no subjects when the application lists none.
 	events jetstream.StreamConfig

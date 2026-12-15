@@ -124,6 +124,21 @@ A failed publish fails the dispatch, and the event's later listeners don't run. 
 
 In tests, which run with `APP_ENV=testing`, publishing does nothing, so tests need no NATS server. To publish in a test, set `cfg.PublishInTests = true` in `Install`.
 
+### Transactional outbox
+
+Without an outbox, a crash between the commit and the publish loses the message. Set `NATS_OUTBOX=true`, or `cfg.Outbox = true`, and run the migration it adds:
+
+```shell
+NATS_OUTBOX=true
+go run . migrate
+```
+
+An event dispatched in a database transaction, and a `Publish` or `PublishDurable` in one, then writes the message to the `nats_outbox` table in that transaction. A rollback discards the row with the rest of the transaction's writes. After the commit, the package publishes the message and deletes the row. The row remembers whether the message was a core or a durable publish, and it is always sent that way, so a durable row is deleted only after a stream stores it. When that publish fails, the transaction still succeeds, and the row waits. Each process that runs ticks, `serve`, `queue:work`, and `nats:listen`, publishes rows that are older than 10 seconds every 10 seconds. The rows of a process that crashed after its commit are published the same way. Processes lock the rows they take, with `SKIP LOCKED` on PostgreSQL and MySQL, and the publish after a commit takes the same lock. So two relays don't send the same row, and neither do a relay and the publish after a commit, even when the transaction took longer than 10 seconds. `SKIP LOCKED` needs PostgreSQL 9.5, MySQL 8.0, or MariaDB 10.6 or later. On SQLite, each of them holds the database's write lock instead.
+
+The outbox works with transactions on the default database connection, where `migrate` creates the table and the relay looks for rows. A publish in a transaction on another connection fails when that database has no `nats_outbox` table. If you migrate one there, the relay still never reads it, so a row left by a crash stays.
+
+A message can be published twice, such as when a process crashes after the publish but before it deletes the row. Each outbox message has an ID, the event's `PublishID` or a random one, so a stream that stores the subject drops the copy within its duplicate window. A publish to a subject that no message can have, such as one with a space, fails at once, even in a transaction. When a row still can't publish, such as when a stream rejects a durable row or no stream answers, the relay counts the attempt, waits longer before the next one, from 20 seconds doubling up to an hour, and goes on to the rows behind it. After 20 attempts, about 12 hours, the relay reports the row and deletes it. The relay stops a run early only when NATS itself is unreachable, and then the row keeps its attempts. A row that can never publish, because its subject is invalid or it is larger than the server's `max_payload`, is reported and deleted at once. Outside a transaction, a publish doesn't use the outbox and works as it does without one.
+
 ## Handle messages
 
 List the subjects to handle in `Install`. `Event` decodes each message from JSON and dispatches it as a Laravel event, so your listeners handle it. `Subscribe` calls a handler that takes a context and the decoded message, as a listener does:
@@ -227,6 +242,7 @@ The app's `nats:listen` processes share the requests. When the handler returns a
 | --- | --- | --- |
 | Tell other services something happened, and a missed message is fine | A `PublishOn` event | No |
 | Tell other services something happened, and it must not be lost | A `PublishDurableOn` event, with a stream that stores the subject | Yes |
+| Publish from a transaction, and keep the message through a crash after the commit | The above, with `NATS_OUTBOX=true` | Yes, in the database until it is published |
 | Send a message that isn't a Laravel event | `laravelnats.Publish`, or `laravelnats.PublishDurable` to store it | With `PublishDurable` |
 | Handle each message once in your app | `Subscribe` | No |
 | Turn each message into a Laravel event | `Event[T]` | No |
@@ -486,8 +502,12 @@ JetStream, which `Durable`, `PublishDurable`, and `PublishDurableOn` events use,
 
 These limits come from the package:
 
-- **A publish isn't part of the database transaction.** It runs after the commit, so a crash between the commit and the publish loses the message. A transactional outbox would close the gap, and the package doesn't have one.
-- **A failed publish fails the dispatch**, and the event's later listeners don't run.
+- **Without the outbox, a publish isn't part of the database transaction.** It runs after the commit, so a crash between the commit and the publish loses the message. `NATS_OUTBOX=true` closes the gap for publishes in a transaction.
+- **A failed publish fails the dispatch**, and the event's later listeners don't run. With the outbox, a publish in a transaction can't fail the dispatch after the commit, because the row waits for the relay.
+- **The outbox delivers at least once, and out of order.** A process that crashes after a publish but before it deletes the row publishes the message again from the relay. A stream drops the repeat within its duplicate window, but subscribers of a core publish get it twice. The outbox can't do more for a core publish than NATS does: its row is done once the server has the message, whether or not a subscriber was connected. The relay also sends a row after the publish that follows its commit failed, and a row that failed waits longer before each attempt, so later messages can reach NATS first.
+- **The outbox gives up on a row after 20 attempts**, about 12 hours, such as when a stream keeps rejecting it as too large or doesn't answer for that long. The relay reports the row and deletes it. An outage of NATS itself doesn't count.
+- **The outbox needs a process that runs ticks**, such as `serve`, `queue:work`, or `nats:listen`, to publish rows left by a crash. A row waits at least 10 seconds before the relay takes it. On SQLite, which allows one writer at a time, the relay and the publish after each commit hold the write lock while they publish.
+- **The outbox needs a database with `SKIP LOCKED`**, which MySQL 5.7 and MariaDB before 10.6 don't have, and it works only with transactions on the default connection.
 - **Messages are JSON.** The handler's type sets what decodes: unknown fields are ignored, missing fields are zero, and a message that doesn't decode is reported and dropped.
 - **`laravel dev` doesn't run `nats:listen`**, so run it yourself and restart it after a change.
 - **Tests don't publish or request** unless `cfg.PublishInTests` is set.
