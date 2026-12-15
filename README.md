@@ -85,21 +85,23 @@ In tests, which run with `APP_ENV=testing`, publishing does nothing, so tests ne
 
 ## Handle messages
 
-List the subjects to handle in `Install`. Each handler takes a context and the message decoded from JSON, as a listener does:
+List the subjects to handle in `Install`. `Event` decodes each message from JSON and dispatches it as a Laravel event, so your listeners handle it. `Subscribe` calls a handler that takes a context and the decoded message, as a listener does:
 
 ```go
 laravelnats.Install(func(cfg *laravelnats.Config) {
 	cfg.Subscriptions = []laravelnats.Subscription{
-		laravelnats.Subscribe("orders.processed", MarkOrderComplete),
+		laravelnats.Event[events.OrderProcessed]("orders.processed"),
 		laravelnats.Subscribe("prices.updated", ForgetPrice).Fanout(),
 		laravelnats.Subscribe("images.uploaded", ResizeImage).Concurrency(8),
 	}
 })
 
-func MarkOrderComplete(ctx context.Context, e OrderProcessed) error {
-	return event.Dispatch(ctx, e)
+func ForgetPrice(ctx context.Context, e PriceUpdated) error {
+	return cache.Forget(ctx, "price:"+e.SKU)
 }
 ```
+
+An event that `Event` dispatches must not publish back to the subject it came from, or it would receive itself forever. The app refuses to start when the event type publishes to a matching subject, and a message whose event would publish to one is reported instead of dispatched.
 
 The `nats:listen` command runs the subscriptions. `laravel dev` doesn't start it, so run it in another terminal, next to the web server and the queue worker, and restart it after you change its code:
 

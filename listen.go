@@ -8,10 +8,12 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 
 	laravel "go.laravel.com"
 	"go.laravel.com/console"
+	"go.laravel.com/event"
 )
 
 // Subscription handles the messages on a subject. Create one with
@@ -27,6 +29,9 @@ type Subscription struct {
 	fanout      bool
 	concurrency int
 	handle      func(ctx context.Context, data []byte) error
+	// loops reports whether the event that the subscription dispatches
+	// publishes to its own subject.
+	loops bool
 }
 
 // Subscribe returns a [Subscription] that decodes each message on subject
@@ -46,6 +51,36 @@ func Subscribe[T any](subject string, handle func(ctx context.Context, msg T) er
 			return handle(ctx, msg)
 		},
 	}
+}
+
+// Event returns a [Subscription] that decodes each message on subject from
+// JSON into a T and dispatches it as an application event, so the
+// application's listeners for T handle it:
+//
+//	laravelnats.Event[events.OrderProcessed]("orders.processed")
+//
+// A T that publishes back to subject would receive its own message forever.
+// So the application refuses to start when T's zero value publishes to
+// subject, and a message whose event would publish to subject is reported
+// instead of dispatched.
+func Event[T any](subject string) Subscription {
+	s := Subscribe(subject, func(ctx context.Context, e T) error {
+		if loops(e, subject) {
+			return fmt.Errorf("the event %T would publish to %s, which the subscription receives, so it isn't dispatched", e, subject)
+		}
+		return event.Dispatch(ctx, e)
+	})
+	var zero T
+	s.loops = loops(zero, subject)
+
+	return s
+}
+
+// loops reports whether e publishes to a subject that matches subject.
+func loops(e any, subject string) bool {
+	p, ok := e.(Publishable)
+
+	return ok && p.PublishOn() != "" && server.SubjectsCollide(p.PublishOn(), subject)
 }
 
 // Fanout returns a copy of s that gives every message to every nats:listen
@@ -98,6 +133,8 @@ func newListen(c *conn, appName string, subscriptions []Subscription) (*listenCo
 		switch {
 		case s.handle == nil || s.subject == "":
 			return nil, fmt.Errorf("laravelnats: Config.Subscriptions[%d] has no subject: make it with laravelnats.Subscribe", i)
+		case s.loops:
+			return nil, fmt.Errorf("laravelnats: the event of the subscription to %s publishes to a subject that %s matches, so it would receive its own messages forever: publish it to another subject", s.subject, s.subject)
 		case s.concurrency < 1:
 			return nil, fmt.Errorf("laravelnats: the subscription to %s has a concurrency of %d: give it 1 or more", s.subject, s.concurrency)
 		case s.fanout && s.queue != "":

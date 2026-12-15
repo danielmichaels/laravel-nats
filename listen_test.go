@@ -164,6 +164,50 @@ func TestABadMessageOrAPanicDoesntStopTheListener(t *testing.T) {
 	waitFor(t, func() bool { return handled.Load() == 3 })
 }
 
+// tenantEvent publishes to its tenant's subject, which its zero value
+// doesn't have.
+type tenantEvent struct {
+	Tenant string `json:"tenant"`
+}
+
+func (e tenantEvent) PublishOn() string {
+	if e.Tenant == "" {
+		return ""
+	}
+	return "tenants." + e.Tenant
+}
+
+func TestAMessageBecomesAnEventUnlessItWouldLoop(t *testing.T) {
+	s := runServer(t)
+	var dispatched atomic.Int64
+	var tenant atomic.Value
+	client := laraveltest.New(t, laravel.Options{
+		Packages: []laravel.Package{Install()},
+		Listeners: []laravel.Listener{laravel.Listen(func(_ context.Context, e tenantEvent) error {
+			dispatched.Add(1)
+			tenant.Store(e.Tenant)
+			return nil
+		})},
+	}, laraveltest.Env(map[string]string{"NATS_URL": s.ClientURL()}))
+	listen(t, s, client, Event[tenantEvent]("tenants.*"))
+
+	send(t, s, "tenants.a", `{"tenant":"a"}`, `{"tenant":""}`)
+	waitFor(t, func() bool { return dispatched.Load() > 0 })
+	time.Sleep(50 * time.Millisecond)
+	if dispatched.Load() != 1 || tenant.Load() != "" {
+		t.Errorf("dispatched %d events, the last for tenant %q, want only the one that doesn't publish back", dispatched.Load(), tenant.Load())
+	}
+}
+
+func TestAnEventThatPublishesToItsOwnSubscriptionIsRefused(t *testing.T) {
+	if _, err := newListen(nil, "app", []Subscription{Event[orderCreated]("orders.>")}); err == nil {
+		t.Error("Event[orderCreated] on orders.> is allowed, want an error because orderCreated publishes to orders.created")
+	}
+	if _, err := newListen(nil, "app", []Subscription{Event[orderCreated]("orders.processed")}); err != nil {
+		t.Error(err)
+	}
+}
+
 func TestSubscriptionsToOneSubjectNeedTheirOwnGroups(t *testing.T) {
 	h := func(context.Context, order) error { return nil }
 	if _, err := newListen(nil, "app", []Subscription{Subscribe("a", h), Subscribe("a", h)}); err == nil {
