@@ -135,13 +135,13 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		url = e.url()
 		options = append(options, nats.SetCustomDialer(e))
 	}
-	d := Connect(url, cfg.Driver, options...)
-	if shared {
-		d.shared = e
-	}
+	c := dial(url, options...)
+	c.shared = e
+	d := newDriver(c, cfg.Driver)
 	d.embedded = shared || cfg.Embedded != nil
 	d.production = app.Config().App.Env == config.Production
 	app.QueueConnection("nats", queue.Connection{Driver: d, Queue: cfg.Queue})
+	app.Services(c)
 
 	return nil
 }

@@ -30,6 +30,8 @@ INFO the nats queue connection is ready server=nats://nats-1:4222 stream=LARAVEL
 
 You can also build a driver yourself with `laravelnats.New(nc, laravelnats.Options{...})` and add it to `laravel.Options.QueueConnections`.
 
+To use NATS directly, call `laravelnats.Connection(ctx)`. It returns the connection that the queue uses, and connects first if needed, so it works with the embedded server and the settings above. The application closes it when it stops.
+
 ## Try it
 
 [examples/basic](examples/basic/main.go) is a small app with one job and a route that queues it. It uses the embedded server, so it needs only Go. Each example is a separate module that uses the latest release of the driver. From `examples/basic`, run the web server and a worker in two terminals:

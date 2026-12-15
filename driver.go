@@ -66,21 +66,15 @@ type Options struct {
 type Driver struct {
 	options Options
 	lease   time.Duration
-	connect func() (*nats.Conn, error)
+	conn    *conn
 	// embedded reports whether the server runs in the application's
 	// processes, for the log line that describes the connection.
 	embedded bool
 	// production reports whether the application runs in production, where
 	// an embedded server gets a warning.
 	production bool
-	// ownsConn reports whether the driver made its connection and so closes
-	// it.
-	ownsConn bool
-	// shared is the embedded server that the application's processes share.
-	shared *embedded
 
 	mu      sync.Mutex
-	nc      *nats.Conn
 	backend *backend
 }
 
@@ -97,7 +91,7 @@ type backend struct {
 // closing nc. The driver creates or updates its stream, bucket, and
 // consumers on first use, and needs nats-server 2.12 or later.
 func New(nc *nats.Conn, options Options) *Driver {
-	return newDriver(func() (*nats.Conn, error) { return nc, nil }, options)
+	return newDriver(&conn{connect: func() (*nats.Conn, error) { return nc, nil }}, options)
 }
 
 // Connect returns a [*Driver] that connects to the NATS servers at url on
@@ -105,30 +99,26 @@ func New(nc *nats.Conn, options Options) *Driver {
 // succeeds. Once connected, it reconnects without limit, unless
 // natsOptions set nats.MaxReconnects.
 func Connect(url string, options Options, natsOptions ...nats.Option) *Driver {
+	return newDriver(dial(url, natsOptions...), options)
+}
+
+// dial returns a conn that connects to the NATS servers at url and
+// reconnects without limit, unless natsOptions set nats.MaxReconnects.
+func dial(url string, natsOptions ...nats.Option) *conn {
 	natsOptions = append([]nats.Option{nats.MaxReconnects(-1)}, natsOptions...)
 
-	d := newDriver(func() (*nats.Conn, error) { return nats.Connect(url, natsOptions...) }, options)
-	d.ownsConn = true
-
-	return d
+	return &conn{connect: func() (*nats.Conn, error) { return nats.Connect(url, natsOptions...) }, owns: true}
 }
 
 // Close closes the connection that [Connect] made, and stops the shared
-// embedded server if this process runs it.
+// embedded server if this process runs it. The application closes each
+// queue driver when it closes, so the driver closes the connection that the
+// package's other features share.
 func (d *Driver) Close() error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.nc != nil && d.ownsConn {
-		d.nc.Close()
-	}
-	if d.shared != nil {
-		d.shared.stop()
-	}
-
-	return nil
+	return d.conn.Close()
 }
 
-func newDriver(connect func() (*nats.Conn, error), options Options) *Driver {
+func newDriver(c *conn, options Options) *Driver {
 	if options.Stream == "" {
 		options.Stream = "LARAVEL_QUEUES"
 	}
@@ -137,7 +127,7 @@ func newDriver(connect func() (*nats.Conn, error), options Options) *Driver {
 	}
 	options.Replicas = max(options.Replicas, 1)
 
-	return &Driver{options: options, lease: queue.Lease, connect: connect}
+	return &Driver{options: options, lease: queue.Lease, conn: c}
 }
 
 // ready connects and sets up the stream and the bucket the first time it
@@ -149,14 +139,10 @@ func (d *Driver) ready(ctx context.Context) (*backend, error) {
 		return d.backend, nil
 	}
 
-	if d.nc == nil {
-		nc, err := d.connect()
-		if err != nil {
-			return nil, fmt.Errorf("laravelnats: connect: %w", err)
-		}
-		d.nc = nc
+	nc, err := d.conn.get()
+	if err != nil {
+		return nil, err
 	}
-	nc := d.nc
 	js, err := jetstream.New(nc)
 	if err != nil {
 		return nil, err

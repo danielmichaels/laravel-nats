@@ -86,6 +86,21 @@ func TestAWorkerRunsAJobDispatchedToNATS(t *testing.T) {
 	}
 }
 
+func TestTheQueueAndConnectionShareOneConnection(t *testing.T) {
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()})
+	nc, err := Connection(client.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := queue.Dispatch(client.Context(), recordJob{Key: t.Name()}); err != nil {
+		t.Fatal(err)
+	}
+	if !nc.IsConnected() || s.NumClients() != 1 {
+		t.Errorf("the server has %d connections, want the one Connection returned", s.NumClients())
+	}
+}
+
 func TestAWorkflowWakesFromItsSleepOnNATS(t *testing.T) {
 	client := newApp(t, map[string]string{"NATS_URL": runServer(t).ClientURL()})
 	ctx := client.Context()
