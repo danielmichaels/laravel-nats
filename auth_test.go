@@ -1,6 +1,7 @@
 package laravelnats
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -20,6 +21,7 @@ import (
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nkeys"
 
+	"go.laravel.com/laraveltest"
 	"go.laravel.com/queue"
 )
 
@@ -281,4 +283,36 @@ func write(t *testing.T, dir, name string, data []byte) string {
 	}
 
 	return path
+}
+
+// A caller and a service with only the documented permissions for Request
+// and Reply get an answer, whichever way the service may answer.
+func TestRequestAndReplyWorkWithOnlyTheDocumentedPermissions(t *testing.T) {
+	for name, answer := range map[string]*server.Permissions{
+		"publish _INBOX.>": {Publish: &server.SubjectPermission{Allow: []string{"_INBOX.>"}}},
+		"allow_responses":  {Response: &server.ResponsePermission{MaxMsgs: 1}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			answer.Subscribe = &server.SubjectPermission{Allow: []string{"pricing.quote"}}
+			s := runServer(t, func(o *server.Options) {
+				o.Users = []*server.User{
+					{Username: "caller", Password: "s3cret", Permissions: &server.Permissions{
+						Publish:   &server.SubjectPermission{Allow: []string{"pricing.quote"}},
+						Subscribe: &server.SubjectPermission{Allow: []string{"_INBOX.>"}},
+					}},
+					{Username: "service", Password: "s3cret", Permissions: answer},
+				}
+			})
+			as := func(user string) *laraveltest.Client {
+				return newApp(t, map[string]string{"NATS_URL": s.ClientURL(), "NATS_USER": user, "NATS_PASSWORD": "s3cret"}, publishInTests)
+			}
+			listen(t, s, as("service"), Reply("pricing.quote", func(_ context.Context, req quoteRequest) (quote, error) {
+				return quote{Cents: req.Items * 125}, nil
+			}))
+			caller := as("caller")
+			if got, err := Request[quote](caller.Context(), "pricing.quote", quoteRequest{Items: 2}); err != nil || got.Cents != 250 {
+				t.Errorf("Request returned %+v, %v, want 250 cents", got, err)
+			}
+		})
+	}
 }

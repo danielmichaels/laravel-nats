@@ -340,8 +340,10 @@ The app's NATS user needs these permissions and no more. They assume the default
 | Subscribe `_INBOX.>` | Receive replies |
 | Subscribe `laravel.queues.*.jobs` | Wake up on new jobs. Only needed with `NATS_QUEUE_BLOCK_FOR` |
 | Publish the subjects of your events, such as `orders.>` | Publish events. Only needed when you publish |
-| Publish `$JS.API.STREAM.NAMES` | Find whether a stream stores an event's subject. Only needed when you publish |
+| Publish the subjects you send requests to, such as `shipping.quote` | Send requests. Only needed with `Request` |
+| Publish `$JS.API.STREAM.NAMES` | Find whether a stream stores a subject. Only needed when you publish or use `Durable` |
 | Subscribe the subjects of your subscriptions, such as `orders.processed` | Handle messages. Only needed for `nats:listen` |
+| Publish `_INBOX.>`, or set `allow_responses` on the user | Answer requests. Only needed with `Reply` |
 | Publish `$JS.API.STREAM.*.LARAVEL_EVENTS` | Set up the events stream. Only needed with `NATS_EVENTS_SUBJECTS` |
 | Publish `$JS.API.CONSUMER.*.<stream>.<consumer>`, `$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>`, `$JS.ACK.<stream>.<consumer>.>` | Create, read, and acknowledge each durable subscription's consumer. Only needed with `Durable` |
 
