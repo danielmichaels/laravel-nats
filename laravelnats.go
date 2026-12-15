@@ -173,6 +173,10 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		Duplicates: duplicateWindow,
 		MaxAge:     cfg.EventsMaxAge,
 	}
+	if cfg.EventsMaxAge > 0 {
+		// The server refuses a duplicate window longer than the max age.
+		c.events.Duplicates = min(duplicateWindow, cfg.EventsMaxAge)
+	}
 	d := newDriver(c, cfg.Driver)
 	d.embedded = shared || cfg.Embedded != nil
 	d.production = app.Config().App.Env == config.Production

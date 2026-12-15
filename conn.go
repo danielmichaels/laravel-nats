@@ -3,8 +3,10 @@ package laravelnats
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 
+	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
@@ -29,8 +31,13 @@ type conn struct {
 	// It has no subjects when the application lists none.
 	events jetstream.StreamConfig
 
-	mu          sync.Mutex
-	nc          *nats.Conn
+	mu sync.Mutex
+	nc *nats.Conn
+
+	// eventsMu guards eventsReady. It is apart from mu, because setting up
+	// the stream waits for the server, and mu must not keep Connection
+	// waiting.
+	eventsMu    sync.Mutex
 	eventsReady bool
 }
 
@@ -55,8 +62,8 @@ func (c *conn) eventStream(ctx context.Context, nc *nats.Conn) error {
 	if len(c.events.Subjects) == 0 {
 		return nil
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.eventsMu.Lock()
+	defer c.eventsMu.Unlock()
 	if c.eventsReady {
 		return nil
 	}
@@ -76,6 +83,13 @@ func (c *conn) eventStream(ctx context.Context, nc *nats.Conn) error {
 	c.eventsReady = true
 
 	return nil
+}
+
+// storesEvents reports whether the events stream stores subject.
+func (c *conn) storesEvents(subject string) bool {
+	return slices.ContainsFunc(c.events.Subjects, func(stored string) bool {
+		return server.SubjectsCollide(stored, subject)
+	})
 }
 
 // Close closes the connection if conn made it, and stops the shared
