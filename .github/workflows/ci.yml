@@ -9,6 +9,17 @@ permissions:
   contents: read
 
 jobs:
+  example-versions:
+    name: Examples require the latest release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: .github/check-example-versions.sh
+
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 15
