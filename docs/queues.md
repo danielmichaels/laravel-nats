@@ -1,6 +1,6 @@
 # Queues
 
-Set `QUEUE_CONNECTION=nats` and run `go run . queue:work`. Your jobs use Laravel’s usual queue API. Try [immediate and delayed jobs](../examples/basic), [deduplication](../examples/dedupe) or [workflows and scheduled jobs](../examples/workflow).
+Set `QUEUE_CONNECTION=nats` and run `go run . queue:work`. Your jobs use Laravel’s usual queue API. Try [immediate and delayed jobs](../examples/basic), [deduplication](../examples/dedupe) or [workflows, queued listeners, queued email and scheduled jobs](../examples/workflow).
 
 ## Durability
 
