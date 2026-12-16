@@ -191,6 +191,22 @@ func TestABadMessageOrAPanicDoesntStopTheListener(t *testing.T) {
 	waitFor(t, func() bool { return handled.Load() == 3 })
 }
 
+func TestAStrictSubscriptionRejectsUnknownFields(t *testing.T) {
+	s := runServer(t)
+	var lax, strict atomic.Int64
+	listen(t, s, newApp(t, map[string]string{"NATS_URL": s.ClientURL()}),
+		Subscribe("orders.lax", func(_ context.Context, o order) error { lax.Add(int64(o.N)); return nil }),
+		Subscribe("orders.strict", func(_ context.Context, o order) error { strict.Add(int64(o.N)); return nil }).Strict())
+
+	send(t, s, "orders.lax", `{"n":1,"note":"x"}`)
+	send(t, s, "orders.strict", `{"n":1,"note":"x"}`, `{"n":2}`)
+	waitFor(t, func() bool { return lax.Load() == 1 && strict.Load() >= 2 })
+	time.Sleep(50 * time.Millisecond)
+	if strict.Load() != 2 {
+		t.Errorf("the strict subscription handled a sum of %d, want 2 because it rejects the message with an unknown field", strict.Load())
+	}
+}
+
 // tenantEvent publishes to its tenant's subject, which its zero value
 // doesn't have.
 type tenantEvent struct {
