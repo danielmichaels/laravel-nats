@@ -69,6 +69,19 @@ type permanent struct{ error }
 
 func (p permanent) Unwrap() error { return p.error }
 
+// Reject returns err marked as a bad message, for a handler or listener to
+// return when trying the message again can't help, such as a message that
+// fails a check. A durable subscription reports the message and drops it
+// at once, without retries, and a [Reply] answers with code 400. Reject
+// returns nil when err is nil.
+func Reject(err error) error {
+	if err == nil {
+		return nil
+	}
+
+	return permanent{err}
+}
+
 // Subscribe returns a [Subscription] that decodes each message on subject
 // from JSON into a T and calls handle with it. subject may have wildcards,
 // such as orders.>. The handler's ctx carries the application, as a
@@ -138,7 +151,8 @@ func loops(e any, subject string) bool {
 // uses the same name gets every message too.
 // When the handler returns an error or panics, the message is tried again
 // after 1s, 10s, 1m, and 5m, and after the fifth try it is reported and
-// dropped. A message that doesn't decode is reported and dropped at once.
+// dropped. A message that doesn't decode, or whose handler returns an
+// error made with [Reject], is reported and dropped at once.
 // The application's nats:listen processes share the consumer, so each
 // message goes to one of them, unless the subscription also fans out.
 // Handlers must be idempotent, because a message can arrive twice.

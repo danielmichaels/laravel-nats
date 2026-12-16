@@ -14,7 +14,8 @@ import (
 // ServiceError is the error that a service answered a request with, in the
 // Nats-Service-Error and Nats-Service-Error-Code headers that NATS service
 // frameworks use. A [Reply] handler answers with code 400 for a request
-// that doesn't decode and 500 for an error it returns.
+// that doesn't decode or an error made with [Reject], and 500 for another
+// error it returns.
 type ServiceError struct {
 	Subject     string
 	Code        string
@@ -71,8 +72,9 @@ func Request[T any](ctx context.Context, subject string, req any) (T, error) {
 // decodes the request from JSON into a Req, calls handle, and replies with
 // the JSON encoding of its result. When handle returns an error or panics,
 // the reply carries the error in the Nats-Service-Error header with code
-// 500, and the error is reported. A request that doesn't decode gets code
-// 400. The application's nats:listen processes share the requests, so a
+// 500, and the error is reported. A request that doesn't decode, or whose
+// handler returns an error made with [Reject], gets code 400 and isn't
+// reported. The application's nats:listen processes share the requests, so a
 // reply can't fan out or be durable.
 func Reply[Req, Resp any](subject string, handle func(ctx context.Context, req Req) (Resp, error)) Subscription {
 	return Subscription{

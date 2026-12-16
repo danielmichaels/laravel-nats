@@ -126,6 +126,19 @@ NATS_EVENTS_SUBJECTS=payments.>
 
 When the handler or a listener returns an error or panics, the message is tried again after 1 second, 10 seconds, 1 minute, and 5 minutes. After the fifth try, it is reported and dropped. A message that doesn't decode is reported and dropped at once. A message can arrive more than once, such as after a crash, so make the handlers idempotent. From the moment a message arrives until its handler returns, `nats:listen` tells the server it still has the message, so a slow handler, or a message that waits for one, keeps its lease.
 
+A retry can't fix a bad message, such as one with a missing ID. To drop it at once, return the error through `laravelnats.Reject`. The message is reported and dropped without retries:
+
+```go
+func ChargePayment(ctx context.Context, e events.PaymentReceived) error {
+	if e.OrderID == 0 {
+		return laravelnats.Reject(errors.New("the payment has no order_id"))
+	}
+	// ...
+}
+```
+
+`Reject` also works in a listener of an `Event` subscription. On a core subscription it changes nothing, because a core subscription never retries.
+
 Later messages can arrive before a retry, so handlers may see messages out of order.
 
 ### Replay
@@ -174,7 +187,7 @@ laravelnats.Reply("pricing.quote", func(ctx context.Context, req PriceRequest) (
 }),
 ```
 
-The app's `nats:listen` processes share the requests. When the handler returns an error or panics, the caller gets it in `Nats-Service-Error` with code `500`, and the error is reported. A request that doesn't decode gets code `400`. A reply can use `Queue` and `Concurrency`, but not `Fanout` or `Durable`, because each request needs exactly one answer.
+The app's `nats:listen` processes share the requests. When the handler returns an error or panics, the caller gets it in `Nats-Service-Error` with code `500`, and the error is reported. A request that doesn't decode gets code `400`. To tell the caller that the request is bad, return the error through `laravelnats.Reject`. The caller then gets code `400`, and the error isn't reported. A reply can use `Queue` and `Concurrency`, but not `Fanout` or `Durable`, because each request needs exactly one answer.
 
 ## Payloads and framework limits
 

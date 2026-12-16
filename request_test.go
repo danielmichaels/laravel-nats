@@ -24,6 +24,9 @@ func TestARequestGetsTheReplyOrTheServiceError(t *testing.T) {
 		if req.Items < 0 {
 			return quote{}, errors.New("no price for negative items")
 		}
+		if req.Items > 100 {
+			return quote{}, Reject(errors.New("at most 100 items"))
+		}
 		return quote{Cents: req.Items * 125}, nil
 	}))
 	ctx := client.Context()
@@ -34,6 +37,10 @@ func TestARequestGetsTheReplyOrTheServiceError(t *testing.T) {
 	_, err := Request[quote](ctx, "pricing.quote", quoteRequest{Items: -1})
 	if se, ok := errors.AsType[*ServiceError](err); !ok || se.Code != "500" || se.Description != "no price for negative items" {
 		t.Errorf("Request returned %v, want the handler's error with code 500", err)
+	}
+	_, err = Request[quote](ctx, "pricing.quote", quoteRequest{Items: 101})
+	if se, ok := errors.AsType[*ServiceError](err); !ok || se.Code != "400" || se.Description != "at most 100 items" {
+		t.Errorf("Request returned %v, want the rejected error with code 400", err)
 	}
 	_, err = Request[quote](ctx, "pricing.quote", "not an object")
 	if se, ok := errors.AsType[*ServiceError](err); !ok || se.Code != "400" {
