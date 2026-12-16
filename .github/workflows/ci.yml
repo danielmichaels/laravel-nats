@@ -49,7 +49,12 @@ jobs:
       - run: go test -race -count=1 -timeout 10m ./...
       - name: Vet the examples
         run: |
+          failed=()
           for dir in examples/*/; do
             echo "go vet in $dir"
-            (cd "$dir" && go vet ./...)
+            (cd "$dir" && go vet ./...) || failed+=("$dir")
           done
+          if (( ${#failed[@]} )); then
+            echo "::error::go vet failed in ${failed[*]}"
+            exit 1
+          fi
