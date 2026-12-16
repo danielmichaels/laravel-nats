@@ -12,33 +12,36 @@ import (
 	"go.laravel.com/cache"
 )
 
-// cacheStore is a [cache.Store] that keeps values and locks in a JetStream
-// key-value bucket. Values are under the keys v.<key> and locks under
-// l.<name>, so Flush keeps the locks.
+// cacheStore keeps values and locks in separate JetStream buckets.
 type cacheStore struct {
-	*bucket
+	values *bucket
+	locks  *bucket
 }
 
 var _ cache.Store = (*cacheStore)(nil)
 
-func newCacheStore(c *conn, name string, cfg jetstream.StreamConfig) *cacheStore {
+func newCacheStore(c *conn, name string, cfg, locks jetstream.StreamConfig) *cacheStore {
 	requireSetting(cfg.Name, "MaxMsgsPerSubject", &cfg.MaxMsgsPerSubject, 1)
-	requireSetting(cfg.Name, "Discard", &cfg.Discard, jetstream.DiscardNew)
+	requireSetting(locks.Name, "MaxMsgsPerSubject", &locks.MaxMsgsPerSubject, 1)
+	requireSetting(locks.Name, "Discard", &locks.Discard, jetstream.DiscardNew)
 
-	return &cacheStore{newBucket(c, "cache", name, cfg)}
+	return &cacheStore{
+		values: newBucket(c, "cache", name, cfg),
+		locks:  newBucket(c, "lock", name+"_LOCKS", locks),
+	}
 }
 
 func (s *cacheStore) value(key string) string {
-	return s.key("v", escape(key))
+	return s.values.key(escape(key))
 }
 
 func (s *cacheStore) lock(name string) string {
-	return s.key("l", escape(name))
+	return s.locks.key(escape(name))
 }
 
 // Get returns the value of key, or nil if it is missing or expired.
 func (s *cacheStore) Get(ctx context.Context, key string) ([]byte, error) {
-	e, err := s.read(ctx, s.value(key))
+	e, err := s.values.read(ctx, s.value(key))
 	if err != nil || !e.live {
 		return nil, err
 	}
@@ -48,7 +51,7 @@ func (s *cacheStore) Get(ctx context.Context, key string) ([]byte, error) {
 
 // Put stores value under key for ttl.
 func (s *cacheStore) Put(ctx context.Context, key string, value []byte, ttl time.Duration) error {
-	return s.publish(ctx, message(s.value(key), value, time.Now().Add(ttl)), nil)
+	return s.values.publish(ctx, message(s.value(key), value, time.Now().Add(ttl)), nil)
 }
 
 // CompareAndSwap stores value under key for ttl if its value is old, or if
@@ -56,7 +59,7 @@ func (s *cacheStore) Put(ctx context.Context, key string, value []byte, ttl time
 func (s *cacheStore) CompareAndSwap(ctx context.Context, key string, old, value []byte, ttl time.Duration) (bool, error) {
 	subject := s.value(key)
 
-	return s.swap(ctx, subject, func(current entry) (*nats.Msg, error) {
+	return s.values.swap(ctx, subject, func(current entry) (*nats.Msg, error) {
 		matches := old == nil && !current.live || old != nil && current.live && bytes.Equal(current.value, old)
 		if !matches {
 			return nil, nil
@@ -70,7 +73,7 @@ func (s *cacheStore) CompareAndSwap(ctx context.Context, key string, old, value 
 func (s *cacheStore) Increment(ctx context.Context, key string, by int64) (int64, bool, error) {
 	subject := s.value(key)
 	var total int64
-	found, err := s.swap(ctx, subject, func(current entry) (*nats.Msg, error) {
+	found, err := s.values.swap(ctx, subject, func(current entry) (*nats.Msg, error) {
 		if !current.live {
 			return nil, nil
 		}
@@ -91,12 +94,12 @@ func (s *cacheStore) Increment(ctx context.Context, key string, by int64) (int64
 
 // Forget removes key.
 func (s *cacheStore) Forget(ctx context.Context, key string) error {
-	return s.purge(ctx, s.value(key))
+	return s.values.purge(ctx, s.value(key))
 }
 
 // Flush removes every value and keeps the locks.
 func (s *cacheStore) Flush(ctx context.Context) error {
-	return s.purge(ctx, s.key("v", ">"))
+	return s.values.purge(ctx, s.values.key(">"))
 }
 
 // AcquireLock takes the lock name for owner for ttl unless another owner
@@ -104,7 +107,7 @@ func (s *cacheStore) Flush(ctx context.Context) error {
 func (s *cacheStore) AcquireLock(ctx context.Context, name, owner string, ttl time.Duration) (bool, error) {
 	subject := s.lock(name)
 
-	return s.swap(ctx, subject, func(current entry) (*nats.Msg, error) {
+	return s.locks.swap(ctx, subject, func(current entry) (*nats.Msg, error) {
 		if current.live && string(current.value) != owner {
 			return nil, nil
 		}
@@ -118,14 +121,14 @@ func (s *cacheStore) AcquireLock(ctx context.Context, name, owner string, ttl ti
 func (s *cacheStore) ReleaseLock(ctx context.Context, name, owner string) (bool, error) {
 	subject := s.lock(name)
 	for {
-		current, err := s.read(ctx, subject)
+		current, err := s.locks.read(ctx, subject)
 		if err != nil {
 			return false, err
 		}
 		if !current.live || owner != "" && string(current.value) != owner {
 			return false, nil
 		}
-		released, err := s.purgeRevision(ctx, subject, current.seq)
+		released, err := s.locks.purgeRevision(ctx, subject, current.seq)
 		if err != nil || released {
 			return released, err
 		}
@@ -137,7 +140,7 @@ func (s *cacheStore) ReleaseLock(ctx context.Context, name, owner string) (bool,
 
 // LockOwner returns the owner of the lock name, or "" if nobody holds it.
 func (s *cacheStore) LockOwner(ctx context.Context, name string) (string, error) {
-	e, err := s.read(ctx, s.lock(name))
+	e, err := s.locks.read(ctx, s.lock(name))
 	if err != nil || !e.live {
 		return "", err
 	}

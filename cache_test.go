@@ -37,16 +37,14 @@ func cacheStores(t *testing.T, n int) []*cacheStore {
 func cacheStoreOn(t *testing.T, url string, replicas int) *cacheStore {
 	t.Helper()
 
-	return cacheStoreWith(t, url, storeStream("TEST_CACHE", replicas))
+	return cacheStoreWith(t, url, storeStream("TEST_CACHE", replicas), storeStream("TEST_CACHE_LOCKS", replicas))
 }
 
-// cacheStoreWith returns a store whose bucket has the stream of cfg, with
-// a new connection to url.
-func cacheStoreWith(t *testing.T, url string, cfg jetstream.StreamConfig) *cacheStore {
+func cacheStoreWith(t *testing.T, url string, cfg, locks jetstream.StreamConfig) *cacheStore {
 	t.Helper()
 	nc := mustConnect(t, url)
 
-	return newCacheStore(&conn{connect: func() (*nats.Conn, error) { return nc, nil }}, "TEST_CACHE", cfg)
+	return newCacheStore(&conn{connect: func() (*nats.Conn, error) { return nc, nil }}, "TEST_CACHE", cfg, locks)
 }
 
 func get(t *testing.T, s *cacheStore, key string) string {
@@ -89,7 +87,7 @@ func TestTheServerRemovesExpiredValues(t *testing.T) {
 		t.Fatalf("Get 1.25s into a 1.5s lifetime returned %q, want 1: the server removed the value early", got)
 	}
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(100 * time.Millisecond) {
-		_, err := s.stream.GetLastMsgForSubject(t.Context(), s.value("k"))
+		_, err := s.values.stream.GetLastMsgForSubject(t.Context(), s.value("k"))
 		if errors.Is(err, jetstream.ErrMsgNotFound) {
 			break
 		}
@@ -210,13 +208,13 @@ func TestCustomStoreSettingsCannotDropOrRedirectLocks(t *testing.T) {
 	for name, configure := range map[string]func(*jetstream.StreamConfig){
 		"retention": func(cfg *jetstream.StreamConfig) { cfg.Retention = jetstream.InterestPolicy },
 		"transform": func(cfg *jetstream.StreamConfig) {
-			cfg.SubjectTransform = &jetstream.SubjectTransformConfig{Source: "$KV.TEST_CACHE.>", Destination: "other.>"}
+			cfg.SubjectTransform = &jetstream.SubjectTransformConfig{Source: "$KV.TEST_CACHE_LOCKS.>", Destination: "other.>"}
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			cfg := storeStream("TEST_CACHE", 1)
-			configure(&cfg)
-			s := cacheStoreWith(t, runServer(t).ClientURL(), cfg)
+			locks := storeStream("TEST_CACHE_LOCKS", 1)
+			configure(&locks)
+			s := cacheStoreWith(t, runServer(t).ClientURL(), storeStream("TEST_CACHE", 1), locks)
 			ctx, cancel := context.WithTimeout(t.Context(), requestTimeout)
 			defer cancel()
 			if ok, err := s.AcquireLock(ctx, "report", "a", time.Minute); !ok || err != nil {
@@ -311,7 +309,9 @@ func TestOnlyOneProcessTakesALock(t *testing.T) {
 
 // cache:clear must not release the scheduler's locks.
 func TestFlushKeepsLocks(t *testing.T) {
-	s := cacheStores(t, 1)[0]
+	cfg := storeStream("TEST_CACHE", 1)
+	cfg.Discard, cfg.MaxMsgs = jetstream.DiscardOld, 1
+	s := cacheStoreWith(t, runServer(t).ClientURL(), cfg, storeStream("TEST_CACHE_LOCKS", 1))
 	ctx := t.Context()
 	if err := s.Put(ctx, "k", []byte("1"), time.Minute); err != nil {
 		t.Fatal(err)
@@ -319,10 +319,16 @@ func TestFlushKeepsLocks(t *testing.T) {
 	if _, err := s.AcquireLock(ctx, "k", "a", time.Minute); err != nil {
 		t.Fatal(err)
 	}
+	if err := s.Put(ctx, "next", []byte("2"), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if get(t, s, "k") != "" || get(t, s, "next") != "2" {
+		t.Fatal("the cache did not evict only its oldest value")
+	}
 	if err := s.Flush(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if got := get(t, s, "k"); got != "" {
+	if got := get(t, s, "next"); got != "" {
 		t.Errorf("Get after Flush returned %q, want nothing", got)
 	}
 	if owner, err := s.LockOwner(ctx, "k"); owner != "a" || err != nil {
@@ -355,7 +361,7 @@ func TestTheCacheWorksAcrossAClusterWithReplicas(t *testing.T) {
 		stores[i] = cacheStoreOn(t, node.ClientURL(), 3)
 	}
 	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(250 * time.Millisecond) {
-		_, _, err := stores[0].ready(t.Context())
+		_, _, err := stores[0].values.ready(t.Context())
 		if err == nil {
 			break
 		}
@@ -363,7 +369,7 @@ func TestTheCacheWorksAcrossAClusterWithReplicas(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if replicas := stores[0].stream.CachedInfo().Config.Replicas; replicas != 3 {
+	if replicas := stores[0].values.stream.CachedInfo().Config.Replicas; replicas != 3 {
 		t.Fatalf("the bucket has %d replicas, want 3", replicas)
 	}
 
@@ -458,6 +464,7 @@ func mustConnect(t *testing.T, url string) *nats.Conn {
 // cachePermissions are the permissions that docs/production.md lists for the cache.
 var cachePermissions = []string{
 	"$KV.LARAVEL_CACHE.>", "$JS.API.STREAM.*.KV_LARAVEL_CACHE", "$JS.API.STREAM.MSG.GET.KV_LARAVEL_CACHE",
+	"$KV.LARAVEL_CACHE_LOCKS.>", "$JS.API.STREAM.*.KV_LARAVEL_CACHE_LOCKS", "$JS.API.STREAM.MSG.GET.KV_LARAVEL_CACHE_LOCKS",
 }
 
 func TestTheCacheNeedsOnlyTheDocumentedPermissions(t *testing.T) {
@@ -518,14 +525,14 @@ func TestTheStoreAppliesItsConfigurationToAnExistingBucket(t *testing.T) {
 		if wantBytes == 0 {
 			wantBytes = -1
 		}
-		s := cacheStoreWith(t, srv.ClientURL(), want)
+		s := cacheStoreWith(t, srv.ClientURL(), want, storeStream("TEST_CACHE_LOCKS", 0))
 		if err := s.Put(t.Context(), "k", []byte("1"), time.Minute); err != nil {
 			t.Fatal(err)
 		}
 		if got := get(t, s, "k"); got != "1" {
 			t.Errorf("Get on the existing bucket returned %q, want 1", got)
 		}
-		cfg := s.stream.CachedInfo().Config
+		cfg := s.values.stream.CachedInfo().Config
 		if cfg.MaxBytes != wantBytes || cfg.MaxMsgSize != -1 || cfg.MaxMsgsPerSubject != 1 ||
 			cfg.Discard != jetstream.DiscardNew || !cfg.AllowMsgTTL || cfg.AllowDirect {
 			t.Errorf("the bucket has max bytes %d, max value %d, history %d, discard %v, AllowMsgTTL %v, and AllowDirect %v, want max bytes %d with the store's defaults",
@@ -534,10 +541,7 @@ func TestTheStoreAppliesItsConfigurationToAnExistingBucket(t *testing.T) {
 	}
 }
 
-// A full bucket refuses new keys rather than delete the oldest, which can
-// be a live lock. On one server, a key can still take a value of the same
-// size. A replicated stream refuses every write once it is full.
-func TestAFullBucketRefusesNewKeysAndKeepsItsLocks(t *testing.T) {
+func TestFullBucketsKeepLocksAndAllowRelease(t *testing.T) {
 	for name, url := range map[string]func() string{
 		"one server":     func() string { return runServer(t).ClientURL() },
 		"three replicas": func() string { return runCluster(t)[0].ClientURL() },
@@ -545,25 +549,24 @@ func TestAFullBucketRefusesNewKeysAndKeepsItsLocks(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			cfg := storeStream("TEST_CACHE", 0)
 			cfg.MaxBytes = 4096
-			cfg.Discard = jetstream.DiscardOld
 			cfg.DiscardNewPerSubject, cfg.DenyPurge = true, true
 			cfg.AllowMsgTTL, cfg.AllowRollup = false, false
 			if name == "three replicas" {
 				cfg.Replicas = 3
 			}
-			s := cacheStoreWith(t, url(), cfg)
+			locks := storeStream("TEST_CACHE_LOCKS", cfg.Replicas)
+			locks.MaxMsgs, locks.Discard = 1, jetstream.DiscardOld
+			locks.MaxMsgsPerSubject, locks.AllowMsgTTL = 5, false
+			s := cacheStoreWith(t, url(), cfg, locks)
 			ctx := t.Context()
 			var err error
 			for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(250 * time.Millisecond) {
-				if _, _, err = s.ready(ctx); err == nil {
+				if _, _, err = s.values.ready(ctx); err == nil {
 					break
 				}
 			}
 			if err != nil {
 				t.Fatal(err)
-			}
-			if ok, err := s.AcquireLock(ctx, "lock", "a", time.Minute); !ok || err != nil {
-				t.Fatalf("AcquireLock returned %v, %v", ok, err)
 			}
 			var full error
 			for i := 0; i < 1000 && full == nil; i++ {
@@ -572,6 +575,15 @@ func TestAFullBucketRefusesNewKeysAndKeepsItsLocks(t *testing.T) {
 			if apiErr, ok := errors.AsType[*jetstream.APIError](full); !ok || apiErr.ErrorCode != jetstream.ErrorCode(server.JSStreamStoreFailedF) ||
 				!strings.Contains(apiErr.Description, "maximum bytes exceeded") {
 				t.Fatalf("filling a 4 KB bucket returned %v, want the server's maximum bytes error", full)
+			}
+			if ok, err := s.AcquireLock(ctx, "lock", "a", time.Minute); !ok || err != nil {
+				t.Fatalf("AcquireLock with a full cache returned %v, %v", ok, err)
+			}
+			if history := s.locks.stream.CachedInfo().Config.MaxMsgsPerSubject; history != 1 {
+				t.Errorf("the lock bucket keeps %d revisions per key, want 1", history)
+			}
+			if ok, err := s.AcquireLock(ctx, "another", "b", time.Minute); ok || err == nil {
+				t.Fatalf("the full lock bucket accepted another lock: %v, %v", ok, err)
 			}
 			if owner, err := s.LockOwner(ctx, "lock"); owner != "a" || err != nil {
 				t.Errorf("the full bucket's lock is held by %q, %v, want a", owner, err)
@@ -662,14 +674,13 @@ func TestRemovedKeysStayGoneOnABucketWithHistory(t *testing.T) {
 	}
 }
 
-// Deleting the bucket releases the locks, and the cache keeps working.
 func TestTheStoreSetsUpADeletedBucketAgain(t *testing.T) {
 	s := cacheStores(t, 1)[0]
 	ctx := t.Context()
 	if err := s.Put(ctx, "k", []byte("1"), time.Minute); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.js.DeleteStream(ctx, "KV_TEST_CACHE"); err != nil {
+	if err := s.values.js.DeleteStream(ctx, "KV_TEST_CACHE"); err != nil {
 		t.Fatal(err)
 	}
 	// The first call after the delete fails, and finds the bucket gone.

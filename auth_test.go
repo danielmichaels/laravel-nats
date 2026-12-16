@@ -175,6 +175,7 @@ func TestAnAccountThatRequiresMaxBytesTakesTheConfiguredLimits(t *testing.T) {
 	limits := map[string]int64{
 		"LARAVEL_QUEUES": 1 << 20, "KV_LARAVEL_QUEUES_LEASES": 2 << 20, "LARAVEL_EVENTS": 3 << 20,
 		"KV_LARAVEL_CACHE": 4 << 20, "KV_LARAVEL_SESSIONS": 5 << 20, "KV_LARAVEL_FEATURES": 6 << 20,
+		"KV_LARAVEL_CACHE_LOCKS": 7 << 20,
 	}
 	limit := func(name string) func(*jetstream.StreamConfig) {
 		return func(cfg *jetstream.StreamConfig) { cfg.MaxBytes = limits[name] }
@@ -189,6 +190,7 @@ func TestAnAccountThatRequiresMaxBytesTakesTheConfiguredLimits(t *testing.T) {
 			s.NoAck, s.Sealed = true, true
 		}
 		cfg.ConfigureCache = limit("KV_LARAVEL_CACHE")
+		cfg.ConfigureLocks = limit("KV_LARAVEL_CACHE_LOCKS")
 		cfg.ConfigureSessions = limit("KV_LARAVEL_SESSIONS")
 		cfg.ConfigureFeatures = limit("KV_LARAVEL_FEATURES")
 	}
@@ -222,6 +224,9 @@ func TestAnAccountThatRequiresMaxBytesTakesTheConfiguredLimits(t *testing.T) {
 	}
 	if err := cache.Put(ctx, "k", 1, time.Minute); err != nil {
 		t.Errorf("cache.Put returned %v", err)
+	}
+	if ok, err := cache.Lock("k", time.Minute).Acquire(ctx); !ok || err != nil {
+		t.Errorf("acquiring the lock returned %v, %v", ok, err)
 	}
 	if res := client.Get("/visit"); res.Status != 200 {
 		t.Errorf("a visit that writes the session returned %d: %v", res.Status, res.Cause)
