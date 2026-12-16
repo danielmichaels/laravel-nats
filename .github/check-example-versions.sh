@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # Fails when an example requires a version of laravel-nats other than the
-# latest release tag on origin. An example that uses the code in this
-# repository through a replace directive must require the latest release
-# too, so that it is ready to drop the replace when a release has its
-# features.
+# latest release tag on origin, or replaces it with the code in this
+# repository. The examples show what users install, so an example of a new
+# feature waits for the release that has it.
 set -euo pipefail
 
 cd "$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
@@ -23,14 +22,13 @@ for mod in examples/*/go.mod; do
 	json=$(go mod edit -json "$mod")
 	required=$(jq -r --arg m "$module" '.Require[]? | select(.Path == $m) | .Version' <<<"$json")
 	replaced=$(jq -r --arg m "$module" '.Replace[]? | select(.Old.Path == $m) | .New.Path' <<<"$json")
-	if [[ $required == "$latest" ]]; then
-		continue
-	fi
-	failed=1
 	if [[ -n $replaced ]]; then
-		echo "::error file=$mod::$dir requires $module ${required:-at no version}, not $latest. Change its require to $latest in go.mod, and drop its replace directive if $latest has the features it uses."
-	else
-		echo "::error file=$mod::$dir requires $module ${required:-at no version}, not $latest. Run go get $module@$latest and go mod tidy in $dir."
+		failed=1
+		echo "::error file=$mod::$dir replaces $module with the code at $replaced, but examples use a release, so drop the replace directive, and show a new feature after the release that has it."
+	fi
+	if [[ $required != "$latest" ]]; then
+		failed=1
+		echo "::error file=$mod::$dir requires $module ${required:-at no version}, not $latest. Run .github/bump-examples.sh $latest."
 	fi
 done
 exit "$failed"
