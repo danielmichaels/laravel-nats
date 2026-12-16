@@ -1,0 +1,59 @@
+name: Bump examples
+
+# When a release tag is pushed, opens a pull request that moves the examples
+# and the README to the release. The Demos workflow then records the demos
+# again and commits them to the pull request. The pull request is opened
+# with the workflow's token, so its workflows start only when someone with
+# write access approves them, in the merge box.
+
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.ref_name }}
+      BRANCH: bump-examples-${{ github.ref_name }}
+      BASE: ${{ github.event.repository.default_branch }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+      - id: latest
+        name: Skip a tag that isn't the latest release
+        run: |
+          latest=$(git tag -l 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
+          if [[ $latest != "$TAG" ]]; then
+            echo "::notice::$TAG isn't the latest release, $latest is. Nothing to bump."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.latest.outputs.skip != 'true'
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - if: steps.latest.outputs.skip != 'true'
+        run: .github/bump-examples.sh "$TAG"
+      - if: steps.latest.outputs.skip != 'true'
+        name: Open the pull request
+        run: |
+          if git diff --quiet; then
+            echo "::notice::The examples already use $TAG."
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898283+github-actions[bot]@users.noreply.github.com'
+          git switch -c "$BRANCH"
+          git commit -am "Use $TAG in the examples and the README"
+          git push origin "HEAD:refs/heads/$BRANCH"
+          gh pr create --base "$BASE" --head "$BRANCH" \
+            --title "Use $TAG in the examples and the README" \
+            --body "$TAG is released, so the examples now require it from the module proxy, without a \`replace\` directive, and the README installs it. Approve the workflows in the merge box. The Demos workflow then records the demos again and commits them to this branch. Approve the workflows of that commit too, and merge once its checks pass."
