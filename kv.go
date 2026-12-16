@@ -252,6 +252,16 @@ const longKey = 512
 // escaped becomes =H and its SHA-256, which no other key escapes to either,
 // because H isn't a hex digit.
 func escape(key string) string {
+	token := escapeToken(key)
+	if len(token) > longKey {
+		sum := sha256.Sum256([]byte(key))
+		return "=H" + hex.EncodeToString(sum[:])
+	}
+
+	return token
+}
+
+func escapeToken(key string) string {
 	if key == "" {
 		return "="
 	}
@@ -264,10 +274,6 @@ func escape(key string) string {
 		default:
 			fmt.Fprintf(&b, "=%02X", c)
 		}
-	}
-	if b.Len() > longKey {
-		sum := sha256.Sum256([]byte(key))
-		return "=H" + hex.EncodeToString(sum[:])
 	}
 
 	return b.String()

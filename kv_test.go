@@ -32,6 +32,35 @@ func TestBucketRejectsStreamsThatDropOrRedirectKeys(t *testing.T) {
 	}
 }
 
+func TestBucketRefusesWritesToAReplacementStream(t *testing.T) {
+	ctx := t.Context()
+	s := featureStores(t, 1)[0]
+	js, _, err := s.ready(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := js.DeleteStream(ctx, "KV_"+s.name); err != nil {
+		t.Fatal(err)
+	}
+	stream, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "OTHER", Subjects: []string{s.key(">")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Set(ctx, "beta", "user", []byte("true")); err == nil {
+		t.Fatal("write to replacement stream succeeded")
+	}
+	info, err := stream.Info(ctx)
+	if err != nil || info.State.Msgs != 0 {
+		t.Fatalf("expected an empty replacement stream, got %v, %v", info, err)
+	}
+	if err := js.DeleteStream(ctx, "OTHER"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Set(ctx, "beta", "user", []byte("true")); err != nil {
+		t.Fatalf("write after removing replacement stream: %v", err)
+	}
+}
+
 func TestBucketSetupLeavesUnrelatedStreamsAlone(t *testing.T) {
 	ctx := t.Context()
 	url := runServer(t).ClientURL()
