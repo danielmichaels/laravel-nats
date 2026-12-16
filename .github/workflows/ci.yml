@@ -20,7 +20,26 @@ jobs:
           cache: false
       - run: .github/check-example-versions.sh
 
+  changes:
+    name: Find Go changes
+    runs-on: ubuntu-latest
+    outputs:
+      go: ${{ steps.diff.outputs.go }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: diff
+        env:
+          BASE: ${{ github.event_name == 'push' && github.event.before || 'HEAD^1' }}
+        run: |
+          files=$(git diff --name-only "$BASE" HEAD -- '*.go' '*go.mod' '*go.sum' .github/workflows/ci.yml)
+          echo "$files"
+          echo "go=$([[ -n $files ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
   test:
+    needs: changes
+    if: needs.changes.outputs.go == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     services:
