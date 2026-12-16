@@ -101,7 +101,7 @@ Each example has a recording and commands to run it. All need Go. The Python ser
 | --- | --- |
 | [Basic](examples/basic) | Run a job now and another in five seconds |
 | [Deduplication](examples/dedupe) | Dispatch three times and run once |
-| [Workflow](examples/workflow) | Wait for a decision, sleep and run a scheduled job |
+| [Workflow](examples/workflow) | Wait for a decision, sleep, queue email and run a scheduled job |
 | [Cache](examples/cache) | Share locks, rate limits and scheduled tasks across two servers |
 | [Sessions](examples/sessions) | Share a session and a feature flag across two servers |
 | [Events](examples/events) | Exchange events and requests with Python |

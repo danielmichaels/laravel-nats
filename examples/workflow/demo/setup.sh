@@ -1,6 +1,6 @@
 # Sourced by .github/demos/demos.sh to lay out the demo.
 pane "web server" 15
-pane "worker" 35
+pane "worker" 45
 pane "scheduler" 12
 pane "you"
 run 3 "go run . migrate"

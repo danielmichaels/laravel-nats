@@ -1,8 +1,10 @@
-// Command workflow runs a workflow and a scheduled job on the NATS queue
-// with laravelnats. The workflow keeps its runs in SQLite, and each advance
-// of a run, its sleep included, is a job on NATS. It uses an embedded NATS
-// server, so it needs only Go. From this directory, migrate, and run the
-// web server, a worker, and the scheduler, each in its own terminal:
+// Command workflow runs a workflow, a queued notification, a queued event
+// listener, and a scheduled job on the NATS queue with laravelnats. The
+// workflow keeps its runs in SQLite, and each advance of a run, its sleep
+// included, is a job on NATS. The log mailer writes each email to the log.
+// It uses an embedded NATS server, so it needs only Go. From this
+// directory, migrate, and run the web server, a worker, and the scheduler,
+// each in its own terminal:
 //
 //	go run . migrate
 //	go run . serve
@@ -28,6 +30,9 @@ import (
 	"go.laravel.com/config"
 	"go.laravel.com/db"
 	"go.laravel.com/db/sqlite"
+	"go.laravel.com/event"
+	"go.laravel.com/mail"
+	"go.laravel.com/notification"
 	"go.laravel.com/routing"
 	"go.laravel.com/schedule"
 	"go.laravel.com/schema"
@@ -62,7 +67,7 @@ func (ApproveExpense) WorkflowOptions() workflow.Options {
 }
 
 func (a ApproveExpense) Handle(run *workflow.Run) (Decision, error) {
-	if err := run.Do("ask the manager", a.log("asked the manager")); err != nil {
+	if err := run.Do("ask the manager", a.askManager); err != nil {
 		return "", err
 	}
 	decision, err := run.WaitFor(DecisionFor(a.ExpenseID))
@@ -79,11 +84,15 @@ func (a ApproveExpense) Handle(run *workflow.Run) (Decision, error) {
 	return decision, run.Do("pay out", a.setStatus("paid"))
 }
 
-func (a ApproveExpense) log(msg string) func(context.Context) error {
-	return func(ctx context.Context) error {
-		slog.InfoContext(ctx, msg, "expense", a.ExpenseID, "cents", a.Cents)
-		return nil
+func (a ApproveExpense) askManager(ctx context.Context) error {
+	manager := notification.Routes{"mail": mail.Addr("manager@example.com")}
+	err := notification.OnConnection("nats").Queue(ctx, DecisionNeeded{ExpenseID: a.ExpenseID, Cents: a.Cents}, manager)
+	if err != nil {
+		return err
 	}
+	slog.InfoContext(ctx, "asked the manager", "expense", a.ExpenseID, "cents", a.Cents)
+
+	return nil
 }
 
 func (a ApproveExpense) setStatus(status string) func(context.Context) error {
@@ -92,8 +101,44 @@ func (a ApproveExpense) setStatus(status string) func(context.Context) error {
 			return err
 		}
 		slog.InfoContext(ctx, "expense "+status, "expense", a.ExpenseID, "cents", a.Cents)
-		return nil
+
+		return event.Dispatch(ctx, ExpenseDecided{ExpenseID: a.ExpenseID, Status: status})
 	}
+}
+
+// DecisionNeeded is a notification that asks the manager for a decision.
+type DecisionNeeded struct {
+	ExpenseID int64
+	Cents     int64
+}
+
+func (n DecisionNeeded) Messages(notification.Routes) (notification.Messages, error) {
+	return notification.Messages{Mail: mail.Message{
+		Subject: fmt.Sprintf("Expense %d needs a decision", n.ExpenseID),
+		Text:    fmt.Sprintf("Approve or reject expense %d of %d cents.", n.ExpenseID, n.Cents),
+	}}, nil
+}
+
+type ExpenseDecided struct {
+	ExpenseID int64
+	Status    string
+}
+
+// EmailEmployee is the job of the queued listener of ExpenseDecided.
+type EmailEmployee struct {
+	ExpenseID int64  `json:"expense_id"`
+	Status    string `json:"status"`
+}
+
+func QueueEmailEmployee(e ExpenseDecided) EmailEmployee {
+	return EmailEmployee{ExpenseID: e.ExpenseID, Status: e.Status}
+}
+
+func (j EmailEmployee) Handle(ctx context.Context) error {
+	return mail.To(mail.Addr("employee@example.com")).Send(ctx, mail.Message{
+		Subject: fmt.Sprintf("Expense %d is %s", j.ExpenseID, j.Status),
+		Text:    fmt.Sprintf("Your expense %d is %s.", j.ExpenseID, j.Status),
+	})
 }
 
 // SendDigest is a scheduled job that reports the expenses that wait for a
@@ -134,6 +179,9 @@ func main() {
 		Migrations: []db.Migration{createExpenses, createWorkflowTables},
 		Configure: func(cfg *config.Config, env *config.Env) {
 			cfg.App.Env = config.Environment(env.String("APP_ENV", string(config.Local)))
+		},
+		Listeners: []laravel.Listener{
+			laravel.ListenQueued(QueueEmailEmployee).Connection("nats"),
 		},
 		Jobs:      []any{SendDigest{}},
 		Workflows: []any{ApproveExpense{}},
