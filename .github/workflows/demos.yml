@@ -2,15 +2,16 @@ name: Demos
 
 # Records the demo of each example whose files changed since its last
 # recording, and commits the new recordings to the branch of the pull
-# request. It never pushes to the default branch: there, and on pull
-# requests from forks, a stale demo fails the check, and the recordings are
-# in the run's artifacts.
+# request. A push with the workflow's token starts the pull request's
+# workflows only when someone with write access approves them, in the merge
+# box. It never pushes to the default branch: there, and on pull requests
+# from forks, a stale demo fails the check, and the recordings are in the
+# run's artifacts.
 
 on:
   push:
     branches: [main]
   pull_request:
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -67,15 +68,12 @@ jobs:
   commit:
     name: Commit the demos
     needs: [stale, record]
-    if: >-
-      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
-      (github.event_name == 'workflow_dispatch' && github.ref_name != github.event.repository.default_branch)
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      actions: write
     env:
-      BRANCH: ${{ github.head_ref || github.ref_name }}
+      BRANCH: ${{ github.head_ref }}
       EXAMPLES: ${{ needs.stale.outputs.examples }}
     steps:
       - uses: actions/checkout@v7
@@ -95,14 +93,6 @@ jobs:
           git add examples/*/demo
           git commit -m "Record the demos of $(jq -r 'join(", ")' <<<"$EXAMPLES")"
           git push origin "HEAD:refs/heads/$BRANCH"
-      # A push with the workflow's token starts no workflows, so the checks
-      # of the new commit start here.
-      - name: Run the checks on the new commit
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh workflow run ci.yml --ref "$BRANCH"
-          gh workflow run demos.yml --ref "$BRANCH"
 
   check:
     name: Demos are current
