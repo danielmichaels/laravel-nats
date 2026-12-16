@@ -32,6 +32,12 @@ func (e orderPaid) PublishID() string { return "order-paid-" + strconv.FormatInt
 
 func publishInTests(cfg *Config) { cfg.PublishInTests = true }
 
+func eventSubjects(subjects ...string) func(*Config) {
+	return func(cfg *Config) {
+		cfg.ConfigureEvents = func(s *jetstream.StreamConfig) { s.Subjects = subjects }
+	}
+}
+
 // subscribe returns the messages that a client outside the application
 // receives on subject.
 func subscribe(t *testing.T, s *server.Server, subject string) chan *nats.Msg {
@@ -154,15 +160,15 @@ func (bothWays) PublishOn() string { return "orders.created" }
 
 func (bothWays) PublishDurableOn() string { return "orders.paid" }
 
-func TestNATSEventsMaxAgeSetsHowLongTheStreamKeepsMessages(t *testing.T) {
-	for value, want := range map[string]time.Duration{"": 7 * 24 * time.Hour, "30d": 30 * 24 * time.Hour, "90m": 90 * time.Minute, "1m": time.Minute, "0": 0} {
-		t.Run(value, func(t *testing.T) {
+func TestEventsMaxAgeSetsHowLongTheStreamKeepsMessages(t *testing.T) {
+	for name, want := range map[string]time.Duration{"default": 7 * 24 * time.Hour, "short": time.Minute, "unlimited": 0} {
+		t.Run(name, func(t *testing.T) {
 			s := runServer(t)
-			env := map[string]string{"NATS_URL": s.ClientURL(), "NATS_EVENTS_SUBJECTS": "payments.>"}
-			if value != "" {
-				env["NATS_EVENTS_MAX_AGE"] = value
-			}
-			client := newApp(t, env, publishInTests)
+			client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests, eventSubjects("payments.>"), func(cfg *Config) {
+				if name != "default" {
+					cfg.EventsMaxAge = want
+				}
+			})
 			if err := PublishDurable(client.Context(), "payments.received", order{N: 1}); err != nil {
 				t.Fatal(err)
 			}
@@ -185,11 +191,9 @@ func TestNATSEventsMaxAgeSetsHowLongTheStreamKeepsMessages(t *testing.T) {
 	}
 }
 
-// After the events stream is deleted, a durable publish to a subject of
-// NATS_EVENTS_SUBJECTS creates the stream again and stores the message.
 func TestADurablePublishCreatesTheEventsStreamAgainAfterItIsDeleted(t *testing.T) {
 	s := runServer(t)
-	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL(), "NATS_EVENTS_SUBJECTS": "payments.>"}, publishInTests)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests, eventSubjects("payments.>"))
 	ctx := client.Context()
 	if err := PublishDurable(ctx, "payments.received", order{N: 1}); err != nil {
 		t.Fatal(err)
@@ -224,12 +228,10 @@ func TestADurablePublishCreatesTheEventsStreamAgainAfterItIsDeleted(t *testing.T
 	}
 }
 
-// A core publish never needs JetStream, even to a subject of
-// NATS_EVENTS_SUBJECTS, and a durable publish fails without it.
 func TestACorePublishDoesntNeedJetStream(t *testing.T) {
 	s := runServer(t, func(o *server.Options) { o.JetStream = false })
 	got := subscribe(t, s, "payments.received")
-	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL(), "NATS_EVENTS_SUBJECTS": "payments.>"}, publishInTests)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests, eventSubjects("payments.>"))
 
 	if err := Publish(client.Context(), "payments.received", order{N: 1}); err != nil {
 		t.Fatal(err)
@@ -241,5 +243,60 @@ func TestACorePublishDoesntNeedJetStream(t *testing.T) {
 	}
 	if err := PublishDurable(client.Context(), "payments.received", order{N: 1}); err == nil {
 		t.Error("a durable publish worked without JetStream, want an error")
+	}
+}
+
+// When another stream takes the events stream's subjects, a durable publish
+// fails and stores nothing in it.
+func TestADurablePublishRefusesAStreamThatReplacedTheEventsStream(t *testing.T) {
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests, eventSubjects("payments.>"))
+	ctx := client.Context()
+	if err := PublishDurable(ctx, "payments.received", order{N: 1}); err != nil {
+		t.Fatal(err)
+	}
+	js, err := jetstream.New(mustConnect(t, s.ClientURL()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := js.DeleteStream(t.Context(), "LARAVEL_EVENTS"); err != nil {
+		t.Fatal(err)
+	}
+	other, err := js.CreateStream(t.Context(), jetstream.StreamConfig{Name: "OTHER", Subjects: []string{"payments.>"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := PublishDurable(ctx, "payments.received", order{N: 2}); err == nil {
+		t.Error("the publish succeeded on another stream")
+	}
+	info, err := other.Info(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.State.Msgs != 0 {
+		t.Errorf("the other stream has %d messages, want none", info.State.Msgs)
+	}
+}
+
+// The application may reorder and add the subjects of its events stream.
+func TestTheEventsStreamTakesNewSubjects(t *testing.T) {
+	s := runServer(t)
+	js, err := jetstream.New(mustConnect(t, s.ClientURL()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := js.CreateStream(t.Context(), jetstream.StreamConfig{Name: "LARAVEL_EVENTS", Subjects: []string{"orders.>", "users.>"}}); err != nil {
+		t.Fatal(err)
+	}
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests, eventSubjects("users.>", "orders.>", "billing.>"))
+	if err := PublishDurable(client.Context(), "billing.paid", order{N: 1}); err != nil {
+		t.Fatalf("a publish to a new subject of the events stream returned %v", err)
+	}
+	stream, err := js.Stream(t.Context(), "LARAVEL_EVENTS")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := stream.CachedInfo().State.Msgs; got != 1 {
+		t.Errorf("the events stream has %d messages, want 1", got)
 	}
 }

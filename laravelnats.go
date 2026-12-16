@@ -19,8 +19,6 @@ import (
 	"os"
 	"regexp"
 	"slices"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -82,15 +80,12 @@ type Config struct {
 	Subscriptions []Subscription
 	// EventsSubjects are the subjects that the package's events stream
 	// stores, for PublishDurable, DurablePublishable events, and durable
-	// subscriptions. NATS_EVENTS_SUBJECTS sets them, separated by commas.
-	// Without them, the package creates no stream.
+	// subscriptions. Without subjects, the package creates no events stream.
 	EventsSubjects []string
-	// EventsStream is the name of the events stream. NATS_EVENTS_STREAM
-	// sets it, and it defaults to LARAVEL_EVENTS.
+	// EventsStream defaults to LARAVEL_EVENTS.
 	EventsStream string
-	// EventsMaxAge is how long the events stream keeps a message, and 0
-	// keeps it until the stream reaches another limit. NATS_EVENTS_MAX_AGE
-	// sets it as a duration, such as 72h or 30d, and it defaults to 7 days.
+	// EventsMaxAge defaults to 7 days. Zero keeps messages until the
+	// stream reaches another limit.
 	EventsMaxAge time.Duration
 
 	// CacheBucket is the key-value bucket of the nats cache store.
@@ -106,6 +101,21 @@ type Config struct {
 	// has the replicas of Driver.Replicas.
 	FeatureBucket string
 
+	// ConfigureEvents changes the events stream's configuration after the
+	// package fills it in from the settings above, such as to set MaxBytes
+	// or Replicas. The package publishes to and provisions the stream of
+	// the final configuration. Durable publishing requires an unsealed
+	// stream with acknowledgements enabled.
+	ConfigureEvents func(*jetstream.StreamConfig)
+	// ConfigureCache, ConfigureSessions, and ConfigureFeatures change the
+	// configuration of the stream behind each store's bucket, such as to
+	// set MaxBytes. At a size limit, the stream refuses new keys by default
+	// rather than delete the oldest ones, which can be live locks.
+	// Stores keep limits retention, original subjects, acknowledgements,
+	// purges and key replacement. Cache and sessions require message TTLs.
+	// The cache requires DiscardNew and one revision per key for locks.
+	ConfigureCache, ConfigureSessions, ConfigureFeatures func(*jetstream.StreamConfig)
+
 	// PublishInTests publishes events and messages from Publish when the
 	// application runs its tests, where publishing otherwise does nothing.
 	PublishInTests bool
@@ -115,9 +125,10 @@ type Config struct {
 	// The package adds the table's migration. NATS_OUTBOX sets it.
 	Outbox bool
 
-	// Driver holds the stream, subject, replicas, and blocking time.
-	// NATS_QUEUE_STREAM, NATS_QUEUE_SUBJECT, NATS_QUEUE_REPLICAS, and
-	// NATS_QUEUE_BLOCK_FOR (in seconds) set them.
+	// Driver holds the stream, subject, replicas, blocking time, and the
+	// callbacks of the stream and the lease bucket. NATS_QUEUE_BLOCK_FOR
+	// sets BlockFor in seconds. Driver.Replicas also seeds the events stream
+	// and store buckets. Zero preserves each existing replica count.
 	Driver Options
 	// NATSOptions are passed to nats.Connect after the ones the package
 	// makes from the settings above, for other ways to authenticate, such
@@ -146,32 +157,30 @@ func Install(configure ...func(cfg *Config)) *Package {
 func (p *Package) Register(app *laravel.Registrar) error {
 	env := app.Env()
 	cfg := Config{
-		URL:            env.String("NATS_URL", ""),
-		EmbeddedPort:   env.Int("NATS_EMBEDDED_PORT", nats.DefaultPort),
-		EmbeddedDir:    env.String("NATS_EMBEDDED_DIR", app.Config().App.StoragePath("nats")),
-		Queue:          env.String("NATS_QUEUE", "default"),
-		Token:          env.String("NATS_TOKEN", ""),
-		User:           env.String("NATS_USER", ""),
-		Password:       env.String("NATS_PASSWORD", ""),
-		NKeySeed:       env.String("NATS_NKEY_SEED", ""),
-		Credentials:    env.String("NATS_CREDS", ""),
-		UserJWT:        env.String("NATS_USER_JWT", ""),
-		UserSeed:       env.String("NATS_USER_SEED", ""),
-		TLSCA:          env.String("NATS_TLS_CA", ""),
-		TLSCert:        env.String("NATS_TLS_CERT", ""),
-		TLSKey:         env.String("NATS_TLS_KEY", ""),
-		TLSFirst:       env.Bool("NATS_TLS_HANDSHAKE_FIRST", false),
-		EventsSubjects: env.List("NATS_EVENTS_SUBJECTS"),
-		EventsStream:   env.String("NATS_EVENTS_STREAM", "LARAVEL_EVENTS"),
-		EventsMaxAge:   env.Value("NATS_EVENTS_MAX_AGE", 7*24*time.Hour, parseAge),
-		Outbox:         env.Bool("NATS_OUTBOX", false),
-		CacheBucket:    env.String("NATS_CACHE_BUCKET", "LARAVEL_CACHE"),
-		SessionBucket:  env.String("NATS_SESSION_BUCKET", "LARAVEL_SESSIONS"),
-		FeatureBucket:  env.String("NATS_FEATURE_BUCKET", "LARAVEL_FEATURES"),
+		URL:           env.String("NATS_URL", ""),
+		EmbeddedPort:  env.Int("NATS_EMBEDDED_PORT", nats.DefaultPort),
+		EmbeddedDir:   env.String("NATS_EMBEDDED_DIR", app.Config().App.StoragePath("nats")),
+		Queue:         env.String("NATS_QUEUE", "default"),
+		Token:         env.String("NATS_TOKEN", ""),
+		User:          env.String("NATS_USER", ""),
+		Password:      env.String("NATS_PASSWORD", ""),
+		NKeySeed:      env.String("NATS_NKEY_SEED", ""),
+		Credentials:   env.String("NATS_CREDS", ""),
+		UserJWT:       env.String("NATS_USER_JWT", ""),
+		UserSeed:      env.String("NATS_USER_SEED", ""),
+		TLSCA:         env.String("NATS_TLS_CA", ""),
+		TLSCert:       env.String("NATS_TLS_CERT", ""),
+		TLSKey:        env.String("NATS_TLS_KEY", ""),
+		TLSFirst:      env.Bool("NATS_TLS_HANDSHAKE_FIRST", false),
+		EventsStream:  "LARAVEL_EVENTS",
+		EventsMaxAge:  7 * 24 * time.Hour,
+		Outbox:        env.Bool("NATS_OUTBOX", false),
+		CacheBucket:   env.String("NATS_CACHE_BUCKET", "LARAVEL_CACHE"),
+		SessionBucket: env.String("NATS_SESSION_BUCKET", "LARAVEL_SESSIONS"),
+		FeatureBucket: env.String("NATS_FEATURE_BUCKET", "LARAVEL_FEATURES"),
 		Driver: Options{
-			Stream:   env.String("NATS_QUEUE_STREAM", "LARAVEL_QUEUES"),
-			Subject:  env.String("NATS_QUEUE_SUBJECT", "laravel.queues"),
-			Replicas: env.Int("NATS_QUEUE_REPLICAS", 1),
+			Stream:   "LARAVEL_QUEUES",
+			Subject:  "laravel.queues",
 			BlockFor: time.Duration(env.Int("NATS_QUEUE_BLOCK_FOR", 0)) * time.Second,
 		},
 	}
@@ -203,7 +212,7 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		Subjects:   cfg.EventsSubjects,
 		Retention:  jetstream.LimitsPolicy,
 		Storage:    jetstream.FileStorage,
-		Replicas:   max(cfg.Driver.Replicas, 1),
+		Replicas:   cfg.Driver.Replicas,
 		Duplicates: duplicateWindow,
 		MaxAge:     cfg.EventsMaxAge,
 	}
@@ -211,33 +220,51 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		// The server refuses a duplicate window longer than the max age.
 		c.events.Duplicates = min(duplicateWindow, cfg.EventsMaxAge)
 	}
-	d := newDriver(c, cfg.Driver)
-	seen := map[string]string{d.options.Stream: "NATS_QUEUE_STREAM"}
-	if cfg.EventsStream == d.options.Stream {
-		return fmt.Errorf("laravelnats: NATS_QUEUE_STREAM and NATS_EVENTS_STREAM are both %q: use separate streams", cfg.EventsStream)
+	if cfg.ConfigureEvents != nil {
+		cfg.ConfigureEvents(&c.events)
+		requireAcknowledgements(&c.events)
 	}
-	seen[cfg.EventsStream] = "NATS_EVENTS_STREAM"
-	for _, bucket := range []struct{ variable, name string }{
-		{"the lease bucket of NATS_QUEUE_STREAM", d.options.Stream + "_LEASES"},
-		{"NATS_CACHE_BUCKET", cfg.CacheBucket},
-		{"NATS_SESSION_BUCKET", cfg.SessionBucket},
-		{"NATS_FEATURE_BUCKET", cfg.FeatureBucket},
+	d := newDriver(c, cfg.Driver)
+	cache := storeStream(cfg.CacheBucket, cfg.Driver.Replicas)
+	sessions := storeStream(cfg.SessionBucket, cfg.Driver.Replicas)
+	features := storeStream(cfg.FeatureBucket, cfg.Driver.Replicas)
+	if cfg.ConfigureCache != nil {
+		cfg.ConfigureCache(&cache)
+	}
+	if cfg.ConfigureSessions != nil {
+		cfg.ConfigureSessions(&sessions)
+	}
+	if cfg.ConfigureFeatures != nil {
+		cfg.ConfigureFeatures(&features)
+	}
+	if c.events.Name == d.stream.Name {
+		return fmt.Errorf("laravelnats: the queue stream and the events stream are both %q: use separate streams", d.stream.Name)
+	}
+	streams := map[string]string{d.stream.Name: "the queue stream", c.events.Name: "the events stream"}
+	buckets := map[string]string{}
+	for _, bucket := range []struct{ variable, name, stream string }{
+		{"the lease bucket of the queue stream", d.leases.Bucket, "KV_" + d.leases.Bucket},
+		{"NATS_CACHE_BUCKET", cfg.CacheBucket, cache.Name},
+		{"NATS_SESSION_BUCKET", cfg.SessionBucket, sessions.Name},
+		{"NATS_FEATURE_BUCKET", cfg.FeatureBucket, features.Name},
 	} {
 		if !bucketName.MatchString(bucket.name) {
 			return fmt.Errorf("laravelnats: %s is %q: use letters, digits, - and _", bucket.variable, bucket.name)
 		}
-		stream := "KV_" + bucket.name
-		if other, ok := seen[stream]; ok {
-			return fmt.Errorf("laravelnats: %s and %s both use stream %q: give each store its own bucket", other, bucket.variable, stream)
+		if other, ok := buckets[bucket.name]; ok {
+			return fmt.Errorf("laravelnats: %s and %s are both the bucket %q: give each store its own bucket", other, bucket.variable, bucket.name)
 		}
-		seen[stream] = bucket.variable
+		if other, ok := streams[bucket.stream]; ok {
+			return fmt.Errorf("laravelnats: %s and %s both use stream %q: give each store its own bucket", other, bucket.variable, bucket.stream)
+		}
+		buckets[bucket.name], streams[bucket.stream] = bucket.variable, bucket.variable
 	}
 	d.embedded = shared || cfg.Embedded != nil
 	d.production = app.Config().App.Env == config.Production
 	app.QueueConnection("nats", queue.Connection{Driver: d, Queue: cfg.Queue})
-	app.CacheStore("nats", newCacheStore(c, cfg.CacheBucket, cfg.Driver.Replicas))
-	app.SessionStore("nats", newSessionStore(c, cfg.SessionBucket, cfg.Driver.Replicas, app.Config().Session.Lifetime))
-	app.FeatureStore("nats", newFeatureStore(c, cfg.FeatureBucket, cfg.Driver.Replicas))
+	app.CacheStore("nats", newCacheStore(c, cfg.CacheBucket, cache))
+	app.SessionStore("nats", newSessionStore(c, cfg.SessionBucket, sessions, app.Config().Session.Lifetime))
+	app.FeatureStore("nats", newFeatureStore(c, cfg.FeatureBucket, features))
 	app.Services(c)
 	if cfg.Outbox {
 		app.Listeners(laravel.ListenAtDispatch(c.publishEvent), laravel.ListenAtDispatch(c.publishDurableEvent))
@@ -253,21 +280,6 @@ func (p *Package) Register(app *laravel.Registrar) error {
 	app.Commands(listen)
 
 	return nil
-}
-
-// parseAge parses a duration such as 72h, and also takes days, such as 30d.
-func parseAge(value string) (time.Duration, error) {
-	if days, ok := strings.CutSuffix(value, "d"); ok {
-		if n, err := strconv.Atoi(days); err == nil && n >= 0 {
-			return time.Duration(n) * 24 * time.Hour, nil
-		}
-	}
-	age, err := time.ParseDuration(value)
-	if err != nil || age < 0 {
-		return 0, errors.New("isn't a duration of 0 or more, such as 72h or 30d")
-	}
-
-	return age, nil
 }
 
 // authenticates reports whether cfg sets credentials or TLS.

@@ -28,8 +28,7 @@ type conn struct {
 	// outbox makes a publish in a database transaction go through the
 	// outbox table.
 	outbox bool
-	// events is the stream that keeps the subjects of NATS_EVENTS_SUBJECTS.
-	// It has no subjects when the application lists none.
+	// events is the managed stream after Config.ConfigureEvents.
 	events jetstream.StreamConfig
 
 	mu sync.Mutex
@@ -73,14 +72,10 @@ func (c *conn) eventStream(ctx context.Context, nc *nats.Conn) error {
 	if err != nil {
 		return err
 	}
-	replicas, err := replicasOf(ctx, js, c.events.Name)
-	if err != nil {
-		return err
-	}
-	stream := c.events
-	stream.Replicas = max(replicas, stream.Replicas)
-	if _, err := js.CreateOrUpdateStream(ctx, stream); err != nil {
-		return fmt.Errorf("laravelnats: create the stream %s for NATS_EVENTS_SUBJECTS: %w", stream.Name, err)
+	// The application owns the events stream's subjects and may change
+	// them, so only its retention and transform must match.
+	if _, err := provision(ctx, js, c.events, false); err != nil {
+		return fmt.Errorf("laravelnats: set up the events stream %s: %w", c.events.Name, err)
 	}
 	c.eventsReady = true
 

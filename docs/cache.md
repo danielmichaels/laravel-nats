@@ -25,13 +25,16 @@ nats kv get LARAVEL_CACHE 'v.laravel_cache_users=3Acount'
 ```
 
 - Each message has a `Laravel-Expires` header in Unix milliseconds, and each read compares it with the clock. The server also removes the message with a `Nats-TTL`, rounded up to whole seconds, so expired keys don't pile up and no pruning is needed.
-- `Add`, `CompareAndSwap`, `Increment`, and every lock operation read the key, then write with `Nats-Expected-Last-Subject-Sequence` set to the sequence they read. If another process wrote the key in between, the server refuses the write, and the store reads again and retries.
+- `Add`, `CompareAndSwap`, `Increment`, and `AcquireLock` read the key, then write with `Nats-Expected-Last-Subject-Sequence` set to the sequence they read. If another process wrote the key in between, the server refuses the write, and the store reads again and retries.
 - `Increment` writes the new total with the key's old expiry.
 - A lock's value is its owner's token. `AcquireLock` writes it when the lock is free, expired, or already the owner's, which also extends the lock. `ReleaseLock` removes it only when the owner matches, or always for `ForceReleaseLock`.
-- `Forget` and a released lock use a subject rollup. JetStream discards all previous revisions of that key when it stores the purge marker, then removes the marker after a second.
+- `Forget` purges all revisions of one value, even when the bucket is full. A lock with the same name stays in place.
+- `ReleaseLock` purges only up to the revision it read, so it works even when the bucket is full. If JetStream removed nothing, the store checks ownership again. Only the caller that removed the lock reports success.
 - `Flush`, and so `cache:clear`, purges the `v.>` keys and keeps the locks, so it doesn't release the scheduler's locks.
 - Reads go to the stream's leader, so a process sees a lock or value that another process just wrote.
-- An existing bucket must use limits retention and no subject transform. The store keeps limits such as a size cap. It enables rollups and per-message TTLs, disables direct reads, sets history to 1, and raises the replica count to at least `NATS_QUEUE_REPLICAS`. **History 1 discards older revisions.** Keep this setting so an expired value cannot expose an older revision.
+- Each start applies the store's configuration: by default, limits retention, no subject transform, rollups and per-message TTLs on, direct reads off and the discard-new policy. Without `cfg.Driver.Replicas` or a replica count from `ConfigureCache`, the bucket keeps its replicas.
+- **The cache requires one revision per key.** If `ConfigureCache` sets `MaxMsgsPerSubject` to another value, the store logs a warning and uses 1. With more history, deleting an old revision could count as releasing a live lock. Do not change history or recreate the bucket while clients are using it. A new stream can reuse old sequence numbers.
+- **A full bucket refuses new keys** rather than delete the oldest ones, which can be live locks. On a single server a key can still take a value of the same size, but a replicated bucket refuses every write once it is full. The store warns and ignores changes to `Discard` to protect live locks.
 
 ## Limits of the cache
 
@@ -43,7 +46,7 @@ nats kv get LARAVEL_CACHE 'v.laravel_cache_users=3Acount'
 - **A value holds at most the server's `max_payload`**, 1 MB by default.
 - **Other KV clients ignore `Laravel-Expires`.** `nats kv get` can show a value for up to a second after it expired, until the server removes it.
 - **Purging the bucket releases every lock.** If you purge or delete `KV_LARAVEL_CACHE` by hand, `OnOneRunner` can run a task twice in that minute, and `WithoutOverlapping` can let runs overlap. After a delete, the next cache call in each process fails, and the call after it creates the bucket again.
-- **A max age on the bucket removes values and locks before they expire.** A lock taken for 24 hours by `WithoutOverlapping` is gone once the bucket's max age passes, so a run can overlap the one before it. The store keeps a max age that you set, such as with `nats kv add --ttl`, and logs a warning when it starts. Leave it unset.
-- **One replica can lose recent writes**, as the queue can. Set `NATS_QUEUE_REPLICAS=3` in production, which the cache bucket shares.
+- **A max age on the bucket removes values and locks before they expire.** A lock taken for 24 hours by `WithoutOverlapping` is gone once the bucket's max age passes, so a run can overlap the one before it. Each start replaces a max age that someone set by hand, such as with `nats kv add --ttl`. A max age from `ConfigureCache` stays, and the store logs a warning when it starts. Leave it unset.
+- **One replica can lose recent writes**, as the queue can. Set `cfg.Driver.Replicas = 3` in production.
 
 [Back to laravel-nats](../README.md)

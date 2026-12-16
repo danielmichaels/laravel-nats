@@ -1,7 +1,7 @@
 // Command stream shows what the LARAVEL_EVENTS stream adds to a
 // subscription: every nats:listen process gets every stored price change,
 // a new process replays the recent ones, a new consumer replays them all,
-// and NATS_EVENTS_MAX_AGE sets how long the stream keeps them. A catalog
+// and EventsMaxAge sets how long the stream keeps them. A catalog
 // snapshot that no stream stores shows what happens when a subscription
 // falls behind. It uses an embedded NATS server, so it needs only Go. From
 // this directory, start the web server and change a price:
@@ -60,9 +60,7 @@ func main() {
 	started := time.Now()
 	laravel.Run(laravel.Options{
 		Packages: []laravel.Package{laravelnats.Install(func(cfg *laravelnats.Config) {
-			if len(cfg.EventsSubjects) == 0 {
-				cfg.EventsSubjects = []string{"prices.>"}
-			}
+			cfg.EventsSubjects = []string{"prices.>"}
 			cfg.Subscriptions = []laravelnats.Subscription{
 				// Each process keeps its own cache, and warms it with the
 				// prices of the minute before it started.

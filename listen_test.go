@@ -266,7 +266,7 @@ func TestSubscriptionsToOneSubjectNeedTheirOwnGroups(t *testing.T) {
 
 func TestADurableSubscriptionGetsMessagesSentWhileItWasStopped(t *testing.T) {
 	s := runServer(t)
-	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL(), "NATS_EVENTS_SUBJECTS": "payments.>"}, publishInTests)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests, eventSubjects("payments.>"))
 	var got atomic.Int64
 	sub := Subscribe("payments.received", func(_ context.Context, o order) error { got.Add(int64(o.N)); return nil }).Durable("payments")
 	if err := listen(t, s, client, sub)(); err != nil {
@@ -292,7 +292,7 @@ func (*badOrder) UnmarshalJSON([]byte) error {
 func TestADurableSubscriptionRetriesFailuresButNotBadMessages(t *testing.T) {
 	badDecodes.Store(0)
 	s := runServer(t)
-	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL(), "NATS_EVENTS_SUBJECTS": "payments.>"})
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, eventSubjects("payments.>"))
 	var calls [4]atomic.Int64
 	retry := Subscribe("payments.retry", func(_ context.Context, o order) error {
 		n := calls[o.N].Add(1)
@@ -324,7 +324,7 @@ func TestAppsWithTheSameDurableNameEachGetEveryMessage(t *testing.T) {
 	s := runServer(t)
 	var shop, billing atomic.Int64
 	for name, got := range map[string]*atomic.Int64{"shop": &shop, "billing": &billing} {
-		client := newApp(t, map[string]string{"NATS_URL": s.ClientURL(), "NATS_EVENTS_SUBJECTS": "payments.>", "APP_NAME": name})
+		client := newApp(t, map[string]string{"NATS_URL": s.ClientURL(), "APP_NAME": name}, eventSubjects("payments.>"))
 		listen(t, s, client, Subscribe("payments.received", func(context.Context, order) error { got.Add(1); return nil }).Durable("payments"))
 	}
 
@@ -336,7 +336,7 @@ func TestAppsWithTheSameDurableNameEachGetEveryMessage(t *testing.T) {
 // process tells the server it holds the message while it waits.
 func TestADurableMessageThatWaitsForASlotRunsOnce(t *testing.T) {
 	s := runServer(t)
-	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL(), "NATS_EVENTS_SUBJECTS": "payments.>"})
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, eventSubjects("payments.>"))
 	var calls [3]atomic.Int64
 	sub := Subscribe("payments.received", func(_ context.Context, o order) error {
 		calls[o.N].Add(1)
@@ -392,16 +392,16 @@ func consumers(t *testing.T, s *server.Server, stream string) int {
 // consumer, and deletes its consumer when it stops.
 func TestADurableFanoutGivesEachProcessEveryMessage(t *testing.T) {
 	s := runServer(t)
-	env := map[string]string{"NATS_URL": s.ClientURL(), "NATS_EVENTS_SUBJECTS": "prices.>"}
+	env := map[string]string{"NATS_URL": s.ClientURL()}
 	var got [2]atomic.Int64
 	sub := func(i int) Subscription {
 		return Subscribe("prices.changed", func(_ context.Context, o order) error { got[i].Add(int64(o.N)); return nil }).Durable("prices").Fanout()
 	}
-	stopOther := listen(t, s, newApp(t, env), sub(1))
+	stopOther := listen(t, s, newApp(t, env, eventSubjects("prices.>")), sub(1))
 	send(t, s, "prices.changed", `{"n":100}`)
 
 	dialer := &awayDialer{}
-	client := newApp(t, env, func(cfg *Config) {
+	client := newApp(t, env, eventSubjects("prices.>"), func(cfg *Config) {
 		cfg.NATSOptions = append(cfg.NATSOptions, nats.SetCustomDialer(dialer), nats.ReconnectWait(50*time.Millisecond))
 	})
 	away := sub(0)
@@ -437,7 +437,7 @@ func TestADurableFanoutGivesEachProcessEveryMessage(t *testing.T) {
 
 func TestADurableSubscriptionCanReplayStoredMessages(t *testing.T) {
 	s := runServer(t)
-	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL(), "NATS_EVENTS_SUBJECTS": "payments.>"}, publishInTests)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests, eventSubjects("payments.>"))
 	var existing, all, since atomic.Int64
 	record := func(got *atomic.Int64) func(context.Context, order) error {
 		return func(_ context.Context, o order) error { got.Add(int64(o.N)); return nil }

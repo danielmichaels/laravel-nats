@@ -43,10 +43,10 @@ Last, see how long the stream keeps messages:
 curl 'localhost:8000/stream'
 ```
 
-It keeps them for `168h0m0s`, the default of 7 days. Stop everything, start the web server with a max age of a minute, and change a price:
+It keeps them for `168h0m0s`, the default of 7 days. Stop everything and add `cfg.EventsMaxAge = time.Minute` after `cfg.EventsSubjects` in `main.go`. Restart the web server and change a price:
 
 ```shell
-NATS_EVENTS_MAX_AGE=1m go run . serve
+go run . serve
 curl 'localhost:8000/price?sku=cup&cents=900'
 curl 'localhost:8000/stream'
 ```

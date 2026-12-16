@@ -23,7 +23,7 @@ func featureStores(t *testing.T, n int) []*featureStore {
 	stores := make([]*featureStore, n)
 	for i := range stores {
 		nc := mustConnect(t, srv.ClientURL())
-		stores[i] = newFeatureStore(&conn{connect: func() (*nats.Conn, error) { return nc, nil }}, "TEST_FEATURES", 1)
+		stores[i] = newFeatureStore(&conn{connect: func() (*nats.Conn, error) { return nc, nil }}, "TEST_FEATURES", storeStream("TEST_FEATURES", 1))
 	}
 
 	return stores

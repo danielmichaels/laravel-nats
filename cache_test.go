@@ -36,9 +36,17 @@ func cacheStores(t *testing.T, n int) []*cacheStore {
 // cacheStoreOn returns a store with a new connection to url.
 func cacheStoreOn(t *testing.T, url string, replicas int) *cacheStore {
 	t.Helper()
+
+	return cacheStoreWith(t, url, storeStream("TEST_CACHE", replicas))
+}
+
+// cacheStoreWith returns a store whose bucket has the stream of cfg, with
+// a new connection to url.
+func cacheStoreWith(t *testing.T, url string, cfg jetstream.StreamConfig) *cacheStore {
+	t.Helper()
 	nc := mustConnect(t, url)
 
-	return newCacheStore(&conn{connect: func() (*nats.Conn, error) { return nc, nil }}, "TEST_CACHE", replicas)
+	return newCacheStore(&conn{connect: func() (*nats.Conn, error) { return nc, nil }}, "TEST_CACHE", cfg)
 }
 
 func get(t *testing.T, s *cacheStore, key string) string {
@@ -195,6 +203,29 @@ func TestCompareAndSwap(t *testing.T) {
 	}
 	if get(t, s, "k") != "" || !swap("k", "", "c") {
 		t.Error("a forgotten key still has a value")
+	}
+}
+
+func TestCustomStoreSettingsCannotDropOrRedirectLocks(t *testing.T) {
+	for name, configure := range map[string]func(*jetstream.StreamConfig){
+		"retention": func(cfg *jetstream.StreamConfig) { cfg.Retention = jetstream.InterestPolicy },
+		"transform": func(cfg *jetstream.StreamConfig) {
+			cfg.SubjectTransform = &jetstream.SubjectTransformConfig{Source: "$KV.TEST_CACHE.>", Destination: "other.>"}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := storeStream("TEST_CACHE", 1)
+			configure(&cfg)
+			s := cacheStoreWith(t, runServer(t).ClientURL(), cfg)
+			ctx, cancel := context.WithTimeout(t.Context(), requestTimeout)
+			defer cancel()
+			if ok, err := s.AcquireLock(ctx, "report", "a", time.Minute); !ok || err != nil {
+				t.Fatalf("a couldn't take the lock: %v", err)
+			}
+			if ok, err := s.AcquireLock(ctx, "report", "b", time.Minute); ok || err != nil {
+				t.Errorf("b got %v, %v while a held the lock, want false, nil", ok, err)
+			}
+		})
 	}
 }
 
@@ -466,42 +497,127 @@ func TestTheCacheNeedsOnlyTheDocumentedPermissions(t *testing.T) {
 	}
 }
 
-// An operator who tuned the bucket keeps their limits.
-func TestTheStoreKeepsTheLimitsOfAnExistingBucket(t *testing.T) {
+// Each start applies the store's configuration, so removing a limit from
+// it removes the limit from the bucket.
+func TestTheStoreAppliesItsConfigurationToAnExistingBucket(t *testing.T) {
 	srv := runServer(t)
 	js, err := jetstream.New(mustConnect(t, srv.ClientURL()))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := js.CreateKeyValue(t.Context(), jetstream.KeyValueConfig{
-		Bucket: "TEST_CACHE", Description: "ops", History: 5, MaxBytes: 1 << 30, MaxValueSize: 4096, Compression: true,
+		Bucket: "TEST_CACHE", History: 5, MaxBytes: 1 << 30, MaxValueSize: 4096,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	s := cacheStoreOn(t, srv.ClientURL(), 1)
-	if err := s.Put(t.Context(), "k", []byte("1"), time.Minute); err != nil {
-		t.Fatal(err)
-	}
-	if got := get(t, s, "k"); got != "1" {
-		t.Errorf("Get on the existing bucket returned %q, want 1", got)
-	}
-	stream, err := js.Stream(t.Context(), "KV_TEST_CACHE")
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg := stream.CachedInfo().Config
-	if cfg.Description != "ops" || cfg.MaxBytes != 1<<30 || cfg.MaxMsgSize != 4096 || cfg.Compression != jetstream.S2Compression {
-		t.Errorf("the store reset the bucket's limits to description %q, max bytes %d, max value %d, compression %v",
-			cfg.Description, cfg.MaxBytes, cfg.MaxMsgSize, cfg.Compression)
-	}
-	if !cfg.AllowMsgTTL || cfg.AllowDirect || cfg.MaxMsgsPerSubject != 1 {
-		t.Errorf("the bucket has AllowMsgTTL %v, AllowDirect %v, and history %d, want true, false, and 1",
-			cfg.AllowMsgTTL, cfg.AllowDirect, cfg.MaxMsgsPerSubject)
+	limited := storeStream("TEST_CACHE", 0)
+	limited.MaxBytes = 1 << 20
+	limited.MaxMsgsPerSubject = 5
+	for _, want := range []jetstream.StreamConfig{limited, storeStream("TEST_CACHE", 0)} {
+		wantBytes := want.MaxBytes
+		if wantBytes == 0 {
+			wantBytes = -1
+		}
+		s := cacheStoreWith(t, srv.ClientURL(), want)
+		if err := s.Put(t.Context(), "k", []byte("1"), time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		if got := get(t, s, "k"); got != "1" {
+			t.Errorf("Get on the existing bucket returned %q, want 1", got)
+		}
+		cfg := s.stream.CachedInfo().Config
+		if cfg.MaxBytes != wantBytes || cfg.MaxMsgSize != -1 || cfg.MaxMsgsPerSubject != 1 ||
+			cfg.Discard != jetstream.DiscardNew || !cfg.AllowMsgTTL || cfg.AllowDirect {
+			t.Errorf("the bucket has max bytes %d, max value %d, history %d, discard %v, AllowMsgTTL %v, and AllowDirect %v, want max bytes %d with the store's defaults",
+				cfg.MaxBytes, cfg.MaxMsgSize, cfg.MaxMsgsPerSubject, cfg.Discard, cfg.AllowMsgTTL, cfg.AllowDirect, wantBytes)
+		}
 	}
 }
 
-// On a bucket that kept history, a key's old revision would become its
-// value again once the purge marker or the newer value expired.
+// A full bucket refuses new keys rather than delete the oldest, which can
+// be a live lock. On one server, a key can still take a value of the same
+// size. A replicated stream refuses every write once it is full.
+func TestAFullBucketRefusesNewKeysAndKeepsItsLocks(t *testing.T) {
+	for name, url := range map[string]func() string{
+		"one server":     func() string { return runServer(t).ClientURL() },
+		"three replicas": func() string { return runCluster(t)[0].ClientURL() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := storeStream("TEST_CACHE", 0)
+			cfg.MaxBytes = 4096
+			cfg.Discard = jetstream.DiscardOld
+			cfg.DiscardNewPerSubject, cfg.DenyPurge = true, true
+			cfg.AllowMsgTTL, cfg.AllowRollup = false, false
+			if name == "three replicas" {
+				cfg.Replicas = 3
+			}
+			s := cacheStoreWith(t, url(), cfg)
+			ctx := t.Context()
+			var err error
+			for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(250 * time.Millisecond) {
+				if _, _, err = s.ready(ctx); err == nil {
+					break
+				}
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ok, err := s.AcquireLock(ctx, "lock", "a", time.Minute); !ok || err != nil {
+				t.Fatalf("AcquireLock returned %v, %v", ok, err)
+			}
+			var full error
+			for i := 0; i < 1000 && full == nil; i++ {
+				full = s.Put(ctx, fmt.Sprint("k", i), []byte("0123456789"), time.Minute)
+			}
+			if apiErr, ok := errors.AsType[*jetstream.APIError](full); !ok || apiErr.ErrorCode != jetstream.ErrorCode(server.JSStreamStoreFailedF) ||
+				!strings.Contains(apiErr.Description, "maximum bytes exceeded") {
+				t.Fatalf("filling a 4 KB bucket returned %v, want the server's maximum bytes error", full)
+			}
+			if owner, err := s.LockOwner(ctx, "lock"); owner != "a" || err != nil {
+				t.Errorf("the full bucket's lock is held by %q, %v, want a", owner, err)
+			}
+			if ok, err := s.AcquireLock(ctx, "lock", "b", time.Minute); ok {
+				t.Errorf("a second owner took the lock of a full bucket: %v", err)
+			}
+			if name == "one server" {
+				if err := s.Put(ctx, "k0", []byte("9876543210"), time.Minute); err != nil {
+					t.Errorf("replacing a key with a value of the same size in a full bucket returned %v", err)
+				}
+				if got := get(t, s, "k0"); got != "9876543210" {
+					t.Errorf("Get returned %q after the replacement", got)
+				}
+			}
+			if err := s.Forget(ctx, "k0"); err != nil {
+				t.Fatal(err)
+			}
+			if get(t, s, "k0") != "" || get(t, s, "k1") != "0123456789" {
+				t.Error("Forget did not remove just k0 from the full bucket")
+			}
+			if err := s.Put(ctx, "k0", []byte("0123456789"), time.Minute); err != nil {
+				t.Fatal(err)
+			}
+			var released atomic.Int32
+			var wg sync.WaitGroup
+			for range 4 {
+				wg.Go(func() {
+					ok, err := s.ReleaseLock(ctx, "lock", "a")
+					if err != nil {
+						t.Error(err)
+					}
+					if ok {
+						released.Add(1)
+					}
+				})
+			}
+			wg.Wait()
+			if released.Load() != 1 {
+				t.Errorf("%d calls released the same lock, want 1", released.Load())
+			}
+		})
+	}
+}
+
+// On a bucket that kept history, an older revision could reappear after expiry.
 func TestRemovedKeysStayGoneOnABucketWithHistory(t *testing.T) {
 	srv := runServer(t)
 	js, err := jetstream.New(mustConnect(t, srv.ClientURL()))

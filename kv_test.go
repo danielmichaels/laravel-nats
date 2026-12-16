@@ -24,6 +24,7 @@ import (
 var sessionAndFeaturePermissions = []string{
 	"$KV.LARAVEL_SESSIONS.>", "$JS.API.STREAM.INFO.KV_LARAVEL_SESSIONS", "$JS.API.STREAM.CREATE.KV_LARAVEL_SESSIONS",
 	"$JS.API.STREAM.UPDATE.KV_LARAVEL_SESSIONS", "$JS.API.STREAM.MSG.GET.KV_LARAVEL_SESSIONS",
+	"$JS.API.STREAM.PURGE.KV_LARAVEL_SESSIONS",
 	"$KV.LARAVEL_FEATURES.>", "$JS.API.STREAM.INFO.KV_LARAVEL_FEATURES", "$JS.API.STREAM.CREATE.KV_LARAVEL_FEATURES",
 	"$JS.API.STREAM.UPDATE.KV_LARAVEL_FEATURES", "$JS.API.STREAM.MSG.GET.KV_LARAVEL_FEATURES", "$JS.API.STREAM.PURGE.KV_LARAVEL_FEATURES",
 }
@@ -46,6 +47,9 @@ func TestSessionsAndFeaturesNeedOnlyTheDocumentedPermissions(t *testing.T) {
 			Routes: laravel.Routes{Web: func(route *routing.Router, _ *config.Config) {
 				route.Get("/visits", func(r *web.Request) *web.Response {
 					visits, _ := r.Session().Value[int]("visits")
+					if visits == 1 {
+						r.Session().Invalidate()
+					}
 					r.Session().Put("visits", visits+1)
 					return web.Text(strconv.Itoa(visits + 1))
 				})
@@ -182,16 +186,74 @@ func TestStoresRefuseToShareABucket(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "its own bucket") {
 		t.Errorf("clearing the stream name returned %v, want a conflict with the default lease bucket", err)
 	}
+	err = start(map[string]string{}, func(cfg *Config) {
+		cfg.ConfigureCache = func(stream *jetstream.StreamConfig) { stream.Name = "KV_LARAVEL_SESSIONS" }
+	})
+	if err == nil || !strings.Contains(err.Error(), "its own bucket") {
+		t.Errorf("a cache stream renamed to the sessions' stream returned %v, want a conflict", err)
+	}
 	for _, env := range []map[string]string{
 		{"NATS_FEATURE_BUCKET": "LARAVEL_CACHE"},
 		{"NATS_SESSION_BUCKET": "SHARED", "NATS_CACHE_BUCKET": "SHARED"},
 		{"NATS_CACHE_BUCKET": "LARAVEL_QUEUES_LEASES"},
-		{"NATS_QUEUE_STREAM": "KV_LARAVEL_SESSIONS"},
-		{"NATS_EVENTS_STREAM": "KV_LARAVEL_FEATURES", "NATS_EVENTS_SUBJECTS": "events.>"},
-		{"NATS_EVENTS_STREAM": "KV_LARAVEL_QUEUES_LEASES", "NATS_EVENTS_SUBJECTS": "events.>"},
 	} {
 		if err := start(env); err == nil || !strings.Contains(err.Error(), "its own bucket") {
 			t.Errorf("laravel.New with %v returned %v, want an error about a shared bucket", env, err)
 		}
+	}
+	for name, configure := range map[string]func(*Config){
+		"queue and sessions":  func(cfg *Config) { cfg.Driver.Stream = "KV_LARAVEL_SESSIONS" },
+		"events and features": func(cfg *Config) { cfg.EventsStream = "KV_LARAVEL_FEATURES" },
+		"events and leases":   func(cfg *Config) { cfg.EventsStream = "KV_LARAVEL_QUEUES_LEASES" },
+	} {
+		if err := start(nil, configure); err == nil || !strings.Contains(err.Error(), "its own bucket") {
+			t.Errorf("%s returned %v, want an error about a shared bucket", name, err)
+		}
+	}
+}
+
+// racingJetStream creates a stream of its own named KV_TEST_CACHE right
+// after it reports that the stream doesn't exist, as another application
+// sharing the account could.
+type racingJetStream struct {
+	jetstream.JetStream
+	raced bool
+}
+
+func (js *racingJetStream) Stream(ctx context.Context, name string) (jetstream.Stream, error) {
+	if js.raced {
+		return js.JetStream.Stream(ctx, name)
+	}
+	js.raced = true
+	if _, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: name, Subjects: []string{"other.>"}}); err != nil {
+		return nil, err
+	}
+	for range 2 {
+		if _, err := js.Publish(ctx, "other.key", []byte("kept")); err != nil {
+			return nil, err
+		}
+	}
+
+	return nil, jetstream.ErrStreamNotFound
+}
+
+// A stream that another application creates between the check and the
+// create is checked again, and left as it was.
+func TestSetupLeavesAStreamCreatedDuringTheCheckAlone(t *testing.T) {
+	ctx := t.Context()
+	js, err := jetstream.New(mustConnect(t, runServer(t).ClientURL()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := provision(ctx, &racingJetStream{JetStream: js}, storeStream("TEST_CACHE", 0), true); err == nil {
+		t.Error("setup took over the stream that another application created")
+	}
+	stream, err := js.Stream(ctx, "KV_TEST_CACHE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	info := stream.CachedInfo()
+	if info.State.Msgs != 2 || !slices.Equal(info.Config.Subjects, []string{"other.>"}) {
+		t.Errorf("the other stream has %d messages on %q, want 2 on other.>", info.State.Msgs, info.Config.Subjects)
 	}
 }

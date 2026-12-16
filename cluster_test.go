@@ -73,6 +73,7 @@ func clusterDriver(t *testing.T, lease time.Duration, nodes []*server.Server) (*
 	t.Cleanup(nc.Close)
 	d := New(nc, Options{Replicas: 3})
 	d.lease = lease
+	d.leases.TTL = 5 * lease
 	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(250 * time.Millisecond) {
 		_, err := d.ready(t.Context())
 		if err == nil {
@@ -141,23 +142,67 @@ func TestAReservedJobSurvivesLosingTheConnectedNode(t *testing.T) {
 	retry("Push", func() error { return d.Push(t.Context(), "q", []byte("third"), 0) })
 }
 
-func TestStartingWithFewerReplicasKeepsTheStreamsReplicas(t *testing.T) {
+// A start without replicas keeps those the stream and the bucket have, and
+// a start with replicas applies them, also to lower them.
+func TestOnlyAnExplicitReplicaCountChangesTheReplicas(t *testing.T) {
 	_, nc := clusterDriver(t, queue.Lease, runCluster(t))
-	if _, err := New(nc, Options{}).ready(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-
 	js, err := jetstream.New(nc)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"LARAVEL_QUEUES", "KV_LARAVEL_QUEUES_LEASES"} {
-		s, err := js.Stream(t.Context(), name)
-		if err != nil {
+	leases := func(replicas int) func(*jetstream.KeyValueConfig) {
+		return func(cfg *jetstream.KeyValueConfig) { cfg.Replicas = replicas }
+	}
+	for _, c := range []struct {
+		name           string
+		options        Options
+		stream, leases int
+	}{
+		{"no replicas", Options{}, 3, 3},
+		{"1 replica, and 3 for the leases", Options{Replicas: 1, ConfigureLeases: leases(3)}, 1, 3},
+		{"1 replica for the leases", Options{ConfigureLeases: leases(1)}, 1, 1},
+	} {
+		d := New(nc, c.options)
+		for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(250 * time.Millisecond) {
+			_, err := d.ready(t.Context())
+			if err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("a start with %s returned %v", c.name, err)
+			}
+		}
+		for name, want := range map[string]int{"LARAVEL_QUEUES": c.stream, "KV_LARAVEL_QUEUES_LEASES": c.leases} {
+			s, err := js.Stream(t.Context(), name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r := s.CachedInfo().Config.Replicas; r != want {
+				t.Errorf("%s has %d replicas after a start with %s, want %d", name, r, c.name, want)
+			}
+		}
+	}
+
+	c := &conn{connect: func() (*nats.Conn, error) { return nc, nil }}
+	for _, replicas := range []struct{ start, want int }{{3, 3}, {0, 3}, {1, 1}} {
+		events := jetstream.StreamConfig{Name: "LARAVEL_EVENTS", Subjects: []string{"events.>"}, Replicas: replicas.start}
+		started := &conn{connect: c.connect, events: events}
+		if err := started.eventStream(t.Context(), nc); err != nil {
 			t.Fatal(err)
 		}
-		if r := s.CachedInfo().Config.Replicas; r != 3 {
-			t.Errorf("%s has %d replicas after a driver with 1 started, want 3", name, r)
+		for _, name := range []string{"LARAVEL_CACHE", "LARAVEL_SESSIONS", "LARAVEL_FEATURES"} {
+			if _, _, err := newBucket(c, "cache", name, storeStream(name, replicas.start)).ready(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, name := range []string{"LARAVEL_EVENTS", "KV_LARAVEL_CACHE", "KV_LARAVEL_SESSIONS", "KV_LARAVEL_FEATURES"} {
+			s, err := js.Stream(t.Context(), name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r := s.CachedInfo().Config.Replicas; r != replicas.want {
+				t.Errorf("%s has %d replicas after a start with %d, want %d", name, r, replicas.start, replicas.want)
+			}
 		}
 	}
 }
