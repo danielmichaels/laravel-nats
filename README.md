@@ -52,6 +52,7 @@ Each example is a small app in its own module. Its README has the commands to ru
 | [dedupe](examples/dedupe) | A job dispatched three times that runs once | Go |
 | [events](examples/events) | Core publishes, `Event[T]`, a durable subscription, fanout, `Request`, and `Reply`, with a Python service | Go, [uv](https://docs.astral.sh/uv/) |
 | [cache](examples/cache) | A cache, a lock, a rate limit, and a scheduled task shared by two servers | Go |
+| [sessions](examples/sessions) | A session and a feature flag shared by two servers | Go |
 | [stream](examples/stream) | Durable publishes, durable fanout, replay, `NATS_EVENTS_MAX_AGE`, and the slow consumer warning | Go |
 | [outbox](examples/outbox) | The transactional outbox on SQLite, with NATS down when the transaction commits | Go |
 
@@ -386,6 +387,8 @@ The store uses the same connection as the queue and the cache, and connects on t
 In production, set `SESSION_ENCRYPT=true` and use TLS. Encryption protects the payload, but the session ID remains in the subject. A client that can write to the bucket can still delete sessions or replay a saved payload.
 
 Use dedicated credentials and grant only the [permissions](#permissions) the app needs. Give each app and environment separate buckets. Use separate NATS accounts for services that must not see each other's data. A client that can subscribe to `_INBOX.>` in the same account can also see other clients' replies, including session reads.
+
+[examples/sessions](examples/sessions) shares a session and a feature flag between two servers.
 
 ### How sessions map to KV
 
