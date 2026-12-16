@@ -277,9 +277,13 @@ func TestADurableSubscriptionRetriesFailuresButNotBadMessages(t *testing.T) {
 	badDecodes.Store(0)
 	s := runServer(t)
 	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL(), "NATS_EVENTS_SUBJECTS": "payments.>"})
-	var calls [3]atomic.Int64
+	var calls [4]atomic.Int64
 	retry := Subscribe("payments.retry", func(_ context.Context, o order) error {
-		if n := calls[o.N].Add(1); o.N == 2 || n < 2 {
+		n := calls[o.N].Add(1)
+		switch {
+		case o.N == 3:
+			return fmt.Errorf("check: %w", Reject(errors.New("bad order")))
+		case o.N == 2 || n < 2:
 			return errors.New("failed")
 		}
 		return nil
@@ -291,12 +295,12 @@ func TestADurableSubscriptionRetriesFailuresButNotBadMessages(t *testing.T) {
 	listen(t, s, client, retry, bad)
 
 	send(t, s, "payments.bad", `{}`)
-	send(t, s, "payments.retry", `{"n":1}`, `{"n":2}`)
+	send(t, s, "payments.retry", `{"n":1}`, `{"n":2}`, `{"n":3}`)
 	waitFor(t, func() bool { return calls[1].Load() >= 2 && calls[2].Load() >= 3 })
 	time.Sleep(200 * time.Millisecond)
-	if calls[1].Load() != 2 || calls[2].Load() != 3 || badDecodes.Load() != 1 {
-		t.Errorf("handled the message that fails once %d times, the one that always fails %d times, and decoded the bad one %d times, want 2, 3, and 1",
-			calls[1].Load(), calls[2].Load(), badDecodes.Load())
+	if calls[1].Load() != 2 || calls[2].Load() != 3 || calls[3].Load() != 1 || badDecodes.Load() != 1 {
+		t.Errorf("handled the message that fails once %d times, the one that always fails %d times, the rejected one %d times, and decoded the bad one %d times, want 2, 3, 1, and 1",
+			calls[1].Load(), calls[2].Load(), calls[3].Load(), badDecodes.Load())
 	}
 }
 
