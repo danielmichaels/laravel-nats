@@ -73,6 +73,29 @@ func TestALapsedReservationLosesTheJobToTheNextWorker(t *testing.T) {
 	}
 }
 
+func TestRetryingADeleteAfterItsAckFailsDeletesTheJob(t *testing.T) {
+	d := testDriver(t, shortLease, Options{})
+	push(t, d, "q", "job", 0)
+
+	j := reserve(t, d, "q").(*job)
+	reply := j.reply
+	j.reply = "nobody.listens"
+	if _, err := j.Delete(t.Context()); err == nil {
+		t.Fatal("Delete with no answer to its ack returned no error")
+	}
+	j.reply = reply
+	if ok, err := j.Delete(t.Context()); !ok || err != nil {
+		t.Errorf("the retried Delete returned %t, %v, want true", ok, err)
+	}
+	if ok, err := j.Release(t.Context(), 0); ok || err != nil {
+		t.Errorf("Release after Delete returned %t, %v, want false", ok, err)
+	}
+	time.Sleep(2 * shortLease)
+	if job := reserve(t, d, "q"); job != nil {
+		t.Errorf("Reserve returned attempt %d after Delete, want nil", job.Attempts())
+	}
+}
+
 func TestRenewingKeepsTheJobPastItsLease(t *testing.T) {
 	d := testDriver(t, shortLease, Options{})
 	push(t, d, "q", "job", 0)

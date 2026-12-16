@@ -617,6 +617,13 @@ type job struct {
 	// rev is the lease record's revision that this delivery last wrote
 	// while holding the job.
 	rev uint64
+	// ended is deleted when a Delete wrote the lease record but its ack
+	// failed, such as when the server was lost. A retried Delete then sends
+	// only the ack again. A later delivery of the job finds the record
+	// deleted and acks the job too, so the ack can't take a job that another
+	// worker holds. A Release isn't retried this way, because its NAK
+	// delivers the job again at once.
+	ended state
 	// until is when the server's lease runs out at the earliest, measured
 	// from before the request that started it.
 	until time.Time
@@ -668,20 +675,31 @@ func (j *job) Release(ctx context.Context, delay time.Duration) (bool, error) {
 // answer a read with an older value. Any later write, such as another
 // delivery's claim or Clear, makes the update conflict.
 func (j *job) settle(ctx context.Context, next state, ack string) (bool, error) {
-	rev, err := j.b.leases.Update(ctx, j.key, lease{state: next, attempts: j.attempts}.encode(), j.rev)
-	if conflict(err) {
+	switch j.ended {
+	case next:
+		j.ended = 0
+	case 0:
+		rev, err := j.b.leases.Update(ctx, j.key, lease{state: next, attempts: j.attempts}.encode(), j.rev)
+		if conflict(err) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		// Only a renewal keeps the job, so a Delete or Release ends this
+		// handle's hold on it.
+		if next == held {
+			j.rev = rev
+		}
+	default:
 		return false, nil
 	}
-	if err != nil {
-		return false, err
-	}
-	// Only a renewal keeps the job, so a Delete or Release ends this
-	// handle's hold on it.
-	if next == held {
-		j.rev = rev
+	ok, err := j.request(ctx, ack)
+	if err != nil && next == deleted {
+		j.ended = next
 	}
 
-	return j.request(ctx, ack)
+	return ok, err
 }
 
 // request sends ack on the delivery's reply subject and waits for the
