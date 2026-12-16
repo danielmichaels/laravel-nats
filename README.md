@@ -1,6 +1,6 @@
 # laravel-nats
 
-A NATS JetStream queue driver for [Laravel for Go](https://go.laravel.com) v0.3.0. It needs nats-server 2.12 or later, because delayed jobs use message schedules.
+A NATS JetStream queue driver and cache store for [Laravel for Go](https://go.laravel.com) v0.3.0. It needs **nats-server 2.14 or later**. Older servers aren't supported: the package doesn't check the server's version, so on an older server features fail or misbehave, such as a cache bucket that never removes expired keys.
 
 ```go
 // bootstrap/app.go
@@ -9,7 +9,10 @@ Packages: []laravel.Package{laravelnats.Install()},
 
 ```shell
 QUEUE_CONNECTION=nats
+CACHE_STORE=nats
 ```
+
+Each works without the other, so you can keep the queue on `database` and the cache on NATS, or the reverse. See [Cache and locks](#cache-and-locks).
 
 Without `NATS_URL`, the application runs an embedded NATS server, so development needs nothing else installed. Set `NATS_URL` to use your own servers. We recommend a cluster with `NATS_QUEUE_REPLICAS=3` as a minimum in production. When each process connects, it logs whether the server is embedded or which server it reached, and how many replicas the stream has:
 
@@ -25,16 +28,17 @@ INFO the nats queue connection is ready server=nats://nats-1:4222 stream=LARAVEL
 | `NATS_QUEUE` | The connection's default queue | `default` |
 | `NATS_QUEUE_STREAM` | The stream. The lease bucket is `<stream>_LEASES` | `LARAVEL_QUEUES` |
 | `NATS_QUEUE_SUBJECT` | The subject prefix | `laravel.queues` |
-| `NATS_QUEUE_REPLICAS` | Replicas of the stream and bucket | `1` |
+| `NATS_QUEUE_REPLICAS` | Replicas of the queue's stream and bucket, and of the cache bucket | `1` |
 | `NATS_QUEUE_BLOCK_FOR` | Seconds an idle `Reserve` waits for a push | `0` |
+| `NATS_CACHE_BUCKET` | The cache's key-value bucket | `LARAVEL_CACHE` |
 
 You can also build a driver yourself with `laravelnats.New(nc, laravelnats.Options{...})` and add it to `laravel.Options.QueueConnections`.
 
-To use NATS directly, call `laravelnats.Connection(ctx)`. It returns the connection that the queue uses, and connects first if needed, so it works with the embedded server and the settings above. The application closes it when it stops.
+To use NATS directly, call `laravelnats.Connection(ctx)`. It returns the connection that the queue and the cache use, and connects first if needed, so it works with the embedded server and the settings above. The application closes it when it stops.
 
 ## Try it
 
-[examples/basic](examples/basic/main.go) is a small app with one job and a route that queues it. It uses the embedded server, so it needs only Go. Each example is a separate module that uses the latest release of the driver, except `examples/events`, which uses the code in this repository. From `examples/basic`, run the web server and a worker in two terminals:
+[examples/basic](examples/basic/main.go) is a small app with one job and a route that queues it. It uses the embedded server, so it needs only Go. Each example is a separate module that uses the latest release of the driver, except `examples/events` and `examples/cache`, which use the code in this repository. From `examples/basic`, run the web server and a worker in two terminals:
 
 ```shell
 go run . serve
@@ -86,6 +90,24 @@ curl 'localhost:8000/quote?items=3'
 The order goes to `orders.created`. The service answers with `orders.processed`, which `nats:listen` dispatches as a Laravel event, and with `payments.received`, which the `LARAVEL_EVENTS` stream stores. The service then asks the app for a price, and the app's `Reply` answers. The price change clears the cache in every `nats:listen` process, and the quote is a `Request` that the service answers.
 
 Stop `nats:listen` and place another order to see the difference between core and stored messages. The service still processes the order, but the app loses `orders.processed` and the service's price request gets no responders. When `nats:listen` starts again, it handles the stored payment. This works because `serve` runs the embedded server. If `nats:listen` ran it, stopping `nats:listen` would move the server to another process, and the service would also miss core messages while it reconnected.
+
+[examples/cache](examples/cache/main.go) keeps its cache, locks, and rate limits in NATS with `CACHE_STORE=nats`, and has no NATS queue. From `examples/cache`, run two web servers, as two servers behind a load balancer would:
+
+```shell
+go run . serve
+SERVER_PORT=8001 go run . serve
+```
+
+The first request for the stats takes 2 seconds, and the other server reads them from the cache. Of two reports at once, one runs and the other server says it is already running. The two servers share one limit of 5 pings a minute:
+
+```shell
+curl localhost:8000/stats
+curl localhost:8001/stats
+curl localhost:8000/report & curl localhost:8001/report
+for i in 1 2 3 4 5 6; do curl localhost:800$((i % 2))/ping; done
+```
+
+Run `go run . schedule:work` in two more terminals. Each minute, one of them logs `digest sent` and the other logs `digest skipped`, because the task uses `OnOneRunner`.
 
 ## Publish events
 
@@ -351,6 +373,52 @@ laravelnats.Event[events.PaymentReceived]("payments.received").Durable("payment-
 
 **Ask another service and wait**, or **answer requests**: see [Request and reply](#request-and-reply).
 
+## Cache and locks
+
+`CACHE_STORE=nats` keeps cached values and [atomic locks](https://go.laravel.com/docs/cache#atomic-locks) in a JetStream key-value bucket. Every process and server that reaches the same NATS servers shares them, so these work without a database or Redis:
+
+- `cache.Remember`, `cache.Add`, `cache.IncrementOrAdd`, and the rest of the `cache` package
+- `cache.Lock`, including a lock taken in one process and released in another
+- the scheduler's `OnOneRunner`, `WithoutOverlapping`, and `schedule:interrupt`
+- debounced jobs (`DebounceFor`) and rate limits
+
+```go
+s.Command("reports:generate").Fridays().At("17:00").OnOneRunner().WithoutOverlapping()
+```
+
+The store uses the same connection as the queue and the events, and connects the first time the app uses the cache. With no `NATS_URL`, it uses the shared embedded server, so the processes that `laravel dev` starts share one cache. The name works anywhere a store's name does, such as `cache.Use("nats")` and `CACHE_FAILOVER_STORES=nats,memory`.
+
+### How it maps to KV
+
+The bucket `LARAVEL_CACHE` is the stream `KV_LARAVEL_CACHE`, which keeps one message for each key. Values are under `v.<key>` and locks under `l.<name>`. KV keys allow only letters, digits, and `-_/=.`, so the store writes each other byte, and `=` and `.`, as `=XX`. The cache key `users:count` with the default prefix is `v.laravel_cache_users=3Acount`, so you can read it with the `nats` CLI:
+
+```shell
+nats kv ls LARAVEL_CACHE
+nats kv get LARAVEL_CACHE 'v.laravel_cache_users=3Acount'
+```
+
+- Each message has a `Laravel-Expires` header in Unix milliseconds, and each read compares it with the clock. The server also removes the message with a `Nats-TTL`, rounded up to whole seconds, so expired keys don't pile up and no pruning is needed.
+- `Add`, `CompareAndSwap`, `Increment`, and every lock operation read the key, then write with `Nats-Expected-Last-Subject-Sequence` set to the sequence they read. If another process wrote the key in between, the server refuses the write, and the store reads again and retries.
+- `Increment` writes the new total with the key's old expiry.
+- A lock's value is its owner's token. `AcquireLock` writes it when the lock is free, expired, or already the owner's, which also extends the lock. `ReleaseLock` removes it only when the owner matches, or always for `ForceReleaseLock`.
+- `Forget` and a released lock write a purge marker, which the server removes after a second.
+- `Flush`, and so `cache:clear`, purges the `v.>` keys and keeps the locks, so it doesn't release the scheduler's locks.
+- Reads go to the stream's leader, so a process sees a lock or value that another process just wrote.
+- When the bucket already exists, such as one you made with `nats kv add`, the store keeps its limits, such as a size cap. It changes only what it needs: it turns on per-message TTLs, turns off direct reads, sets the history to 1, and raises the replicas to `NATS_QUEUE_REPLICAS`. It never lowers them. Setting the history to 1 discards the older revisions of each key, because an old revision would become a key's value again once a newer one expired or was removed.
+
+### Limits of the cache
+
+- **Expiry depends on each host's clock.** A host whose clock is 5 seconds ahead sees values and locks expire 5 seconds early, as with the `database` store. Keep your servers' clocks in sync.
+- **`client.Travel` doesn't move NATS expiry.** The store reads the real clock, as the `redis` store does. Laravel's tests use the `memory` store, so this affects only a test that selects `nats`.
+- **Writes to one key queue up.** Processes that increment the same counter or race for the same lock retry each time another write comes first, with a read and a write each time. Rate limits and debouncing are well within this, but a counter that hundreds of processes update every second would be slow.
+- **Each key is one request.** The store doesn't implement `cache.ManyStore`, so `cache.Many` and `cache.PutMany` make one request for each key.
+- **Long keys are hashed.** A subject must fit the server's 4 KB control line, so a key longer than 512 bytes once escaped is stored under `=H` and its SHA-256. `nats kv ls` shows the hash rather than the key.
+- **A value holds at most the server's `max_payload`**, 1 MB by default.
+- **Other KV clients ignore `Laravel-Expires`.** `nats kv get` can show a value for up to a second after it expired, until the server removes it.
+- **Purging the bucket releases every lock.** If you purge or delete `KV_LARAVEL_CACHE` by hand, `OnOneRunner` can run a task twice in that minute, and `WithoutOverlapping` can let runs overlap. After a delete, the next cache call in each process fails, and the call after it creates the bucket again.
+- **A max age on the bucket removes values and locks before they expire.** A lock taken for 24 hours by `WithoutOverlapping` is gone once the bucket's max age passes, so a run can overlap the one before it. The store keeps a max age that you set, such as with `nats kv add --ttl`, and logs a warning when it starts. Leave it unset.
+- **One replica can lose recent writes**, as the queue can. Set `NATS_QUEUE_REPLICAS=3` in production, which the cache bucket shares.
+
 ## Embedded server
 
 `laravel dev` runs the web server and the queue worker as separate processes, so they share one embedded server. The first process to use the queue starts the server on `127.0.0.1:4222`, and the others connect to it. When that process stops, as it does each time `laravel dev` rebuilds, the next process to reconnect starts the server again with the jobs it kept. A lock on `storage/nats` keeps two processes from running a server on it at once.
@@ -385,7 +453,7 @@ Set one of these. The app refuses to start if you set two, set half of a pair, o
 
 ### Permissions
 
-The app's NATS user needs these permissions and no more. They assume the default stream `LARAVEL_QUEUES` and subject `laravel.queues`. If you change either, replace it in each line.
+The app's NATS user needs these permissions and no more. They assume the default stream `LARAVEL_QUEUES`, subject `laravel.queues`, and cache bucket `LARAVEL_CACHE`. If you change one, replace it in each line.
 
 | Permission | Why |
 | --- | --- |
@@ -394,6 +462,7 @@ The app's NATS user needs these permissions and no more. They assume the default
 | Publish `$KV.LARAVEL_QUEUES_LEASES.>`, `$JS.API.DIRECT.GET.KV_LARAVEL_QUEUES_LEASES.>` | Write and read lease records |
 | Publish `$JS.API.INFO`, `$JS.API.STREAM.*.LARAVEL_QUEUES`, `$JS.API.STREAM.*.KV_LARAVEL_QUEUES_LEASES`, `$JS.API.STREAM.MSG.GET.LARAVEL_QUEUES` | Set up the stream and bucket, clear queues, and read sizes |
 | Publish `$JS.API.CONSUMER.*.LARAVEL_QUEUES.>`, `$JS.API.CONSUMER.MSG.NEXT.LARAVEL_QUEUES.*` | Create consumers and reserve jobs |
+| Publish `$KV.LARAVEL_CACHE.>`, `$JS.API.STREAM.*.KV_LARAVEL_CACHE`, `$JS.API.STREAM.MSG.GET.KV_LARAVEL_CACHE` | Set up, write, read, and flush the cache. Only needed when the app uses the `nats` cache store |
 | Subscribe `_INBOX.>` | Receive replies |
 | Subscribe `laravel.queues.*.jobs` | Wake up on new jobs. Only needed with `NATS_QUEUE_BLOCK_FOR` |
 | Publish the subjects of your events, such as `orders.>` | Publish events. Only needed when you publish |
@@ -404,7 +473,7 @@ The app's NATS user needs these permissions and no more. They assume the default
 | Publish `$JS.API.STREAM.*.LARAVEL_EVENTS` | Set up the events stream. Only needed with `NATS_EVENTS_SUBJECTS` |
 | Publish `$JS.API.CONSUMER.*.<stream>.>`, `$JS.API.CONSUMER.MSG.NEXT.<stream>.*`, `$JS.ACK.<stream>.>` | Create, read, acknowledge, and delete the consumers of durable subscriptions, such as `$JS.API.CONSUMER.*.LARAVEL_EVENTS.>`. The create subject ends with the filter subject, and a fanout consumer's name ends with a random ID, so name the stream, not the consumer. Only needed with `Durable` |
 
-**Anyone who can publish to `laravel.queues.>` can queue a job that your workers run**, so grant it only to your application.
+**Anyone who can publish to `laravel.queues.>` can queue a job that your workers run**, so grant it only to your application. Likewise, **anyone who can publish to `$KV.LARAVEL_CACHE.>` can take or release your locks** and change cached values.
 
 In a server config file:
 
@@ -427,6 +496,9 @@ authorization {
             "$JS.API.STREAM.MSG.GET.LARAVEL_QUEUES"
             "$JS.API.CONSUMER.*.LARAVEL_QUEUES.>"
             "$JS.API.CONSUMER.MSG.NEXT.LARAVEL_QUEUES.*"
+            "$KV.LARAVEL_CACHE.>"
+            "$JS.API.STREAM.*.KV_LARAVEL_CACHE"
+            "$JS.API.STREAM.MSG.GET.KV_LARAVEL_CACHE"
           ]
         }
         subscribe: {
@@ -442,7 +514,7 @@ For a decentralized JWT user, with `nsc`:
 
 ```shell copy Copy nsc Command
 nsc edit user --name laravel \
-  --allow-pub 'laravel.queues.>,$JS.ACK.LARAVEL_QUEUES.>,$KV.LARAVEL_QUEUES_LEASES.>,$JS.API.DIRECT.GET.KV_LARAVEL_QUEUES_LEASES.>,$JS.API.INFO,$JS.API.STREAM.*.LARAVEL_QUEUES,$JS.API.STREAM.*.KV_LARAVEL_QUEUES_LEASES,$JS.API.STREAM.MSG.GET.LARAVEL_QUEUES,$JS.API.CONSUMER.*.LARAVEL_QUEUES.>,$JS.API.CONSUMER.MSG.NEXT.LARAVEL_QUEUES.*' \
+  --allow-pub 'laravel.queues.>,$JS.ACK.LARAVEL_QUEUES.>,$KV.LARAVEL_QUEUES_LEASES.>,$JS.API.DIRECT.GET.KV_LARAVEL_QUEUES_LEASES.>,$JS.API.INFO,$JS.API.STREAM.*.LARAVEL_QUEUES,$JS.API.STREAM.*.KV_LARAVEL_QUEUES_LEASES,$JS.API.STREAM.MSG.GET.LARAVEL_QUEUES,$JS.API.CONSUMER.*.LARAVEL_QUEUES.>,$JS.API.CONSUMER.MSG.NEXT.LARAVEL_QUEUES.*,$KV.LARAVEL_CACHE.>,$JS.API.STREAM.*.KV_LARAVEL_CACHE,$JS.API.STREAM.MSG.GET.KV_LARAVEL_CACHE' \
   --allow-sub '_INBOX.>,laravel.queues.*.jobs'
 ```
 
