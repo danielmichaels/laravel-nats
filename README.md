@@ -1,6 +1,6 @@
 # laravel-nats
 
-A NATS JetStream queue driver and cache store for [Laravel for Go](https://go.laravel.com) v0.3.0. It needs **nats-server 2.14 or later**. Older servers aren't supported: the package doesn't check the server's version, so on an older server features fail or misbehave, such as a cache bucket that never removes expired keys.
+A NATS JetStream queue driver, and cache, session, and feature flag stores, for [Laravel for Go](https://go.laravel.com) v0.3.0. It needs **nats-server 2.14 or later**. Older servers aren't supported: the package doesn't check the server's version, so on an older server features fail or misbehave, such as a cache bucket that never removes expired keys.
 
 ```go
 // bootstrap/app.go
@@ -10,9 +10,11 @@ Packages: []laravel.Package{laravelnats.Install()},
 ```shell
 QUEUE_CONNECTION=nats
 CACHE_STORE=nats
+SESSION_DRIVER=nats
+FEATURE_STORE=nats
 ```
 
-Each works without the other, so you can keep the queue on `database` and the cache on NATS, or the reverse. See [Cache and locks](#cache-and-locks).
+Each works without the others, so you can keep the queue on `database` and the cache on NATS, or the reverse. See [Cache and locks](#cache-and-locks), [Sessions](#sessions), and [Feature flags](#feature-flags).
 
 Without `NATS_URL`, the application runs an embedded NATS server, so development needs nothing else installed. Set `NATS_URL` to use your own servers. We recommend a cluster with `NATS_QUEUE_REPLICAS=3` as a minimum in production. When each process connects, it logs whether the server is embedded or which server it reached, and how many replicas the stream has:
 
@@ -28,13 +30,17 @@ INFO the nats queue connection is ready server=nats://nats-1:4222 stream=LARAVEL
 | `NATS_QUEUE` | The connection's default queue | `default` |
 | `NATS_QUEUE_STREAM` | The stream. The lease bucket is `<stream>_LEASES` | `LARAVEL_QUEUES` |
 | `NATS_QUEUE_SUBJECT` | The subject prefix | `laravel.queues` |
-| `NATS_QUEUE_REPLICAS` | Replicas of the queue's stream and bucket, and of the cache bucket | `1` |
+| `NATS_QUEUE_REPLICAS` | Replicas of the queue's stream and bucket, and of the cache, session, and feature buckets | `1` |
 | `NATS_QUEUE_BLOCK_FOR` | Seconds an idle `Reserve` waits for a push | `0` |
 | `NATS_CACHE_BUCKET` | The cache's key-value bucket | `LARAVEL_CACHE` |
+| `NATS_SESSION_BUCKET` | The sessions' key-value bucket | `LARAVEL_SESSIONS` |
+| `NATS_FEATURE_BUCKET` | The feature flags' key-value bucket | `LARAVEL_FEATURES` |
+
+Give each store its own bucket. The app rejects duplicate stream names at startup, including the queue and events streams and the `KV_` streams behind the buckets. On first use, a store refuses to change an existing stream unless its only subject is `$KV.<bucket>.>`.
 
 You can also build a driver yourself with `laravelnats.New(nc, laravelnats.Options{...})` and add it to `laravel.Options.QueueConnections`.
 
-To use NATS directly, call `laravelnats.Connection(ctx)`. It returns the connection that the queue and the cache use, and connects first if needed, so it works with the embedded server and the settings above. The application closes it when it stops.
+To use NATS directly, call `laravelnats.Connection(ctx)`. It returns the connection that the queue and the stores use, and connects first if needed, so it works with the embedded server and the settings above. The application closes it when it stops.
 
 ## Try it
 
@@ -47,6 +53,7 @@ Each example is a small app in its own module. Its README has the commands to ru
 | [events](examples/events) | Core publishes, `Event[T]`, a durable subscription, fanout, `Request`, and `Reply`, with a Python service | Go, [uv](https://docs.astral.sh/uv/) |
 | [workflow](examples/workflow) | A workflow that waits for a decision and sleeps, and a scheduled job, on the NATS queue | Go |
 | [cache](examples/cache) | A cache, a lock, a rate limit, and a scheduled task shared by two servers | Go |
+| [sessions](examples/sessions) | A session and a feature flag shared by two servers | Go |
 | [stream](examples/stream) | Durable publishes, durable fanout, replay, `NATS_EVENTS_MAX_AGE`, and the slow consumer warning | Go |
 | [outbox](examples/outbox) | The transactional outbox on SQLite, with NATS down when the transaction commits | Go |
 
@@ -354,10 +361,10 @@ nats kv get LARAVEL_CACHE 'v.laravel_cache_users=3Acount'
 - `Add`, `CompareAndSwap`, `Increment`, and every lock operation read the key, then write with `Nats-Expected-Last-Subject-Sequence` set to the sequence they read. If another process wrote the key in between, the server refuses the write, and the store reads again and retries.
 - `Increment` writes the new total with the key's old expiry.
 - A lock's value is its owner's token. `AcquireLock` writes it when the lock is free, expired, or already the owner's, which also extends the lock. `ReleaseLock` removes it only when the owner matches, or always for `ForceReleaseLock`.
-- `Forget` and a released lock write a purge marker, which the server removes after a second.
+- `Forget` and a released lock use a subject rollup. JetStream discards all previous revisions of that key when it stores the purge marker, then removes the marker after a second.
 - `Flush`, and so `cache:clear`, purges the `v.>` keys and keeps the locks, so it doesn't release the scheduler's locks.
 - Reads go to the stream's leader, so a process sees a lock or value that another process just wrote.
-- When the bucket already exists, such as one you made with `nats kv add`, the store keeps its limits, such as a size cap. It changes only what it needs: it turns on per-message TTLs, turns off direct reads, sets the history to 1, and raises the replicas to `NATS_QUEUE_REPLICAS`. It never lowers them. Setting the history to 1 discards the older revisions of each key, because an old revision would become a key's value again once a newer one expired or was removed.
+- An existing bucket must use limits retention and no subject transform. The store keeps limits such as a size cap. It enables rollups and per-message TTLs, disables direct reads, sets history to 1, and raises the replica count to at least `NATS_QUEUE_REPLICAS`. **History 1 discards older revisions.** Keep this setting so an expired value cannot expose an older revision.
 
 ### Limits of the cache
 
@@ -372,11 +379,70 @@ nats kv get LARAVEL_CACHE 'v.laravel_cache_users=3Acount'
 - **A max age on the bucket removes values and locks before they expire.** A lock taken for 24 hours by `WithoutOverlapping` is gone once the bucket's max age passes, so a run can overlap the one before it. The store keeps a max age that you set, such as with `nats kv add --ttl`, and logs a warning when it starts. Leave it unset.
 - **One replica can lose recent writes**, as the queue can. Set `NATS_QUEUE_REPLICAS=3` in production, which the cache bucket shares.
 
+## Sessions
+
+`SESSION_DRIVER=nats` keeps each session in the JetStream key-value bucket `LARAVEL_SESSIONS`. Every server that reaches the same NATS servers reads the same sessions, so a load balancer needs no sticky sessions, and the sessions need no database table or Redis.
+
+The store uses the same connection as the queue and the cache, and connects on the first request that uses a session. With no `NATS_URL`, it uses the shared embedded server.
+
+In production, set `SESSION_ENCRYPT=true` and use TLS. Encryption protects the payload, but the session ID remains in the subject. A client that can write to the bucket can still delete sessions or replay a saved payload.
+
+Use dedicated credentials and grant only the [permissions](#permissions) the app needs. Give each app and environment separate buckets. Use separate NATS accounts for services that must not see each other's data. A client that can subscribe to `_INBOX.>` in the same account can also see other clients' replies, including session reads.
+
+[examples/sessions](examples/sessions) shares a session and a feature flag between two servers.
+
+### How sessions map to KV
+
+The bucket `LARAVEL_SESSIONS` is the stream `KV_LARAVEL_SESSIONS`. Each session is one key, its session ID, and its value is the payload that Laravel encodes, and encrypts when `SESSION_ENCRYPT=true`.
+
+- Each write keeps the session for `SESSION_LIFETIME`, with a `Laravel-Expires` header and a `Nats-TTL`, as the cache does. A session that is idle for longer expires, and the server removes it, so no garbage collection is needed.
+- When a request saves a session that it read at its start, the store writes only if the session still exists. It writes with `Nats-Expected-Last-Subject-Sequence`, so a request that overlaps a logout doesn't bring the session back.
+- Logout uses a subject rollup to discard all revisions of the session, even if someone raised the history after startup. The server removes the purge marker after a second.
+- The store sets up the bucket as the [cache](#how-it-maps-to-kv) does.
+
+### Limits of sessions
+
+- **A password change leaves the other sessions in the bucket.** Laravel logs them out, because their password fingerprint no longer matches, but the store can't find a user's sessions, so their data stays until their lifetime ends. The `database` driver deletes them at once.
+- **Expiry depends on each host's clock**, and **`client.Travel` doesn't move it**, as with the cache.
+- **A session holds at most the server's `max_payload`**, 1 MB by default.
+- **Purging or deleting the bucket logs out every user.** After a delete, the next request in each process fails, and the request after it creates the bucket again.
+- **A max age on the bucket ends sessions early** when it is shorter than `SESSION_LIFETIME`. The store logs a warning when it starts. Leave it unset.
+- **One replica can lose recent writes**, as the queue can. Set `NATS_QUEUE_REPLICAS=3` in production.
+
+## Feature flags
+
+`FEATURE_STORE=nats` keeps the stored values of [feature flags](https://go.laravel.com/docs/feature-flags) in the bucket `LARAVEL_FEATURES`. Every server then agrees on each user's value without a `features` table, and stored values survive deploys.
+
+### How feature flags map to KV
+
+Each stored value is one key, `<feature>.<scope>`, in the stream `KV_LARAVEL_FEATURES`. The store escapes the feature and the scope as the cache escapes its keys, so `new_api` for `User|42` is `new_api.User=7C42`:
+
+```shell
+nats kv get LARAVEL_FEATURES 'new_api.User=7C42'
+```
+
+- Values never expire.
+- The first check of a feature for a scope stores its value only if no other check stored one first, as KV `Create` does. When first checks race, one value wins, and every check returns it.
+- `ForEveryone().Activate` and `Deactivate` list the feature's keys, then update each key that still has a value.
+- `Forget`, `ForEveryone().Forget`, and `feature:purge` purge the keys from the stream, and leave no purge marker. `feature:purge` with no names lists every key in the bucket to find the features.
+- The store sets up the bucket as the cache does.
+
+### Limits of feature flags
+
+- **Bulk reads have no shared snapshot.** `feature.Load` and `All` send one request per feature and scope pair to the stream leader, with up to 16 requests in flight per call. Large batches still take several round trips. If another process changes values during the read, the result can contain both old and new values.
+- **Large key lists need a stable bucket.** At 100,000 matching keys or more, a write or deletion anywhere in the bucket can shift keys between pages. The store tries up to three times, then returns an error. Retry when the bucket is less busy.
+- **Bulk writes can partly succeed.** `ForEveryone().Activate` and `Deactivate` read and write one scope at a time. For 100,000 users, that takes at least 200,000 requests. If an update or a multi-feature purge fails, earlier changes remain. Retry the same operation to finish it. For an immediate override, use a `Before` hook that checks a shared setting on every request.
+- **Writes don't join database transactions.** The `database` store's writes roll back with the transaction, and this store's don't.
+- **Feature names must fit in 512 bytes after escaping.** The store rejects longer names because `feature:purge` needs the original names. The store still hashes long scope keys.
+- **A max age on the bucket removes stored values**, so the feature's function runs again, and a lottery draws again. The store logs a warning when it starts. Leave it unset.
+- **Purging or deleting the bucket forgets every stored value**, as `feature:purge` does.
+- **One replica can lose recent writes**, as the queue can. Set `NATS_QUEUE_REPLICAS=3` in production.
+
 ## Embedded server
 
 `laravel dev` runs the web server and the queue worker as separate processes, so they share one embedded server. The first process to use the queue starts the server on `127.0.0.1:4222`, and the others connect to it. When that process stops, as it does each time `laravel dev` rebuilds, the next process to reconnect starts the server again with the jobs it kept. A lock on `storage/nats` keeps two processes from running a server on it at once.
 
-The embedded server listens only on loopback and takes no credentials or TLS, so the application refuses to start when you set them without `NATS_URL`. While it runs, the `nats` CLI reaches it with no options.
+The embedded server listens only on loopback and takes no credentials or TLS, so the application refuses to start when you set them without `NATS_URL`. **Use it only when you trust every process that can reach that listener.** Any such process can read and write the buckets. While it runs, the `nats` CLI reaches it with no options.
 
 In production, each process logs a warning when it uses an embedded server, because each host then has its own queue that only its own workers see. That suits a single-host app. For more than one host, set `NATS_URL`.
 
@@ -406,7 +472,7 @@ Set one of these. The app refuses to start if you set two, set half of a pair, o
 
 ### Permissions
 
-The app's NATS user needs these permissions and no more. They assume the default stream `LARAVEL_QUEUES`, subject `laravel.queues`, and cache bucket `LARAVEL_CACHE`. If you change one, replace it in each line.
+Grant permissions only for the features your app uses. These examples assume the default stream `LARAVEL_QUEUES`, subject `laravel.queues`, and buckets `LARAVEL_CACHE`, `LARAVEL_SESSIONS`, and `LARAVEL_FEATURES`. If you change one, replace it in each line.
 
 | Permission | Why |
 | --- | --- |
@@ -416,6 +482,8 @@ The app's NATS user needs these permissions and no more. They assume the default
 | Publish `$JS.API.INFO`, `$JS.API.STREAM.*.LARAVEL_QUEUES`, `$JS.API.STREAM.*.KV_LARAVEL_QUEUES_LEASES`, `$JS.API.STREAM.MSG.GET.LARAVEL_QUEUES` | Set up the stream and bucket, clear queues, and read sizes |
 | Publish `$JS.API.CONSUMER.*.LARAVEL_QUEUES.>`, `$JS.API.CONSUMER.MSG.NEXT.LARAVEL_QUEUES.*` | Create consumers and reserve jobs |
 | Publish `$KV.LARAVEL_CACHE.>`, `$JS.API.STREAM.*.KV_LARAVEL_CACHE`, `$JS.API.STREAM.MSG.GET.KV_LARAVEL_CACHE` | Set up, write, read, and flush the cache. Only needed when the app uses the `nats` cache store |
+| Publish `$KV.LARAVEL_SESSIONS.>`, `$JS.API.STREAM.INFO.KV_LARAVEL_SESSIONS`, `$JS.API.STREAM.CREATE.KV_LARAVEL_SESSIONS`, `$JS.API.STREAM.UPDATE.KV_LARAVEL_SESSIONS`, `$JS.API.STREAM.MSG.GET.KV_LARAVEL_SESSIONS` | Set up, write, and read sessions. Logout needs no stream purge permission |
+| Publish `$KV.LARAVEL_FEATURES.>`, `$JS.API.STREAM.INFO.KV_LARAVEL_FEATURES`, `$JS.API.STREAM.CREATE.KV_LARAVEL_FEATURES`, `$JS.API.STREAM.UPDATE.KV_LARAVEL_FEATURES`, `$JS.API.STREAM.MSG.GET.KV_LARAVEL_FEATURES`, `$JS.API.STREAM.PURGE.KV_LARAVEL_FEATURES` | Set up, write, read, list, and purge feature values |
 | Subscribe `_INBOX.>` | Receive replies |
 | Subscribe `laravel.queues.*.jobs` | Wake up on new jobs. Only needed with `NATS_QUEUE_BLOCK_FOR` |
 | Publish the subjects of your events, such as `orders.>` | Publish events. Only needed when you publish |
@@ -426,7 +494,7 @@ The app's NATS user needs these permissions and no more. They assume the default
 | Publish `$JS.API.STREAM.*.LARAVEL_EVENTS` | Set up the events stream. Only needed with `NATS_EVENTS_SUBJECTS` |
 | Publish `$JS.API.CONSUMER.*.<stream>.>`, `$JS.API.CONSUMER.MSG.NEXT.<stream>.*`, `$JS.ACK.<stream>.>` | Create, read, acknowledge, and delete the consumers of durable subscriptions, such as `$JS.API.CONSUMER.*.LARAVEL_EVENTS.>`. The create subject ends with the filter subject, and a fanout consumer's name ends with a random ID, so name the stream, not the consumer. Only needed with `Durable` |
 
-**Anyone who can publish to `laravel.queues.>` can queue a job that your workers run**, so grant it only to your application. Likewise, **anyone who can publish to `$KV.LARAVEL_CACHE.>` can take or release your locks** and change cached values.
+**Anyone who can publish to `laravel.queues.>` can queue a job that your workers run**, so grant it only to your application. Likewise, **anyone who can publish to `$KV.LARAVEL_CACHE.>` can take or release your locks** and change cached values. **Anyone who can read `KV_LARAVEL_SESSIONS` can read your sessions' data** unless `SESSION_ENCRYPT=true`, and anyone who can publish to `$KV.LARAVEL_SESSIONS.>` can change it or log users out.
 
 In a server config file:
 
@@ -452,6 +520,17 @@ authorization {
             "$KV.LARAVEL_CACHE.>"
             "$JS.API.STREAM.*.KV_LARAVEL_CACHE"
             "$JS.API.STREAM.MSG.GET.KV_LARAVEL_CACHE"
+            "$KV.LARAVEL_SESSIONS.>"
+            "$JS.API.STREAM.INFO.KV_LARAVEL_SESSIONS"
+            "$JS.API.STREAM.CREATE.KV_LARAVEL_SESSIONS"
+            "$JS.API.STREAM.UPDATE.KV_LARAVEL_SESSIONS"
+            "$JS.API.STREAM.MSG.GET.KV_LARAVEL_SESSIONS"
+            "$KV.LARAVEL_FEATURES.>"
+            "$JS.API.STREAM.INFO.KV_LARAVEL_FEATURES"
+            "$JS.API.STREAM.CREATE.KV_LARAVEL_FEATURES"
+            "$JS.API.STREAM.UPDATE.KV_LARAVEL_FEATURES"
+            "$JS.API.STREAM.MSG.GET.KV_LARAVEL_FEATURES"
+            "$JS.API.STREAM.PURGE.KV_LARAVEL_FEATURES"
           ]
         }
         subscribe: {
@@ -467,7 +546,7 @@ For a decentralized JWT user, with `nsc`:
 
 ```shell copy Copy nsc Command
 nsc edit user --name laravel \
-  --allow-pub 'laravel.queues.>,$JS.ACK.LARAVEL_QUEUES.>,$KV.LARAVEL_QUEUES_LEASES.>,$JS.API.DIRECT.GET.KV_LARAVEL_QUEUES_LEASES.>,$JS.API.INFO,$JS.API.STREAM.*.LARAVEL_QUEUES,$JS.API.STREAM.*.KV_LARAVEL_QUEUES_LEASES,$JS.API.STREAM.MSG.GET.LARAVEL_QUEUES,$JS.API.CONSUMER.*.LARAVEL_QUEUES.>,$JS.API.CONSUMER.MSG.NEXT.LARAVEL_QUEUES.*,$KV.LARAVEL_CACHE.>,$JS.API.STREAM.*.KV_LARAVEL_CACHE,$JS.API.STREAM.MSG.GET.KV_LARAVEL_CACHE' \
+  --allow-pub 'laravel.queues.>,$JS.ACK.LARAVEL_QUEUES.>,$KV.LARAVEL_QUEUES_LEASES.>,$JS.API.DIRECT.GET.KV_LARAVEL_QUEUES_LEASES.>,$JS.API.INFO,$JS.API.STREAM.*.LARAVEL_QUEUES,$JS.API.STREAM.*.KV_LARAVEL_QUEUES_LEASES,$JS.API.STREAM.MSG.GET.LARAVEL_QUEUES,$JS.API.CONSUMER.*.LARAVEL_QUEUES.>,$JS.API.CONSUMER.MSG.NEXT.LARAVEL_QUEUES.*,$KV.LARAVEL_CACHE.>,$JS.API.STREAM.*.KV_LARAVEL_CACHE,$JS.API.STREAM.MSG.GET.KV_LARAVEL_CACHE,$KV.LARAVEL_SESSIONS.>,$JS.API.STREAM.INFO.KV_LARAVEL_SESSIONS,$JS.API.STREAM.CREATE.KV_LARAVEL_SESSIONS,$JS.API.STREAM.UPDATE.KV_LARAVEL_SESSIONS,$JS.API.STREAM.MSG.GET.KV_LARAVEL_SESSIONS,$KV.LARAVEL_FEATURES.>,$JS.API.STREAM.INFO.KV_LARAVEL_FEATURES,$JS.API.STREAM.CREATE.KV_LARAVEL_FEATURES,$JS.API.STREAM.UPDATE.KV_LARAVEL_FEATURES,$JS.API.STREAM.MSG.GET.KV_LARAVEL_FEATURES,$JS.API.STREAM.PURGE.KV_LARAVEL_FEATURES' \
   --allow-sub '_INBOX.>,laravel.queues.*.jobs'
 ```
 

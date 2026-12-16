@@ -1,0 +1,197 @@
+package laravelnats
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/nats-io/nats-server/v2/server"
+	"github.com/nats-io/nats.go/jetstream"
+
+	laravel "go.laravel.com"
+	"go.laravel.com/config"
+	"go.laravel.com/feature"
+	"go.laravel.com/laraveltest"
+	"go.laravel.com/routing"
+	"go.laravel.com/web"
+)
+
+// sessionAndFeaturePermissions are the permissions that the README lists
+// for the session and feature stores.
+var sessionAndFeaturePermissions = []string{
+	"$KV.LARAVEL_SESSIONS.>", "$JS.API.STREAM.INFO.KV_LARAVEL_SESSIONS", "$JS.API.STREAM.CREATE.KV_LARAVEL_SESSIONS",
+	"$JS.API.STREAM.UPDATE.KV_LARAVEL_SESSIONS", "$JS.API.STREAM.MSG.GET.KV_LARAVEL_SESSIONS",
+	"$KV.LARAVEL_FEATURES.>", "$JS.API.STREAM.INFO.KV_LARAVEL_FEATURES", "$JS.API.STREAM.CREATE.KV_LARAVEL_FEATURES",
+	"$JS.API.STREAM.UPDATE.KV_LARAVEL_FEATURES", "$JS.API.STREAM.MSG.GET.KV_LARAVEL_FEATURES", "$JS.API.STREAM.PURGE.KV_LARAVEL_FEATURES",
+}
+
+var newCheckout = feature.Define("new_checkout", func(context.Context, feature.Global) (bool, error) {
+	return true, nil
+})
+
+func TestSessionsAndFeaturesNeedOnlyTheDocumentedPermissions(t *testing.T) {
+	run := func(publish []string) error {
+		s := runServer(t, func(o *server.Options) {
+			o.Users = []*server.User{{Username: "laravel", Password: "secret", Permissions: &server.Permissions{
+				Publish:   &server.SubjectPermission{Allow: publish},
+				Subscribe: &server.SubjectPermission{Allow: []string{"_INBOX.>"}},
+			}}}
+		})
+		client := laraveltest.New(t, laravel.Options{
+			Packages: []laravel.Package{Install()},
+			Features: []feature.Definition{newCheckout},
+			Routes: laravel.Routes{Web: func(route *routing.Router, _ *config.Config) {
+				route.Get("/visits", func(r *web.Request) *web.Response {
+					visits, _ := r.Session().Value[int]("visits")
+					r.Session().Put("visits", visits+1)
+					return web.Text(strconv.Itoa(visits + 1))
+				})
+			}},
+		}, laraveltest.Env(map[string]string{
+			"NATS_URL": s.ClientURL(), "NATS_USER": "laravel", "NATS_PASSWORD": "secret",
+			"SESSION_DRIVER": "nats", "FEATURE_STORE": "nats",
+		}))
+		for want := 1; want <= 2; want++ {
+			if res := client.Get("/visits"); res.Status != 200 || res.Body != strconv.Itoa(want) {
+				return fmt.Errorf("visit %d returned %d %q: %v", want, res.Status, res.Body, res.Cause)
+			}
+		}
+		ctx := client.Context()
+		if active, err := feature.Active(ctx, newCheckout); !active || err != nil {
+			return fmt.Errorf("the feature is active %v: %v", active, err)
+		}
+		if err := feature.ForEveryone().Deactivate(ctx, newCheckout); err != nil {
+			return err
+		}
+		if res := client.Command("feature:purge"); res.Err != nil {
+			return res.Err
+		}
+
+		return nil
+	}
+	if err := run(sessionAndFeaturePermissions); err != nil {
+		t.Errorf("the stores failed with the documented permissions: %v", err)
+	}
+	for _, bucket := range []string{"LARAVEL_SESSIONS", "LARAVEL_FEATURES"} {
+		missing := "$JS.API.STREAM.MSG.GET.KV_" + bucket
+		publish := slices.DeleteFunc(slices.Clone(sessionAndFeaturePermissions), func(p string) bool { return p == missing })
+		if err := run(publish); err == nil {
+			t.Errorf("the stores worked without %s, so the test doesn't check permissions", missing)
+		}
+	}
+}
+
+func TestBucketRejectsStreamsThatDropOrRedirectKeys(t *testing.T) {
+	ctx := t.Context()
+	url := runServer(t).ClientURL()
+	js, err := jetstream.New(mustConnect(t, url))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cfg := range []jetstream.StreamConfig{
+		{Retention: jetstream.InterestPolicy},
+		{SubjectTransform: &jetstream.SubjectTransformConfig{Source: "$KV.TEST_CACHE.>", Destination: "other.>"}},
+	} {
+		cfg.Name = "KV_TEST_CACHE"
+		cfg.Subjects = []string{"$KV.TEST_CACHE.>"}
+		if _, err := js.CreateStream(ctx, cfg); err != nil {
+			t.Fatal(err)
+		}
+		if err := cacheStoreOn(t, url, 1).Put(ctx, "k", []byte("v"), 0); err == nil {
+			t.Errorf("accepted retention %v and transform %v", cfg.Retention, cfg.SubjectTransform)
+		}
+		if err := js.DeleteStream(ctx, cfg.Name); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestBucketRefusesWritesToAReplacementStream(t *testing.T) {
+	ctx := t.Context()
+	s := featureStores(t, 1)[0]
+	js, _, err := s.ready(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := js.DeleteStream(ctx, "KV_"+s.name); err != nil {
+		t.Fatal(err)
+	}
+	stream, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "OTHER", Subjects: []string{s.key(">")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Set(ctx, "beta", "user", []byte("true")); err == nil {
+		t.Fatal("write to replacement stream succeeded")
+	}
+	info, err := stream.Info(ctx)
+	if err != nil || info.State.Msgs != 0 {
+		t.Fatalf("expected an empty replacement stream, got %v, %v", info, err)
+	}
+	if err := js.DeleteStream(ctx, "OTHER"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Set(ctx, "beta", "user", []byte("true")); err != nil {
+		t.Fatalf("write after removing replacement stream: %v", err)
+	}
+}
+
+func TestBucketSetupLeavesUnrelatedStreamsAlone(t *testing.T) {
+	ctx := t.Context()
+	url := runServer(t).ClientURL()
+	js, err := jetstream.New(mustConnect(t, url))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "KV_TEST_CACHE", Subjects: []string{"events.>"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		if _, err := js.Publish(ctx, "events.order", []byte("paid")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := cacheStoreOn(t, url, 1).Get(ctx, "k"); err == nil {
+		t.Error("the store accepted an unrelated stream")
+	}
+	info, err := stream.Info(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.State.Msgs != 3 || !slices.Equal(info.Config.Subjects, []string{"events.>"}) {
+		t.Errorf("bucket setup left %d messages on %v, want 3 on events.>", info.State.Msgs, info.Config.Subjects)
+	}
+}
+
+// feature:purge with no names would read the keys of a shared bucket as
+// features, and purge cached values and locks.
+func TestStoresRefuseToShareABucket(t *testing.T) {
+	start := func(env map[string]string, configure ...func(*Config)) error {
+		_, err := laravel.New(laravel.Options{Config: laraveltest.Config(), Env: config.NewEnv(env), Packages: []laravel.Package{Install(configure...)}})
+		return err
+	}
+	if err := start(map[string]string{}); err != nil {
+		t.Fatalf("laravel.New with the default buckets returned %v", err)
+	}
+	err := start(map[string]string{"NATS_FEATURE_BUCKET": "LARAVEL_QUEUES_LEASES"}, func(cfg *Config) {
+		cfg.Driver.Stream = ""
+	})
+	if err == nil || !strings.Contains(err.Error(), "its own bucket") {
+		t.Errorf("clearing the stream name returned %v, want a conflict with the default lease bucket", err)
+	}
+	for _, env := range []map[string]string{
+		{"NATS_FEATURE_BUCKET": "LARAVEL_CACHE"},
+		{"NATS_SESSION_BUCKET": "SHARED", "NATS_CACHE_BUCKET": "SHARED"},
+		{"NATS_CACHE_BUCKET": "LARAVEL_QUEUES_LEASES"},
+		{"NATS_QUEUE_STREAM": "KV_LARAVEL_SESSIONS"},
+		{"NATS_EVENTS_STREAM": "KV_LARAVEL_FEATURES", "NATS_EVENTS_SUBJECTS": "events.>"},
+		{"NATS_EVENTS_STREAM": "KV_LARAVEL_QUEUES_LEASES", "NATS_EVENTS_SUBJECTS": "events.>"},
+	} {
+		if err := start(env); err == nil || !strings.Contains(err.Error(), "its own bucket") {
+			t.Errorf("laravel.New with %v returned %v, want an error about a shared bucket", env, err)
+		}
+	}
+}
