@@ -617,13 +617,11 @@ type job struct {
 	// rev is the lease record's revision that this delivery last wrote
 	// while holding the job.
 	rev uint64
-	// ended is deleted when a Delete wrote the lease record but its ack
-	// failed, such as when the server was lost. A retried Delete then sends
-	// only the ack again. A later delivery of the job finds the record
-	// deleted and acks the job too, so the ack can't take a job that another
-	// worker holds. A Release isn't retried this way, because its NAK
-	// delivers the job again at once.
-	ended state
+	// deleting is true when a Delete failed after it may have written the
+	// lease record, such as when the server was lost before it answered the
+	// update or the ack. The record then conflicts with this delivery's own
+	// write, so a retried Delete reads it to tell the two apart.
+	deleting bool
 	// until is when the server's lease runs out at the earliest, measured
 	// from before the request that started it.
 	until time.Time
@@ -675,31 +673,51 @@ func (j *job) Release(ctx context.Context, delay time.Duration) (bool, error) {
 // answer a read with an older value. Any later write, such as another
 // delivery's claim or Clear, makes the update conflict.
 func (j *job) settle(ctx context.Context, next state, ack string) (bool, error) {
-	switch j.ended {
-	case next:
-		j.ended = 0
-	case 0:
-		rev, err := j.b.leases.Update(ctx, j.key, lease{state: next, attempts: j.attempts}.encode(), j.rev)
-		if conflict(err) {
-			return false, nil
-		}
-		if err != nil {
+	rev, err := j.b.leases.Update(ctx, j.key, lease{state: next, attempts: j.attempts}.encode(), j.rev)
+	switch {
+	case conflict(err) && next == deleted && j.deleting:
+		if ok, err := j.deletedHere(ctx); !ok || err != nil {
 			return false, err
 		}
-		// Only a renewal keeps the job, so a Delete or Release ends this
-		// handle's hold on it.
-		if next == held {
-			j.rev = rev
-		}
-	default:
+	case conflict(err):
 		return false, nil
+	case err != nil:
+		if next == deleted {
+			j.deleting = true
+		}
+		return false, err
+	}
+	// Only a renewal keeps the job, so a Delete or Release ends this
+	// handle's hold on it.
+	if next == held {
+		j.rev = rev
 	}
 	ok, err := j.request(ctx, ack)
-	if err != nil && next == deleted {
-		j.ended = next
+	if next == deleted {
+		j.deleting = err != nil
 	}
 
 	return ok, err
+}
+
+// deletedHere reports whether the lease record is the deleted record that
+// this delivery wrote. No other delivery writes this delivery's attempts,
+// and a later delivery that finds the record deleted acks the job without
+// a write, so the ack can't take a job that another worker holds. A replica
+// that answers with the revision this delivery last held, or an older one,
+// is behind the update that conflicted.
+func (j *job) deletedHere(ctx context.Context) (bool, error) {
+	entry, err := j.b.leases.Get(ctx, j.key)
+	switch {
+	case errors.Is(err, jetstream.ErrKeyNotFound):
+		return false, nil
+	case err != nil:
+		return false, err
+	case entry.Revision() <= j.rev:
+		return false, fmt.Errorf("laravelnats: a replica answered with an older lease of %s", j.key)
+	}
+
+	return decode(entry.Value()) == lease{state: deleted, attempts: j.attempts}, nil
 }
 
 // request sends ack on the delivery's reply subject and waits for the
