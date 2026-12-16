@@ -1,0 +1,38 @@
+# Queues
+
+Set `QUEUE_CONNECTION=nats` and run `go run . queue:work`. Your jobs use Laravel’s usual queue API. Try [immediate and delayed jobs](../examples/basic), [deduplication](../examples/dedupe) or [workflows and scheduled jobs](../examples/workflow).
+
+## Durability
+
+Jobs are delivered at least once, as with the `database` driver: a job whose worker dies or stops renewing its lease runs again. For production, review the [cluster configuration](production.md#clusters) and these storage settings.
+
+- **Run three replicas in production** with `NATS_QUEUE_REPLICAS=3`. By default nats-server writes to disk every 2 minutes, rather than on each write as Postgres does. On a single-replica server, a power cut or kernel crash can lose jobs that `Dispatch` already returned for. With three replicas, a loss needs a majority of the servers to fail at once. The server's `sync_interval` setting trades throughput for durability if you need it on a single node.
+- **Leave stream limits off.** Message schedules rule out the discard-new policy, so a `max_msgs`, `max_bytes`, or `max_age` on the stream would silently delete the oldest jobs. The driver sets no limits, and resets them when it starts. Bound the account's JetStream storage instead: a full account then refuses new jobs with an error, rather than dropping old ones.
+- **Keep payloads under the server's `max_payload`**, 1 MB by default. A larger job fails at `Dispatch` with an error.
+
+The driver never lowers the replicas of an existing stream or bucket, so a deploy without `NATS_QUEUE_REPLICAS` doesn't undo a change an operator made.
+
+### Failure cases
+
+- If `Push` times out waiting for the server, the job may still be stored, so dispatching it again can queue it twice. The `database` driver has the same ambiguity when a commit's connection drops.
+- A job can lose an attempt without running if the lease bucket fails just after the job is fetched. With the default of one try, the worker then moves the job to `failed_jobs`, where `queue:retry` can run it again. A worker that stops during `Reserve` doesn't lose an attempt.
+- If storage fills when a delayed job comes due, the server keeps the job but doesn't try to queue it again until its stream changes leader or the server restarts.
+- If a job's `Delete` fails after the worker ran it, and no worker reserves the queue for the next 5 minutes, the job runs again.
+
+## Limits
+
+- Delays use the NATS server's clock, so `client.Travel` in tests doesn't bring a delayed job forward.
+- `Sizes` reports approximate counts. JetStream keeps released jobs and jobs with expired leases in `Reserved` while they await redelivery, even after an immediate release or once a retry delay ends. `OldestPending` excludes these jobs. If you autoscale workers, don't rely on `Pending` alone to scale to zero. A worker may still be able to take a job.
+- A schedule fires at the earliest 250 ms after it comes due.
+
+## How it maps to JetStream
+
+- One work-queue stream holds every queue. Queue `q` publishes jobs to `<prefix>.q.jobs`. A durable pull consumer named `q` reads them, with `AckWait` set to `queue.Lease`.
+- `Reserve` fetches from each queue in the order given, so the first queue with a job wins.
+- `Delete` sends `+ACK` and `Release` sends `-NAK` with a delay. `Renew` sends `+WPI`. `Attempts` is the server's delivery count.
+- A delayed `Push` publishes a message schedule (`Nats-Schedule: @at …`). The server publishes it to the queue when it comes due. The job is never delivered early, and its first run is attempt 1.
+- A job dispatched with `queue.DeduplicationID(id)` is published with `Nats-Msg-Id: <prefix>.q.jobs id`, so each queue has its own IDs. The stream drops a job whose ID it stored in the last 5 minutes, the same window as SQS. This holds for delayed jobs too, and the server removes the ID when a delayed job comes due, so the due job isn't dropped.
+- A key-value bucket records which delivery holds each job. The server accepts an ack from any delivery of a message, including a stale one. The bucket lets a lapsed worker's `Renew`, `Delete`, and `Release` return false.
+- `Clear` purges the queue's job and schedule subjects and returns the purged count.
+
+[Back to laravel-nats](../README.md)
