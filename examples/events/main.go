@@ -12,10 +12,16 @@
 //	go run . nats:listen
 //	uv run service.py
 //
-// Then place an order and ask for a shipping quote:
+// Then place an order, change the price again, and ask for a shipping
+// quote:
 //
 //	curl 'localhost:8000/order?id=42'
+//	curl 'localhost:8000/price?sku=mug&cents=1200'
 //	curl 'localhost:8000/quote?items=3'
+//
+// Stop nats:listen and place another order. The app misses the service's
+// core reply, but nats:listen handles the stored payment when it starts
+// again.
 package main
 
 import (

@@ -47,11 +47,14 @@ jobs:
           go-version-file: go.mod
       - run: go vet ./...
       - run: go test -race -count=1 -timeout 10m ./...
-      - run: go vet ./...
-        working-directory: examples/basic
-      - run: go vet ./...
-        working-directory: examples/dedupe
-      - run: go vet ./...
-        working-directory: examples/events
-      - run: go vet ./...
-        working-directory: examples/cache
+      - name: Vet the examples
+        run: |
+          failed=()
+          for dir in examples/*/; do
+            echo "go vet in $dir"
+            (cd "$dir" && go vet ./...) || failed+=("$dir")
+          done
+          if (( ${#failed[@]} )); then
+            echo "::error::go vet failed in ${failed[*]}"
+            exit 1
+          fi

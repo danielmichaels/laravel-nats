@@ -1,2 +1,3 @@
 .amp/portals/*
 /examples/*/storage/
+/examples/*/*.sqlite*
