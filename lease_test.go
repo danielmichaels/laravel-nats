@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 	"go.laravel.com/queue"
 )
 
@@ -70,6 +72,55 @@ func TestALapsedReservationLosesTheJobToTheNextWorker(t *testing.T) {
 	time.Sleep(2 * shortLease)
 	if job := reserve(t, d, "q"); job != nil {
 		t.Errorf("Reserve returned attempt %d after Delete, want nil", job.Attempts())
+	}
+}
+
+// lostReply writes the update but reports an error, as when the server is
+// lost before it answers.
+type lostReply struct{ jetstream.KeyValue }
+
+func (l lostReply) Update(ctx context.Context, key string, value []byte, rev uint64) (uint64, error) {
+	if _, err := l.KeyValue.Update(ctx, key, value, rev); err != nil {
+		return 0, err
+	}
+
+	return 0, nats.ErrTimeout
+}
+
+func TestRetryingADeleteThatLostItsReplyDeletesTheJob(t *testing.T) {
+	for name, lose := range map[string]func(j *job) (restore func()){
+		"update": func(j *job) func() {
+			leases := j.b.leases
+			j.b.leases = lostReply{leases}
+			return func() { j.b.leases = leases }
+		},
+		"ack": func(j *job) func() {
+			reply := j.reply
+			j.reply = "nobody.listens"
+			return func() { j.reply = reply }
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := testDriver(t, shortLease, Options{})
+			push(t, d, "q", "job", 0)
+
+			j := reserve(t, d, "q").(*job)
+			restore := lose(j)
+			if _, err := j.Delete(t.Context()); err == nil {
+				t.Fatal("Delete that lost its reply returned no error")
+			}
+			restore()
+			if ok, err := j.Delete(t.Context()); !ok || err != nil {
+				t.Errorf("the retried Delete returned %t, %v, want true", ok, err)
+			}
+			if ok, err := j.Release(t.Context(), 0); ok || err != nil {
+				t.Errorf("Release after Delete returned %t, %v, want false", ok, err)
+			}
+			time.Sleep(2 * shortLease)
+			if job := reserve(t, d, "q"); job != nil {
+				t.Errorf("Reserve returned attempt %d after Delete, want nil", job.Attempts())
+			}
+		})
 	}
 }
 
