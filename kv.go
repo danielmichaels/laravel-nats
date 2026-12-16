@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 )
@@ -62,12 +63,8 @@ func (b *bucket) ready(ctx context.Context) (jetstream.JetStream, jetstream.Stre
 	}
 	name := "KV_" + b.name
 	subjects := []string{"$KV." + b.name + ".>"}
-	// An existing bucket keeps the limits an operator gave it. The store
-	// turns on per-message TTLs, raises the replicas, keeps one revision of
-	// each key, so a removed key's old value doesn't return when its purge
-	// marker expires, and turns off direct reads, so reads go to the
-	// stream's leader and a process reads a key that another process just
-	// wrote.
+	// History 1 prevents an expired value from exposing an older revision.
+	// Disable direct reads so the leader answers even just after a write.
 	stream, err := js.Stream(ctx, name)
 	switch {
 	case errors.Is(err, jetstream.ErrStreamNotFound):
@@ -83,9 +80,16 @@ func (b *bucket) ready(ctx context.Context) (jetstream.JetStream, jetstream.Stre
 		})
 	case err == nil:
 		cfg := stream.CachedInfo().Config
-		if !cfg.AllowMsgTTL || cfg.AllowDirect || cfg.MaxMsgsPerSubject != 1 || cfg.Replicas < b.replicas || !slices.Equal(cfg.Subjects, subjects) {
+		if !slices.Equal(cfg.Subjects, subjects) {
+			return nil, nil, fmt.Errorf("laravelnats: stream %s uses subjects %q, expected %q: choose another %s bucket", name, cfg.Subjects, subjects, b.kind)
+		}
+		if cfg.Retention != jetstream.LimitsPolicy || cfg.SubjectTransform != nil {
+			return nil, nil, fmt.Errorf("laravelnats: stream %s must use limits retention and no subject transform: choose another %s bucket", name, b.kind)
+		}
+		if !cfg.AllowRollup || !cfg.AllowMsgTTL || cfg.AllowDirect || cfg.MaxMsgsPerSubject != 1 || cfg.Replicas < b.replicas {
 			cfg.AllowMsgTTL, cfg.AllowDirect, cfg.MaxMsgsPerSubject = true, false, 1
-			cfg.Replicas, cfg.Subjects = max(cfg.Replicas, b.replicas), subjects
+			cfg.AllowRollup = true
+			cfg.Replicas = max(cfg.Replicas, b.replicas)
 			stream, err = js.UpdateStream(ctx, cfg)
 		}
 		if cfg.MaxAge > 0 {
@@ -104,7 +108,9 @@ func (b *bucket) ready(ctx context.Context) (jetstream.JetStream, jetstream.Stre
 // gone returns err, and sets the bucket up again on the next call when err
 // says the bucket no longer exists, such as after someone deleted it.
 func (b *bucket) gone(err error) error {
-	if errors.Is(err, jetstream.ErrStreamNotFound) || errors.Is(err, jetstream.ErrNoStreamResponse) {
+	apiErr, ok := errors.AsType[*jetstream.APIError](err)
+	if errors.Is(err, jetstream.ErrStreamNotFound) || errors.Is(err, jetstream.ErrNoStreamResponse) ||
+		(ok && apiErr.ErrorCode == jetstream.ErrorCode(server.JSStreamNotMatchErr)) {
 		b.mu.Lock()
 		b.js, b.stream = nil, nil
 		b.mu.Unlock()
@@ -156,7 +162,7 @@ func (b *bucket) publish(ctx context.Context, msg *nats.Msg, seq *uint64) error 
 	if err != nil {
 		return err
 	}
-	var opts []jetstream.PublishOpt
+	opts := []jetstream.PublishOpt{jetstream.WithExpectStream("KV_" + b.name)}
 	if seq != nil {
 		opts = append(opts, jetstream.WithExpectLastSequencePerSubject(*seq))
 	}
@@ -229,6 +235,7 @@ func message(subject string, value []byte, expires time.Time) *nats.Msg {
 func removal(subject string) *nats.Msg {
 	msg := nats.NewMsg(subject)
 	msg.Header.Set(operationHeader, "PURGE")
+	msg.Header.Set(jetstream.MsgRollup, jetstream.MsgRollupSubject)
 	msg.Header.Set(jetstream.MsgTTLHeader, "1")
 
 	return msg
