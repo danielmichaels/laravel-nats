@@ -19,7 +19,7 @@ import (
 	"go.laravel.com/web"
 )
 
-// sessionAndFeaturePermissions are the permissions that the README lists
+// sessionAndFeaturePermissions are the permissions that docs/production.md lists
 // for the session and feature stores.
 var sessionAndFeaturePermissions = []string{
 	"$KV.LARAVEL_SESSIONS.>", "$JS.API.STREAM.INFO.KV_LARAVEL_SESSIONS", "$JS.API.STREAM.CREATE.KV_LARAVEL_SESSIONS",

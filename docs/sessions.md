@@ -1,0 +1,31 @@
+# Sessions
+
+`SESSION_DRIVER=nats` keeps each session in the JetStream key-value bucket `LARAVEL_SESSIONS`. Every server that reaches the same NATS servers reads the same sessions, so a load balancer needs no sticky sessions, and the sessions need no database table or Redis.
+
+The store uses the same connection as the queue and the cache, and connects on the first request that uses a session. With no `NATS_URL`, it uses the shared embedded server.
+
+In production, set `SESSION_ENCRYPT=true` and use TLS. Encryption protects the payload, but the session ID remains in the subject. A client that can write to the bucket can still delete sessions or replay a saved payload.
+
+Use dedicated credentials and grant only the [permissions](production.md#permissions) the app needs. Give each app and environment separate buckets. Use separate NATS accounts for services that must not see each other's data. A client that can subscribe to `_INBOX.>` in the same account can also see other clients' replies, including session reads.
+
+[examples/sessions](../examples/sessions) shares a session and a feature flag between two servers.
+
+## How sessions map to KV
+
+The bucket `LARAVEL_SESSIONS` is the stream `KV_LARAVEL_SESSIONS`. Each session is one key, its session ID, and its value is the payload that Laravel encodes, and encrypts when `SESSION_ENCRYPT=true`.
+
+- Each write keeps the session for `SESSION_LIFETIME`, with a `Laravel-Expires` header and a `Nats-TTL`, as the cache does. A session that is idle for longer expires, and the server removes it, so no garbage collection is needed.
+- When a request saves a session that it read at its start, the store writes only if the session still exists. It writes with `Nats-Expected-Last-Subject-Sequence`, so a request that overlaps a logout doesn't bring the session back.
+- Logout uses a subject rollup to discard all revisions of the session, even if someone raised the history after startup. The server removes the purge marker after a second.
+- The store sets up the bucket as the [cache](cache.md#how-it-maps-to-kv) does.
+
+## Limits of sessions
+
+- **A password change leaves the other sessions in the bucket.** Laravel logs them out, because their password fingerprint no longer matches, but the store can't find a user's sessions, so their data stays until their lifetime ends. The `database` driver deletes them at once.
+- **Expiry depends on each host's clock**, and **`client.Travel` doesn't move it**, as with the cache.
+- **A session holds at most the server's `max_payload`**, 1 MB by default.
+- **Purging or deleting the bucket logs out every user.** After a delete, the next request in each process fails, and the request after it creates the bucket again.
+- **A max age on the bucket ends sessions early** when it is shorter than `SESSION_LIFETIME`. The store logs a warning when it starts. Leave it unset.
+- **One replica can lose recent writes**, as the queue can. Set `NATS_QUEUE_REPLICAS=3` in production.
+
+[Back to laravel-nats](../README.md)
