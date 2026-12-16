@@ -20,7 +20,7 @@ type quote struct {
 func TestARequestGetsTheReplyOrTheServiceError(t *testing.T) {
 	s := runServer(t)
 	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests)
-	listen(t, s, client, Reply("pricing.quote", func(_ context.Context, req quoteRequest) (quote, error) {
+	price := func(_ context.Context, req quoteRequest) (quote, error) {
 		if req.Items < 0 {
 			return quote{}, errors.New("no price for negative items")
 		}
@@ -28,13 +28,19 @@ func TestARequestGetsTheReplyOrTheServiceError(t *testing.T) {
 			return quote{}, Reject(errors.New("at most 100 items"))
 		}
 		return quote{Cents: req.Items * 125}, nil
-	}))
+	}
+	listen(t, s, client, Reply("pricing.quote", price), Reply("pricing.strict", price).Strict())
 	ctx := client.Context()
+	extra := map[string]any{"items": 3, "currency": "AUD"}
 
-	if got, err := Request[quote](ctx, "pricing.quote", quoteRequest{Items: 3}); err != nil || got.Cents != 375 {
+	if got, err := Request[quote](ctx, "pricing.quote", extra); err != nil || got.Cents != 375 {
 		t.Errorf("Request returned %+v, %v, want 375 cents", got, err)
 	}
-	_, err := Request[quote](ctx, "pricing.quote", quoteRequest{Items: -1})
+	_, err := Request[quote](ctx, "pricing.strict", extra)
+	if se, ok := errors.AsType[*ServiceError](err); !ok || se.Code != "400" {
+		t.Errorf("Request returned %v, want code 400 from a strict reply for a request with an unknown field", err)
+	}
+	_, err = Request[quote](ctx, "pricing.quote", quoteRequest{Items: -1})
 	if se, ok := errors.AsType[*ServiceError](err); !ok || se.Code != "500" || se.Description != "no price for negative items" {
 		t.Errorf("Request returned %v, want the handler's error with code 500", err)
 	}

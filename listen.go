@@ -33,9 +33,10 @@ type Subscription struct {
 	queue       string
 	fanout      bool
 	concurrency int
-	handle      func(ctx context.Context, data []byte) error
+	strict      bool
+	handle      func(ctx context.Context, data []byte, strict bool) error
 	// reply answers a request, for a subscription made with Reply.
-	reply func(ctx context.Context, data []byte) ([]byte, error)
+	reply func(ctx context.Context, data []byte, strict bool) ([]byte, error)
 	// loops reports whether the event that the subscription dispatches
 	// publishes to its own subject.
 	loops bool
@@ -91,9 +92,9 @@ func Subscribe[T any](subject string, handle func(ctx context.Context, msg T) er
 	return Subscription{
 		subject:     subject,
 		concurrency: 1,
-		handle: func(ctx context.Context, data []byte) error {
+		handle: func(ctx context.Context, data []byte, strict bool) error {
 			var msg T
-			if err := json.Unmarshal(data, &msg); err != nil {
+			if err := json.Unmarshal(data, &msg, json.RejectUnknownMembers(strict)); err != nil {
 				return permanent{fmt.Errorf("decode it into %T: %w", msg, err)}
 			}
 			return handle(ctx, msg)
@@ -208,6 +209,16 @@ func (s Subscription) ReplayFrom(t time.Time) Subscription {
 // different groups, so each gets every message.
 func (s Subscription) Queue(name string) Subscription {
 	s.queue = name
+
+	return s
+}
+
+// Strict returns a copy of s that rejects a message with a field that the
+// message type doesn't have, such as a field that the sender renamed or
+// added. The subscription handles a rejected message as a message that
+// doesn't decode. A missing field still decodes as zero.
+func (s Subscription) Strict() Subscription {
+	s.strict = true
 
 	return s
 }
@@ -651,7 +662,7 @@ func settle(ctx context.Context, s Subscription, msg jetstream.Msg, release func
 // handle runs s's handler for data, and returns a panic as an error so
 // one message can't stop the process.
 func handle(ctx context.Context, s Subscription, data []byte) error {
-	return recovered(func() error { return s.handle(ctx, data) })
+	return recovered(func() error { return s.handle(ctx, data, s.strict) })
 }
 
 // recovered runs run and returns a panic as an error.

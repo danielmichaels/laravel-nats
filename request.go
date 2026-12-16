@@ -80,9 +80,9 @@ func Reply[Req, Resp any](subject string, handle func(ctx context.Context, req R
 	return Subscription{
 		subject:     subject,
 		concurrency: 1,
-		reply: func(ctx context.Context, data []byte) ([]byte, error) {
+		reply: func(ctx context.Context, data []byte, strict bool) ([]byte, error) {
 			var req Req
-			if err := json.Unmarshal(data, &req); err != nil {
+			if err := json.Unmarshal(data, &req, json.RejectUnknownMembers(strict)); err != nil {
 				return nil, permanent{fmt.Errorf("decode the request into %T: %w", req, err)}
 			}
 			resp, err := handle(ctx, req)
@@ -98,7 +98,7 @@ func Reply[Req, Resp any](subject string, handle func(ctx context.Context, req R
 func respond(ctx context.Context, s Subscription, msg *nats.Msg) {
 	var data []byte
 	err := recovered(func() (err error) {
-		data, err = s.reply(ctx, msg.Data)
+		data, err = s.reply(ctx, msg.Data, s.strict)
 		return err
 	})
 	if msg.Reply == "" {

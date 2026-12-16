@@ -18,6 +18,7 @@ Use Core NATS for live updates that can be missed. Use JetStream when subscriber
 | Share work across processes with retries after downtime | `Subscribe(...).Durable("name")` or `Event[T](...).Durable("name")` | Yes |
 | Update state that every process keeps, without losing messages during a network break | `Subscribe(...).Durable("name").Fanout()` | Yes |
 | Handle messages the stream stored before the subscription existed | `.Durable("name").ReplayAll()` or `.ReplayFrom(t)` | Yes |
+| Reject messages with fields that the handler's type doesn't have | `Subscribe(...).Strict()`, `Event[T](...).Strict()`, or `Reply(...).Strict()` | No |
 | Ask another service and wait for the answer | `Request[T]` | No |
 | Answer requests from other services | `Reply` | No |
 
@@ -96,6 +97,17 @@ Run as many `nats:listen` processes as you need. Each subscription joins a queue
 laravelnats.Subscribe("orders.created", SendReceipt),
 laravelnats.Subscribe("orders.created", RecordAudit).Queue("audit"),
 ```
+
+### Strict decoding
+
+By default, a subscription ignores unknown fields and decodes missing fields as zero. So when another service renames a field, the handler gets a zero value and no error. Add `Strict()` to a subscription to reject a message with a field that the handler's type doesn't have:
+
+```go
+laravelnats.Event[events.PaymentReceived]("payments.received").Durable("payments").Strict(),
+laravelnats.Reply("pricing.quote", Quote).Strict(),
+```
+
+The subscription handles a rejected message as a message that doesn't decode. A core subscription reports it and drops it. A durable subscription reports it and drops it at once, without retries. A reply answers it with code `400` in `Nats-Service-Error`. `Strict` doesn't reject missing fields. They still decode as zero.
 
 ### Delivery and concurrency
 
@@ -187,11 +199,22 @@ laravelnats.Reply("pricing.quote", func(ctx context.Context, req PriceRequest) (
 }),
 ```
 
-The app's `nats:listen` processes share the requests. When the handler returns an error or panics, the caller gets it in `Nats-Service-Error` with code `500`, and the error is reported. A request that doesn't decode gets code `400`. To tell the caller that the request is bad, return the error through `laravelnats.Reject`. The caller then gets code `400`, and the error isn't reported. A reply can use `Queue` and `Concurrency`, but not `Fanout` or `Durable`, because each request needs exactly one answer.
+The app's `nats:listen` processes share the requests. When the handler returns an error or panics, the caller gets it in `Nats-Service-Error` with code `500`, and the error is reported. A request that doesn't decode gets code `400`. To tell the caller that the request is bad, return the error through `laravelnats.Reject`. The caller then gets code `400`, and the error isn't reported. A reply can use `Queue`, `Concurrency`, and `Strict`, but not `Fanout` or `Durable`, because each request needs exactly one answer.
+
+`Request` has no strict option, because the caller decodes the reply. To reject unknown fields in a reply, request a `jsontext.Value` and decode it with `json.RejectUnknownMembers(true)`:
+
+```go
+raw, err := laravelnats.Request[jsontext.Value](ctx, "shipping.quote", map[string]int{"items": 3})
+if err != nil {
+	return err
+}
+var quote ShippingQuote
+err = json.Unmarshal(raw, &quote, json.RejectUnknownMembers(true))
+```
 
 ## Payloads and framework limits
 
-- **Messages are JSON.** The handler's type sets what decodes: unknown fields are ignored, missing fields are zero, and a message that doesn't decode is reported and dropped.
+- **Messages are JSON.** The handler's type sets what decodes: unknown fields are ignored unless the subscription uses [`Strict`](#strict-decoding), missing fields are zero, and a message that doesn't decode is reported and dropped.
 - **A message holds at most the server's `max_payload`, 1 MB by default.** A larger publish fails. Put large data, such as images, somewhere else and send a reference.
 - **NATS can't be a broadcasting connection.** Laravel for Go v0.3.0 accepts only `reverb`, `log`, and `discard` for WebSockets.
 
