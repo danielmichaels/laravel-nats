@@ -3,7 +3,7 @@ module github.com/danielmichaels/laravel-nats/examples/basic
 go 1.27.5
 
 require (
-	github.com/danielmichaels/laravel-nats v0.2.0
+	github.com/danielmichaels/laravel-nats v0.3.0
 	go.laravel.com v0.3.0
 )
 
