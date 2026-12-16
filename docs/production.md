@@ -15,7 +15,7 @@ Without `NATS_URL`, each host runs its own embedded server. Check the queue conn
 INFO the nats queue connection is ready server=nats://nats-1:4222 stream=LARAVEL_QUEUES replicas=3
 ```
 
-Review [queue durability](queues.md#durability), [cache limits](cache.md#limits-of-the-cache) and [event retention](messaging.md#streams-and-retention) before setting storage limits.
+Review [queue durability](queues.md#durability), [cache limits](cache.md#limits-of-the-cache), [session limits](sessions.md#limits-of-sessions), [feature flag limits](feature-flags.md#limits-of-feature-flags) and [event retention](messaging.md#streams-and-retention) before setting storage limits.
 
 ## Authentication
 
@@ -32,7 +32,7 @@ For mutual TLS, set `NATS_TLS_CERT` and `NATS_TLS_KEY` together. `NATS_TLS_CA` s
 
 ## Permissions
 
-Grant only the permissions for the features each process uses. They assume the default stream `LARAVEL_QUEUES`, subject `laravel.queues`, and cache bucket `LARAVEL_CACHE`. If you change one, replace it in each line.
+Grant only the permissions for the features each process uses. These examples assume the default stream `LARAVEL_QUEUES`, subject `laravel.queues`, and buckets `LARAVEL_CACHE`, `LARAVEL_SESSIONS`, and `LARAVEL_FEATURES`. If you change one, replace it in each line.
 
 | Permission | Why |
 | --- | --- |
@@ -42,6 +42,8 @@ Grant only the permissions for the features each process uses. They assume the d
 | Publish `$JS.API.INFO`, `$JS.API.STREAM.*.LARAVEL_QUEUES`, `$JS.API.STREAM.*.KV_LARAVEL_QUEUES_LEASES`, `$JS.API.STREAM.MSG.GET.LARAVEL_QUEUES` | Set up the stream and bucket, clear queues, and read sizes |
 | Publish `$JS.API.CONSUMER.*.LARAVEL_QUEUES.>`, `$JS.API.CONSUMER.MSG.NEXT.LARAVEL_QUEUES.*` | Create consumers and reserve jobs |
 | Publish `$KV.LARAVEL_CACHE.>`, `$JS.API.STREAM.*.KV_LARAVEL_CACHE`, `$JS.API.STREAM.MSG.GET.KV_LARAVEL_CACHE` | Set up, write, read, and flush the cache. Only needed when the app uses the `nats` cache store |
+| Publish `$KV.LARAVEL_SESSIONS.>`, `$JS.API.STREAM.INFO.KV_LARAVEL_SESSIONS`, `$JS.API.STREAM.CREATE.KV_LARAVEL_SESSIONS`, `$JS.API.STREAM.UPDATE.KV_LARAVEL_SESSIONS`, `$JS.API.STREAM.MSG.GET.KV_LARAVEL_SESSIONS` | Set up, write, and read sessions. Logout needs no stream purge permission |
+| Publish `$KV.LARAVEL_FEATURES.>`, `$JS.API.STREAM.INFO.KV_LARAVEL_FEATURES`, `$JS.API.STREAM.CREATE.KV_LARAVEL_FEATURES`, `$JS.API.STREAM.UPDATE.KV_LARAVEL_FEATURES`, `$JS.API.STREAM.MSG.GET.KV_LARAVEL_FEATURES`, `$JS.API.STREAM.PURGE.KV_LARAVEL_FEATURES` | Set up, write, read, list, and purge feature values |
 | Subscribe `_INBOX.>` | Receive replies |
 | Subscribe `laravel.queues.*.jobs` | Wake up on new jobs. Only needed with `NATS_QUEUE_BLOCK_FOR` |
 | Publish the subjects of your events, such as `orders.>` | Publish events. Only needed when you publish |
@@ -52,9 +54,9 @@ Grant only the permissions for the features each process uses. They assume the d
 | Publish `$JS.API.STREAM.*.LARAVEL_EVENTS` | Set up the events stream. Only needed with `NATS_EVENTS_SUBJECTS` |
 | Publish `$JS.API.CONSUMER.*.<stream>.>`, `$JS.API.CONSUMER.MSG.NEXT.<stream>.*`, `$JS.ACK.<stream>.>` | Create, read, acknowledge, and delete the consumers of durable subscriptions, such as `$JS.API.CONSUMER.*.LARAVEL_EVENTS.>`. The create subject ends with the filter subject, and a fanout consumer's name ends with a random ID, so name the stream, not the consumer. Only needed with `Durable` |
 
-**Anyone who can publish to `laravel.queues.>` can queue a job that your workers run**, so grant it only to your application. Likewise, **anyone who can publish to `$KV.LARAVEL_CACHE.>` can take or release your locks** and change cached values.
+**Anyone who can publish to `laravel.queues.>` can queue a job that your workers run**, so grant it only to your application. Likewise, **anyone who can publish to `$KV.LARAVEL_CACHE.>` can take or release your locks** and change cached values. **Anyone who can read `KV_LARAVEL_SESSIONS` can read your sessions' data** unless `SESSION_ENCRYPT=true`, and anyone who can publish to `$KV.LARAVEL_SESSIONS.>` can change it or log users out.
 
-These examples cover the queue and cache. Add the relevant messaging permissions from the table when needed.
+The examples below cover the queue, cache, sessions and feature flags. Remove the lines for stores you don't use, and add the relevant messaging permissions from the table when needed.
 
 ### Server configuration
 
@@ -80,6 +82,17 @@ authorization {
             "$KV.LARAVEL_CACHE.>"
             "$JS.API.STREAM.*.KV_LARAVEL_CACHE"
             "$JS.API.STREAM.MSG.GET.KV_LARAVEL_CACHE"
+            "$KV.LARAVEL_SESSIONS.>"
+            "$JS.API.STREAM.INFO.KV_LARAVEL_SESSIONS"
+            "$JS.API.STREAM.CREATE.KV_LARAVEL_SESSIONS"
+            "$JS.API.STREAM.UPDATE.KV_LARAVEL_SESSIONS"
+            "$JS.API.STREAM.MSG.GET.KV_LARAVEL_SESSIONS"
+            "$KV.LARAVEL_FEATURES.>"
+            "$JS.API.STREAM.INFO.KV_LARAVEL_FEATURES"
+            "$JS.API.STREAM.CREATE.KV_LARAVEL_FEATURES"
+            "$JS.API.STREAM.UPDATE.KV_LARAVEL_FEATURES"
+            "$JS.API.STREAM.MSG.GET.KV_LARAVEL_FEATURES"
+            "$JS.API.STREAM.PURGE.KV_LARAVEL_FEATURES"
           ]
         }
         subscribe: {
@@ -95,7 +108,7 @@ For a decentralized JWT user, with `nsc`:
 
 ```shell
 nsc edit user --name laravel \
-  --allow-pub 'laravel.queues.>,$JS.ACK.LARAVEL_QUEUES.>,$KV.LARAVEL_QUEUES_LEASES.>,$JS.API.DIRECT.GET.KV_LARAVEL_QUEUES_LEASES.>,$JS.API.INFO,$JS.API.STREAM.*.LARAVEL_QUEUES,$JS.API.STREAM.*.KV_LARAVEL_QUEUES_LEASES,$JS.API.STREAM.MSG.GET.LARAVEL_QUEUES,$JS.API.CONSUMER.*.LARAVEL_QUEUES.>,$JS.API.CONSUMER.MSG.NEXT.LARAVEL_QUEUES.*,$KV.LARAVEL_CACHE.>,$JS.API.STREAM.*.KV_LARAVEL_CACHE,$JS.API.STREAM.MSG.GET.KV_LARAVEL_CACHE' \
+  --allow-pub 'laravel.queues.>,$JS.ACK.LARAVEL_QUEUES.>,$KV.LARAVEL_QUEUES_LEASES.>,$JS.API.DIRECT.GET.KV_LARAVEL_QUEUES_LEASES.>,$JS.API.INFO,$JS.API.STREAM.*.LARAVEL_QUEUES,$JS.API.STREAM.*.KV_LARAVEL_QUEUES_LEASES,$JS.API.STREAM.MSG.GET.LARAVEL_QUEUES,$JS.API.CONSUMER.*.LARAVEL_QUEUES.>,$JS.API.CONSUMER.MSG.NEXT.LARAVEL_QUEUES.*,$KV.LARAVEL_CACHE.>,$JS.API.STREAM.*.KV_LARAVEL_CACHE,$JS.API.STREAM.MSG.GET.KV_LARAVEL_CACHE,$KV.LARAVEL_SESSIONS.>,$JS.API.STREAM.INFO.KV_LARAVEL_SESSIONS,$JS.API.STREAM.CREATE.KV_LARAVEL_SESSIONS,$JS.API.STREAM.UPDATE.KV_LARAVEL_SESSIONS,$JS.API.STREAM.MSG.GET.KV_LARAVEL_SESSIONS,$KV.LARAVEL_FEATURES.>,$JS.API.STREAM.INFO.KV_LARAVEL_FEATURES,$JS.API.STREAM.CREATE.KV_LARAVEL_FEATURES,$JS.API.STREAM.UPDATE.KV_LARAVEL_FEATURES,$JS.API.STREAM.MSG.GET.KV_LARAVEL_FEATURES,$JS.API.STREAM.PURGE.KV_LARAVEL_FEATURES' \
   --allow-sub '_INBOX.>,laravel.queues.*.jobs'
 ```
 

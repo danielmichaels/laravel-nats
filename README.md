@@ -1,6 +1,6 @@
 # laravel-nats
 
-Queues, caching and messaging for [Laravel for Go](https://go.laravel.com) using NATS and JetStream.
+Queues, caching, sessions, feature flags and messaging for [Laravel for Go](https://go.laravel.com) using NATS and JetStream.
 
 Run your first job with just Go. The app starts an embedded NATS server and shares it with your local workers. Set `NATS_URL` to connect to your own servers.
 
@@ -10,6 +10,8 @@ Run your first job with just Go. The app starts an embedded NATS server and shar
 
 - [Queues](docs/queues.md) support delayed jobs, deduplication and redelivery.
 - [Cache and locks](docs/cache.md) let servers share cached values, rate limits and scheduler locks.
+- [Sessions](docs/sessions.md) let any server handle a user's next request, without sticky sessions.
+- [Feature flags](docs/feature-flags.md) keep each user's stored value the same on every server.
 - [Messaging](docs/messaging.md) connects Laravel events and handlers to any NATS client using JSON. Subscribe to live updates, replay stored messages or request a reply.
 - [Transactional outbox](docs/outbox.md) saves outgoing messages in the same transaction as your database changes.
 
@@ -21,7 +23,7 @@ For Laravel for Go v0.3.0, choose the version that includes the features you nee
 # Released queue driver
 go get github.com/danielmichaels/laravel-nats@v0.2.0
 
-# Or use main for the queue driver plus unreleased cache, messaging and outbox support
+# Or use main for the queue driver plus unreleased cache, session, feature flag, messaging and outbox support
 go get github.com/danielmichaels/laravel-nats@main
 ```
 
@@ -56,6 +58,10 @@ Use a lock to keep two servers from generating the same report at once. Set the 
 ```go
 ran, err := cache.Lock("report", time.Minute).Run(ctx, generateReport)
 ```
+
+## Sessions and feature flags
+
+Set `SESSION_DRIVER=nats` and `FEATURE_STORE=nats` to [share sessions and feature flags across servers](examples/sessions). Either works without the other. In production, set `SESSION_ENCRYPT=true` so that NATS stores encrypted session data.
 
 ## Events and messaging
 
@@ -101,6 +107,7 @@ Each example has a recording and commands to run it. All need Go. The Python ser
 | [Deduplication](examples/dedupe) | Dispatch three times and run once | v0.2.0 |
 | [Workflow](examples/workflow) | Wait for a decision, sleep and run a scheduled job | v0.2.0 |
 | [Cache](examples/cache) | Share locks, rate limits and scheduled tasks across two servers | Local checkout |
+| [Sessions](examples/sessions) | Share a session and a feature flag across two servers | Local checkout |
 | [Events](examples/events) | Exchange events and requests with Python | Local checkout |
 | [Stream](examples/stream) | Replay stored messages and handle slow consumers | Local checkout |
 | [Outbox](examples/outbox) | Commit an order while NATS is offline | Local checkout |
@@ -123,6 +130,8 @@ Review [permissions](docs/production.md#permissions) before granting access. Any
 - [Configuration](docs/configuration.md) — environment variables, embedded server and direct NATS access
 - [Queues](docs/queues.md) — durability, scheduling, leases and queue sizes
 - [Cache and locks](docs/cache.md) — key storage, expiry and lock behaviour
+- [Sessions](docs/sessions.md) — encryption, expiry, logout and limits
+- [Feature flags](docs/feature-flags.md) — stored values, bulk changes and limits
 - [Messaging](docs/messaging.md) — choosing a pattern, subscriptions, replay and request/reply
 - [Transactional outbox](docs/outbox.md) — retries, delivery and database requirements
 - [Production](docs/production.md) — clusters, authentication, permissions and listener deployment

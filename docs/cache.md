@@ -28,10 +28,10 @@ nats kv get LARAVEL_CACHE 'v.laravel_cache_users=3Acount'
 - `Add`, `CompareAndSwap`, `Increment`, and every lock operation read the key, then write with `Nats-Expected-Last-Subject-Sequence` set to the sequence they read. If another process wrote the key in between, the server refuses the write, and the store reads again and retries.
 - `Increment` writes the new total with the key's old expiry.
 - A lock's value is its owner's token. `AcquireLock` writes it when the lock is free, expired, or already the owner's, which also extends the lock. `ReleaseLock` removes it only when the owner matches, or always for `ForceReleaseLock`.
-- `Forget` and a released lock write a purge marker, which the server removes after a second.
+- `Forget` and a released lock use a subject rollup. JetStream discards all previous revisions of that key when it stores the purge marker, then removes the marker after a second.
 - `Flush`, and so `cache:clear`, purges the `v.>` keys and keeps the locks, so it doesn't release the scheduler's locks.
 - Reads go to the stream's leader, so a process sees a lock or value that another process just wrote.
-- When the bucket already exists, such as one you made with `nats kv add`, the store keeps its limits, such as a size cap. It changes only what it needs: it turns on per-message TTLs, turns off direct reads, sets the history to 1, and raises the replicas to `NATS_QUEUE_REPLICAS`. It never lowers them. Setting the history to 1 discards the older revisions of each key, because an old revision would become a key's value again once a newer one expired or was removed.
+- An existing bucket must use limits retention and no subject transform. The store keeps limits such as a size cap. It enables rollups and per-message TTLs, disables direct reads, sets history to 1, and raises the replica count to at least `NATS_QUEUE_REPLICAS`. **History 1 discards older revisions.** Keep this setting so an expired value cannot expose an older revision.
 
 ## Limits of the cache
 

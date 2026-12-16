@@ -424,7 +424,7 @@ func mustConnect(t *testing.T, url string) *nats.Conn {
 	return nc
 }
 
-// cachePermissions are the permissions that the README lists for the cache.
+// cachePermissions are the permissions that docs/production.md lists for the cache.
 var cachePermissions = []string{
 	"$KV.LARAVEL_CACHE.>", "$JS.API.STREAM.*.KV_LARAVEL_CACHE", "$JS.API.STREAM.MSG.GET.KV_LARAVEL_CACHE",
 }
