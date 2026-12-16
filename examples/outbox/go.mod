@@ -3,7 +3,7 @@ module github.com/danielmichaels/laravel-nats/examples/outbox
 go 1.27.5
 
 require (
-	github.com/danielmichaels/laravel-nats v0.2.0
+	github.com/danielmichaels/laravel-nats v0.3.0
 	go.laravel.com v0.3.0
 )
 
@@ -57,5 +57,3 @@ require (
 	modernc.org/memory v1.12.1 // indirect
 	modernc.org/sqlite v1.62.0 // indirect
 )
-
-replace github.com/danielmichaels/laravel-nats => ../..

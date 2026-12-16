@@ -17,14 +17,10 @@ Run your first job with just Go. The app starts an embedded NATS server and shar
 
 ## Installation
 
-For Laravel for Go v0.3.0, choose the version that includes the features you need.
+laravel-nats v0.3.0 works with Laravel for Go v0.3.0 and includes every feature above.
 
 ```sh
-# Released queue driver
-go get github.com/danielmichaels/laravel-nats@v0.2.0
-
-# Or use main for the queue driver plus unreleased cache, session, feature flag, messaging and outbox support
-go get github.com/danielmichaels/laravel-nats@main
+go get github.com/danielmichaels/laravel-nats@v0.3.0
 ```
 
 Import `laravelnats "github.com/danielmichaels/laravel-nats"` in `bootstrap/app.go` and register the package in `laravel.Options`.
@@ -101,16 +97,16 @@ quote, err := laravelnats.Request[ShippingQuote](ctx, "shipping.quote", map[stri
 
 Each example has a recording and commands to run it. All need Go. The Python service also needs [uv](https://docs.astral.sh/uv/).
 
-| Example | What you'll see | Version |
-| --- | --- | --- |
-| [Basic](examples/basic) | Run a job now and another in five seconds | v0.2.0 |
-| [Deduplication](examples/dedupe) | Dispatch three times and run once | v0.2.0 |
-| [Workflow](examples/workflow) | Wait for a decision, sleep and run a scheduled job | v0.2.0 |
-| [Cache](examples/cache) | Share locks, rate limits and scheduled tasks across two servers | Local checkout |
-| [Sessions](examples/sessions) | Share a session and a feature flag across two servers | Local checkout |
-| [Events](examples/events) | Exchange events and requests with Python | Local checkout |
-| [Stream](examples/stream) | Replay stored messages and handle slow consumers | Local checkout |
-| [Outbox](examples/outbox) | Commit an order while NATS is offline | Local checkout |
+| Example | What you'll see |
+| --- | --- |
+| [Basic](examples/basic) | Run a job now and another in five seconds |
+| [Deduplication](examples/dedupe) | Dispatch three times and run once |
+| [Workflow](examples/workflow) | Wait for a decision, sleep and run a scheduled job |
+| [Cache](examples/cache) | Share locks, rate limits and scheduled tasks across two servers |
+| [Sessions](examples/sessions) | Share a session and a feature flag across two servers |
+| [Events](examples/events) | Exchange events and requests with Python |
+| [Stream](examples/stream) | Replay stored messages and handle slow consumers |
+| [Outbox](examples/outbox) | Commit an order while NATS is offline |
 
 Run one example at a time. They all use port 8000. To reset an example's NATS data, stop it and remove its `storage/nats` directory.
 
