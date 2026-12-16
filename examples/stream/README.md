@@ -1,5 +1,7 @@
 # Keep messages in the events stream
 
+![The web server, two nats:listen processes, and a shell. Each process caches the prices of the last minute, one records all three in the history, and both fall behind on catalog snapshots.](demo/demo.gif)
+
 [This example](main.go) shows what the `LARAVEL_EVENTS` stream adds: a durable fanout subscription, replay, the stream's max age, and the warning a slow subscription logs. `PriceChanged` has `PublishDurableOn`, so each price change waits until the stream stores it. From this directory, start the web server and change a price:
 
 ```shell

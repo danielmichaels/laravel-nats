@@ -38,7 +38,7 @@ To use NATS directly, call `laravelnats.Connection(ctx)`. It returns the connect
 
 ## Try it
 
-Each example is a small app in its own module. Its README has the commands to run, from its directory.
+Each example is a small app in its own module. Its README has the commands to run, from its directory, and a recording of them.
 
 | Example | Shows | Needs |
 | --- | --- | --- |
@@ -50,6 +50,8 @@ Each example is a small app in its own module. Its README has the commands to ru
 | [outbox](examples/outbox) | The transactional outbox on SQLite, with NATS down when the transaction commits | Go |
 
 `basic` and `dedupe` use v0.2.0, the latest release. The others use the code in this repository, through a `replace` directive in their `go.mod`, because their features aren't released yet. Every example serves on port 8000, so run one at a time. Each one keeps its NATS data in its own `storage/nats`, so delete that directory to start again.
+
+When an example changes, CI records its demo again and commits it to the pull request. To record one yourself, run `.github/demos/demos.sh record <example>`. CI fails when an example requires a version other than the latest release, even with a `replace` directive.
 
 ## Publish events
 

@@ -1,5 +1,7 @@
 # Send and receive messages
 
+![The web server, nats:listen, service.py, and a shell. An order, a price change, and a quote go between the app and the service. Then nats:listen stops, misses the reply to another order, and gets its stored payment when it starts again.](demo/demo.gif)
+
 [This example](main.go) is a shop that talks to a fulfilment service in Python, [service.py](service.py), over plain NATS. It uses a core publish, a durable publish from the service, `Event[T]`, a durable subscription, a fanout subscription, `Request`, and `Reply`. The app itself publishes only core messages. [stream](../stream) and [outbox](../outbox) show durable publishes from the app. From this directory, start the web server and change a price, so the web server connects first and runs the embedded server:
 
 ```shell

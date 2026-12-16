@@ -1,5 +1,7 @@
 # Share a cache and locks
 
+![Two web servers, two schedulers, and a shell. The servers share cached stats, a report lock, and a rate limit, and one scheduler sends the digest while the other skips it.](demo/demo.gif)
+
 [This example](main.go) keeps its cache, locks, and rate limits in NATS with `CACHE_STORE=nats`, and has no NATS queue. From this directory, run two web servers, as two servers behind a load balancer would:
 
 ```shell

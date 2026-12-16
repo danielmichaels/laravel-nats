@@ -1,0 +1,126 @@
+name: Demos
+
+# Records the demo of each example whose files changed since its last
+# recording, and commits the new recordings to the branch of the pull
+# request. It never pushes to the default branch: there, and on pull
+# requests from forks, a stale demo fails the check, and the recordings are
+# in the run's artifacts.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: demos-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  stale:
+    name: Find stale demos
+    runs-on: ubuntu-latest
+    outputs:
+      examples: ${{ steps.stale.outputs.examples }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - id: stale
+        run: echo "examples=$(.github/demos/demos.sh stale | jq -Rnc '[inputs]')" >> "$GITHUB_OUTPUT"
+
+  record:
+    name: Record ${{ matrix.example }}
+    needs: stale
+    if: needs.stale.outputs.examples != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        example: ${{ fromJSON(needs.stale.outputs.examples) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: examples/*/go.sum
+      - uses: astral-sh/setup-uv@v10
+      - name: Install vhs, tmux, and ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends tmux ffmpeg
+          go install charm.land/vhs/v2@v2.0.0
+      - run: .github/demos/demos.sh record ${{ matrix.example }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: demo-${{ matrix.example }}
+          path: |
+            examples/${{ matrix.example }}/demo/demo.gif
+            examples/${{ matrix.example }}/demo/inputs.hash
+
+  commit:
+    name: Commit the demos
+    needs: [stale, record]
+    if: >-
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
+      (github.event_name == 'workflow_dispatch' && github.ref_name != github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+    env:
+      BRANCH: ${{ github.head_ref || github.ref_name }}
+      EXAMPLES: ${{ needs.stale.outputs.examples }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: demo-*
+          path: ${{ runner.temp }}/demos
+      - name: Commit the demos to ${{ env.BRANCH }}
+        run: |
+          for dir in "$RUNNER_TEMP"/demos/demo-*; do
+            cp "$dir"/* "examples/${dir##*/demo-}/demo/"
+          done
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898283+github-actions[bot]@users.noreply.github.com'
+          git add examples/*/demo
+          git commit -m "Record the demos of $(jq -r 'join(", ")' <<<"$EXAMPLES")"
+          git push origin "HEAD:refs/heads/$BRANCH"
+      # A push with the workflow's token starts no workflows, so the checks
+      # of the new commit start here.
+      - name: Run the checks on the new commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow run ci.yml --ref "$BRANCH"
+          gh workflow run demos.yml --ref "$BRANCH"
+
+  check:
+    name: Demos are current
+    needs: [stale, record, commit]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          FOUND: ${{ needs.stale.result }}
+          EXAMPLES: ${{ needs.stale.outputs.examples }}
+          COMMITTED: ${{ needs.commit.result }}
+        run: |
+          if [[ $FOUND != success ]]; then
+            echo "::error::Could not find the stale demos."
+            exit 1
+          fi
+          if [[ $EXAMPLES == '[]' || $COMMITTED == success ]]; then
+            exit 0
+          fi
+          echo "::error::The demos of $(jq -r 'join(", ")' <<<"$EXAMPLES") are stale. Run .github/demos/demos.sh record, or take the recordings from this run's artifacts, and commit them."
+          exit 1

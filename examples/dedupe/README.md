@@ -1,5 +1,7 @@
 # Deduplicate jobs
 
+![The web server, a worker, and a shell. Order 42 is shipped three times and order 43 once, and the worker logs order shipped once for each.](demo/demo.gif)
+
 [This example](main.go) ships an order once, however many times it is dispatched. From this directory, run the web server and a worker in two terminals:
 
 ```shell

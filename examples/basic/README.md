@@ -1,5 +1,7 @@
 # Queue jobs
 
+![The web server, a worker, and a shell. Two requests queue a job now and one in 5 seconds, and the worker logs greet ran for each.](demo/demo.gif)
+
 [This example](main.go) is a small app with one job and a route that queues it. It uses the embedded server, so it needs only Go. From this directory, run the web server and a worker in two terminals:
 
 ```shell

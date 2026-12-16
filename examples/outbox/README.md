@@ -1,5 +1,7 @@
 # Publish through the outbox
 
+![NATS, the web server, nats:listen, and a shell. An order is shipped, NATS stops, another order waits in the outbox, and the relay publishes it when NATS is back.](demo/demo.gif)
+
 [This example](main.go) places orders in SQLite and publishes each one through the transactional outbox, so an order placed while NATS is down still reaches NATS. Its [.env](.env) sets `NATS_OUTBOX=true`, the database, and `NATS_URL`, because the example runs its own NATS server, which you can stop while the app runs. From this directory, run NATS, the migrations, the web server, and the listener, each in its own terminal:
 
 ```shell
