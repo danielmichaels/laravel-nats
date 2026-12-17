@@ -4,10 +4,12 @@
 
 ## How feature flags map to KV
 
-Each stored value is one key, `<feature>.<scope>`, in the stream `KV_LARAVEL_FEATURES`. The store escapes the feature and the scope as the cache escapes its keys, so `new_api` for `User|42` is `new_api.User=7C42`:
+The stream `KV_LARAVEL_FEATURES` stores one key per feature and scope. The store splits a scope at the first `|`, so `feature.KeyOf("User", 42)` gives the key `new_api.User.42` for `new_api`. Subscribe to `$KV.LARAVEL_FEATURES.*.User.42` for that user's flags, or `$KV.LARAVEL_FEATURES.new_api.>` for every scope of `new_api`.
+
+Scopes without a `|`, including `__laravel_global` and `__laravel_null`, use one token. Within each token the store escapes every byte except letters, digits, `-`, `_`, and `/` as `=XX`. A literal scope `User.42` therefore becomes `User=2E42` and stays distinct from `User|42`.
 
 ```shell
-nats kv get LARAVEL_FEATURES 'new_api.User=7C42'
+nats kv get LARAVEL_FEATURES new_api.User.42
 ```
 
 - Values never expire.

@@ -89,13 +89,13 @@ func TestEachWayToAuthenticateRunsAJob(t *testing.T) {
 		server: func(o *server.Options) {
 			o.Users = []*server.User{{Username: "laravel", Password: "s3cret", Permissions: &server.Permissions{
 				Publish: &server.SubjectPermission{Allow: []string{
-					"laravel.queues.>", "$KV.LARAVEL_QUEUES_LEASES.>", "$JS.ACK.LARAVEL_QUEUES.>",
-					"$JS.API.INFO", "$JS.API.STREAM.*.LARAVEL_QUEUES", "$JS.API.STREAM.*.KV_LARAVEL_QUEUES_LEASES",
+					"laravel.queues.>", "$KV.LARAVEL_LEASES.>", "$JS.ACK.LARAVEL_QUEUES.>",
+					"$JS.API.INFO", "$JS.API.STREAM.*.LARAVEL_QUEUES", "$JS.API.STREAM.*.KV_LARAVEL_LEASES",
 					"$JS.API.STREAM.MSG.GET.LARAVEL_QUEUES", "$JS.API.CONSUMER.*.LARAVEL_QUEUES.>",
 					"$JS.API.CONSUMER.MSG.NEXT.LARAVEL_QUEUES.*",
-					"$JS.API.DIRECT.GET.KV_LARAVEL_QUEUES_LEASES.>",
+					"$JS.API.DIRECT.GET.KV_LARAVEL_LEASES.>",
 				}},
-				Subscribe: &server.SubjectPermission{Allow: []string{"_INBOX.>", "laravel.queues.*.jobs"}},
+				Subscribe: &server.SubjectPermission{Allow: []string{"_INBOX.>", "laravel.queues.jobs.>"}},
 			}}}
 		},
 		env:      map[string]string{"NATS_USER": "laravel", "NATS_PASSWORD": "s3cret", "NATS_QUEUE_BLOCK_FOR": "1"},
@@ -173,9 +173,9 @@ func TestAnAccountThatRequiresMaxBytesTakesTheConfiguredLimits(t *testing.T) {
 		"CACHE_STORE": "nats", "SESSION_DRIVER": "nats", "FEATURE_STORE": "nats",
 	}
 	limits := map[string]int64{
-		"LARAVEL_QUEUES": 1 << 20, "KV_LARAVEL_QUEUES_LEASES": 2 << 20, "LARAVEL_EVENTS": 3 << 20,
+		"LARAVEL_QUEUES": 1 << 20, "KV_LARAVEL_LEASES": 2 << 20, "LARAVEL_EVENTS": 3 << 20,
 		"KV_LARAVEL_CACHE": 4 << 20, "KV_LARAVEL_SESSIONS": 5 << 20, "KV_LARAVEL_FEATURES": 6 << 20,
-		"KV_LARAVEL_CACHE_LOCKS": 7 << 20,
+		"KV_LARAVEL_LOCKS": 7 << 20,
 	}
 	limit := func(name string) func(*jetstream.StreamConfig) {
 		return func(cfg *jetstream.StreamConfig) { cfg.MaxBytes = limits[name] }
@@ -183,14 +183,14 @@ func TestAnAccountThatRequiresMaxBytesTakesTheConfiguredLimits(t *testing.T) {
 	limited := func(cfg *Config) {
 		cfg.PublishInTests = true
 		cfg.Driver.ConfigureStream = limit("LARAVEL_QUEUES")
-		cfg.Driver.ConfigureLeases = func(kv *jetstream.KeyValueConfig) { kv.MaxBytes = limits["KV_LARAVEL_QUEUES_LEASES"] }
+		cfg.Driver.ConfigureLeases = func(kv *jetstream.KeyValueConfig) { kv.MaxBytes = limits["KV_LARAVEL_LEASES"] }
 		cfg.ConfigureEvents = func(s *jetstream.StreamConfig) {
 			s.Subjects = []string{"payments.>"}
 			s.MaxBytes = limits[s.Name]
 			s.NoAck, s.Sealed = true, true
 		}
 		cfg.ConfigureCache = limit("KV_LARAVEL_CACHE")
-		cfg.ConfigureLocks = limit("KV_LARAVEL_CACHE_LOCKS")
+		cfg.ConfigureLocks = limit("KV_LARAVEL_LOCKS")
 		cfg.ConfigureSessions = limit("KV_LARAVEL_SESSIONS")
 		cfg.ConfigureFeatures = limit("KV_LARAVEL_FEATURES")
 	}

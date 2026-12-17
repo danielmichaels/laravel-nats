@@ -37,14 +37,14 @@ func cacheStores(t *testing.T, n int) []*cacheStore {
 func cacheStoreOn(t *testing.T, url string, replicas int) *cacheStore {
 	t.Helper()
 
-	return cacheStoreWith(t, url, storeStream("TEST_CACHE", replicas), storeStream("TEST_CACHE_LOCKS", replicas))
+	return cacheStoreWith(t, url, storeStream("TEST_CACHE", replicas), storeStream("LOCKS_TEST_CACHE", replicas))
 }
 
 func cacheStoreWith(t *testing.T, url string, cfg, locks jetstream.StreamConfig) *cacheStore {
 	t.Helper()
 	nc := mustConnect(t, url)
 
-	return newCacheStore(&conn{connect: func() (*nats.Conn, error) { return nc, nil }}, "TEST_CACHE", cfg, locks)
+	return newCacheStore(&conn{connect: func() (*nats.Conn, error) { return nc, nil }}, "TEST_CACHE", "LOCKS_TEST_CACHE", "", cfg, locks)
 }
 
 func get(t *testing.T, s *cacheStore, key string) string {
@@ -208,11 +208,11 @@ func TestCustomStoreSettingsCannotDropOrRedirectLocks(t *testing.T) {
 	for name, configure := range map[string]func(*jetstream.StreamConfig){
 		"retention": func(cfg *jetstream.StreamConfig) { cfg.Retention = jetstream.InterestPolicy },
 		"transform": func(cfg *jetstream.StreamConfig) {
-			cfg.SubjectTransform = &jetstream.SubjectTransformConfig{Source: "$KV.TEST_CACHE_LOCKS.>", Destination: "other.>"}
+			cfg.SubjectTransform = &jetstream.SubjectTransformConfig{Source: "$KV.LOCKS_TEST_CACHE.>", Destination: "other.>"}
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			locks := storeStream("TEST_CACHE_LOCKS", 1)
+			locks := storeStream("LOCKS_TEST_CACHE", 1)
 			configure(&locks)
 			s := cacheStoreWith(t, runServer(t).ClientURL(), storeStream("TEST_CACHE", 1), locks)
 			ctx, cancel := context.WithTimeout(t.Context(), requestTimeout)
@@ -311,7 +311,7 @@ func TestOnlyOneProcessTakesALock(t *testing.T) {
 func TestFlushKeepsLocks(t *testing.T) {
 	cfg := storeStream("TEST_CACHE", 1)
 	cfg.Discard, cfg.MaxMsgs = jetstream.DiscardOld, 1
-	s := cacheStoreWith(t, runServer(t).ClientURL(), cfg, storeStream("TEST_CACHE_LOCKS", 1))
+	s := cacheStoreWith(t, runServer(t).ClientURL(), cfg, storeStream("LOCKS_TEST_CACHE", 1))
 	ctx := t.Context()
 	if err := s.Put(ctx, "k", []byte("1"), time.Minute); err != nil {
 		t.Fatal(err)
@@ -340,7 +340,7 @@ func TestFlushKeepsLocks(t *testing.T) {
 func TestKeysThatEscapeAlikeStayApart(t *testing.T) {
 	s := cacheStores(t, 1)[0]
 	long := strings.Repeat(":", 2000)
-	keys := []string{"", "a.b", "a=2Eb", "a_2Eb", "a:b", "a b", "a>*", "naïve", "laravel_cache_framework/schedule-ab:123", long, long + "x"}
+	keys := []string{"", ".", "a.b", ".a.b", "a.b.", "a..b", "a.*.b", "a.>", strings.Repeat("a.", 250) + "a", "a=2Eb", "a_2Eb", "a:b", "a b", "a>*", "naïve", "laravel_cache_framework/schedule-ab:123", long, long + "x"}
 	for i, key := range keys {
 		if err := s.Put(t.Context(), key, []byte(strconv.Itoa(i)), time.Minute); err != nil {
 			t.Fatalf("Put(%q): %v", key, err)
@@ -350,6 +350,61 @@ func TestKeysThatEscapeAlikeStayApart(t *testing.T) {
 		if got := get(t, s, key); got != strconv.Itoa(i) {
 			t.Errorf("Get(%q) returned %q, want %d", key, got, i)
 		}
+	}
+}
+
+func TestFrameworkKeysStayApartFromApplicationKeys(t *testing.T) {
+	s := runServer(t)
+	env := map[string]string{"NATS_URL": s.ClientURL(), "CACHE_STORE": "nats", "CACHE_PREFIX": "pizza."}
+	ctx := laraveltest.New(t, laravel.Options{Packages: []laravel.Package{Install()}}, laraveltest.Env(env)).Context()
+	keys := map[string]string{
+		"framework/schedule-abc:overlap":   "=schedule.abc.overlap",
+		"framework/schedule-abc:123":       "=schedule.abc.123",
+		"framework/command:11:finish:test": "=command.11.finish.test",
+		"laravel:flexible:lock:orders.1":   "=laravel.flexible.lock.orders.1",
+		"laravel:flexible:lock:orders:1":   "=laravel.flexible.lock.orders=3A1",
+		"=schedule.abc.overlap":            "=3Dschedule.abc.overlap",
+		"laravel:unique:4:Cook:42":         "=laravel.unique.4.Cook.42",
+		"laravel.unique.4.Cook.42":         "laravel.unique.4.Cook.42",
+		"=laravel.unique.4.Cook.42":        "=3Dlaravel.unique.4.Cook.42",
+		"laravel:unique:4:Cook:":           "=laravel.unique.4.Cook.=",
+		"laravel:debounce:a.b:*":           "=laravel.debounce.a=2Eb.=2A",
+		"laravel:debounce:a:b:*":           "=laravel.debounce.a.b.=2A",
+	}
+	for name := range keys {
+		if ok, err := cache.Lock(name, time.Minute).Acquire(ctx); !ok || err != nil {
+			t.Fatalf("Lock(%q).Acquire returned %v, %v", name, ok, err)
+		}
+	}
+	js, err := jetstream.New(mustConnect(t, s.ClientURL()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	locks, err := js.KeyValue(ctx, "LARAVEL_LOCKS")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range keys {
+		if _, err := locks.Get(ctx, "pizza."+want); err != nil {
+			t.Errorf("lock %q missing at pizza.%s: %v", name, want, err)
+		}
+	}
+}
+
+func TestAWildcardFindsTheLocksOfOneOrder(t *testing.T) {
+	s := cacheStores(t, 1)[0]
+	c := cache.New(s, "pizza.")
+	for _, name := range []string{"claim.orders.1.kitchen", "claim.orders.1.driver", "claim.orders.2.kitchen"} {
+		if ok, err := c.Lock(name, time.Minute).Acquire(t.Context()); !ok || err != nil {
+			t.Fatalf("Lock(%q).Acquire returned %v, %v", name, ok, err)
+		}
+	}
+	info, err := s.locks.stream.Info(t.Context(), jetstream.WithSubjectFilter(s.locks.key("pizza.claim.orders.1.*")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if found := info.State.Subjects; len(found) != 2 {
+		t.Errorf("found %v, want the two locks of order 1", found)
 	}
 }
 
@@ -464,7 +519,7 @@ func mustConnect(t *testing.T, url string) *nats.Conn {
 // cachePermissions are the permissions that docs/production.md lists for the cache.
 var cachePermissions = []string{
 	"$KV.LARAVEL_CACHE.>", "$JS.API.STREAM.*.KV_LARAVEL_CACHE", "$JS.API.STREAM.MSG.GET.KV_LARAVEL_CACHE",
-	"$KV.LARAVEL_CACHE_LOCKS.>", "$JS.API.STREAM.*.KV_LARAVEL_CACHE_LOCKS", "$JS.API.STREAM.MSG.GET.KV_LARAVEL_CACHE_LOCKS",
+	"$KV.LARAVEL_LOCKS.>", "$JS.API.STREAM.*.KV_LARAVEL_LOCKS", "$JS.API.STREAM.MSG.GET.KV_LARAVEL_LOCKS",
 }
 
 func TestTheCacheNeedsOnlyTheDocumentedPermissions(t *testing.T) {
@@ -525,7 +580,7 @@ func TestTheStoreAppliesItsConfigurationToAnExistingBucket(t *testing.T) {
 		if wantBytes == 0 {
 			wantBytes = -1
 		}
-		s := cacheStoreWith(t, srv.ClientURL(), want, storeStream("TEST_CACHE_LOCKS", 0))
+		s := cacheStoreWith(t, srv.ClientURL(), want, storeStream("LOCKS_TEST_CACHE", 0))
 		if err := s.Put(t.Context(), "k", []byte("1"), time.Minute); err != nil {
 			t.Fatal(err)
 		}
@@ -554,7 +609,7 @@ func TestFullBucketsKeepLocksAndAllowRelease(t *testing.T) {
 			if name == "three replicas" {
 				cfg.Replicas = 3
 			}
-			locks := storeStream("TEST_CACHE_LOCKS", cfg.Replicas)
+			locks := storeStream("LOCKS_TEST_CACHE", cfg.Replicas)
 			locks.MaxMsgs, locks.Discard = 1, jetstream.DiscardOld
 			locks.MaxMsgsPerSubject, locks.AllowMsgTTL = 5, false
 			s := cacheStoreWith(t, url(), cfg, locks)

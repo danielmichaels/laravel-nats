@@ -234,7 +234,20 @@ func TestClearCountsPendingDelayedAndReservedJobs(t *testing.T) {
 	push(t, d, "q", "reserved", 0)
 	push(t, d, "q", "released", 0)
 	push(t, d, "q", "delayed", time.Hour)
+	push(t, d, "q.other", "reserved", 0)
+	other := reserve(t, d, "q.other")
 	push(t, d, "q.other", "kept", 0)
+	push(t, d, "q.other", "later", time.Hour)
+	info, err := d.backend.stream.Info(t.Context(), jetstream.WithSubjectFilter("laravel.queues.delayed.q.other.*"))
+	if err != nil || len(info.State.Subjects) != 1 {
+		t.Fatalf("expected one schedule for q.other, got %v, %v", info, err)
+	}
+	if _, err := d.backend.stream.GetLastMsgForSubject(t.Context(), "laravel.queues.jobs.q.other"); err != nil {
+		t.Fatal(err)
+	}
+	if sizes, err := d.Sizes(t.Context(), "q"); err != nil || sizes.Delayed != 1 {
+		t.Fatalf("Sizes(q) returned %v, %v, want one delayed job", sizes, err)
+	}
 	reserve(t, d, "q")
 	reserved := reserve(t, d, "q")
 	released := reserve(t, d, "q")
@@ -250,6 +263,12 @@ func TestClearCountsPendingDelayedAndReservedJobs(t *testing.T) {
 	}
 	if n, err := d.Clear(t.Context(), "q"); n != 0 || err != nil {
 		t.Errorf("a second Clear returned %d, %v, want 0", n, err)
+	}
+	if ok, err := other.Delete(t.Context()); !ok || err != nil {
+		t.Errorf("Delete on q.other after Clear(q) returned %t, %v, want true", ok, err)
+	}
+	if sizes, err := d.Sizes(t.Context(), "q.other"); err != nil || sizes.Delayed != 1 {
+		t.Errorf("Sizes(q.other) returned %v, %v, want one delayed job", sizes, err)
 	}
 	if job := reserve(t, d, "q.other"); job == nil {
 		t.Error("Clear deleted a job of another queue whose name starts the same")

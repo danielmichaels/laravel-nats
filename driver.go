@@ -2,19 +2,18 @@ package laravelnats
 
 import (
 	"context"
-	"encoding/hex"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"log/slog"
 	"reflect"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/nats-io/nuid"
@@ -40,12 +39,12 @@ const requestTimeout = 5 * time.Second
 // Options configures a [Driver].
 type Options struct {
 	// Stream is the JetStream stream that keeps every queue's jobs. It
-	// defaults to LARAVEL_QUEUES. The driver also keeps a key-value bucket
-	// named after the final stream name with the suffix _LEASES.
+	// defaults to LARAVEL_QUEUES with reservations in LARAVEL_LEASES.
+	// A custom stream uses LEASES_<stream> after ConfigureStream runs.
 	Stream string
 	// Subject prefixes the subjects of every queue. It defaults to
 	// laravel.queues, so the default queue's jobs are on
-	// laravel.queues.default.jobs.
+	// laravel.queues.jobs.default.
 	Subject string
 	// Replicas is the number of replicas of the stream and the bucket. Zero
 	// keeps the replicas of an existing stream or bucket, and gives a new
@@ -159,10 +158,13 @@ func newDriver(c *conn, options Options) *Driver {
 		requireSetting(stream.Name, "AllowRollup", &stream.AllowRollup, true)
 	}
 	leases := jetstream.KeyValueConfig{
-		Bucket:   stream.Name + "_LEASES",
+		Bucket:   "LEASES_" + stream.Name,
 		TTL:      5 * queue.Lease,
 		Storage:  jetstream.FileStorage,
 		Replicas: options.Replicas,
+	}
+	if stream.Name == "LARAVEL_QUEUES" {
+		leases.Bucket = "LARAVEL_LEASES"
 	}
 	if options.ConfigureLeases != nil {
 		bucket, ttl := leases.Bucket, leases.TTL
@@ -547,7 +549,7 @@ func (d *Driver) claim(ctx context.Context, b *backend, name string, msg jetstre
 	j := &job{
 		b:        b,
 		queue:    name,
-		key:      token(name) + "." + strconv.FormatUint(meta.Sequence.Stream, 10),
+		key:      escapeDotted(name) + "." + strconv.FormatUint(meta.Sequence.Stream, 10),
 		reply:    msg.Reply(),
 		attempts: meta.NumDelivered,
 		payload:  msg.Data(),
@@ -589,7 +591,7 @@ func (d *Driver) Clear(ctx context.Context, name string) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	delayed, err := purge(ctx, b.nc, d.stream.Name, d.delayed(name)+".>")
+	delayed, err := purge(ctx, b.nc, d.stream.Name, d.delayed(name)+".*")
 	if err != nil {
 		return 0, err
 	}
@@ -597,7 +599,7 @@ func (d *Driver) Clear(ctx context.Context, name string) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	if _, err := purge(ctx, b.nc, "KV_"+d.leases.Bucket, "$KV."+d.leases.Bucket+"."+token(name)+".>"); err != nil {
+	if _, err := purge(ctx, b.nc, "KV_"+d.leases.Bucket, "$KV."+d.leases.Bucket+"."+escapeDotted(name)+".*"); err != nil {
 		return 0, err
 	}
 
@@ -623,7 +625,7 @@ func (d *Driver) Sizes(ctx context.Context, name string) (queue.Sizes, error) {
 	}
 	// A consumer that never takes a message counts the delayed jobs, as
 	// the server keeps a count of the messages each consumer hasn't had.
-	counter, err := d.consumer(ctx, b, token(name)+"=delayed", d.delayed(name)+".>")
+	counter, err := d.consumer(ctx, b, token(name)+delayedSuffix, d.delayed(name)+".*")
 	if err != nil {
 		return queue.Sizes{}, err
 	}
@@ -660,24 +662,17 @@ func (d *Driver) Sizes(ctx context.Context, name string) (queue.Sizes, error) {
 }
 
 func (d *Driver) jobs(name string) string {
-	return d.subject + "." + token(name) + ".jobs"
+	return d.subject + ".jobs." + escapeDotted(name)
 }
 
 func (d *Driver) delayed(name string) string {
-	return d.subject + "." + token(name) + ".delayed"
+	return d.subject + ".delayed." + escapeDotted(name)
 }
 
-var plain = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+const delayedSuffix = "=delayed"
 
-// token is name as it appears in subjects, consumer names, and keys. A
-// name with other characters, such as a dot, is hex encoded after an =,
-// which a plain name can't contain.
 func token(name string) string {
-	if plain.MatchString(name) {
-		return name
-	}
-
-	return "=" + hex.EncodeToString([]byte(name))
+	return hashLong(name, escapeBytes(name, ""), server.JSMaxNameLen-len(delayedSuffix))
 }
 
 // purge deletes the messages of stream on subject and returns how many it

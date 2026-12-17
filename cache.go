@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -16,27 +17,67 @@ import (
 type cacheStore struct {
 	values *bucket
 	locks  *bucket
+	prefix string
 }
 
 var _ cache.Store = (*cacheStore)(nil)
 
-func newCacheStore(c *conn, name string, cfg, locks jetstream.StreamConfig) *cacheStore {
+func newCacheStore(c *conn, name, lockBucket, prefix string, cfg, locks jetstream.StreamConfig) *cacheStore {
 	requireSetting(cfg.Name, "MaxMsgsPerSubject", &cfg.MaxMsgsPerSubject, 1)
 	requireSetting(locks.Name, "MaxMsgsPerSubject", &locks.MaxMsgsPerSubject, 1)
 	requireSetting(locks.Name, "Discard", &locks.Discard, jetstream.DiscardNew)
 
 	return &cacheStore{
 		values: newBucket(c, "cache", name, cfg),
-		locks:  newBucket(c, "lock", name+"_LOCKS", locks),
+		locks:  newBucket(c, "lock", lockBucket, locks),
+		prefix: prefix,
 	}
 }
 
+func (s *cacheStore) key(key string) string {
+	name, ok := strings.CutPrefix(key, s.prefix)
+	if !ok || strings.HasPrefix(s.prefix, ".") || strings.Contains(s.prefix, "..") {
+		return escapeDotted(key)
+	}
+	for _, rule := range []struct {
+		prefix, marker string
+		dotted         bool
+	}{
+		{"laravel:flexible:lock:", "=laravel.flexible.lock", true},
+		{"laravel:flexible:created:", "=laravel.flexible.created", true},
+		{"laravel:", "=laravel", false},
+		{"framework/schedule-", "=schedule", false},
+		{"framework/command:", "=command", false},
+	} {
+		rest, ok := strings.CutPrefix(name, rule.prefix)
+		if !ok {
+			continue
+		}
+		var b strings.Builder
+		if s.prefix != "" {
+			b.WriteString(escapeBytes(s.prefix, "/."))
+		}
+		b.WriteString(rule.marker)
+		if rule.dotted {
+			b.WriteByte('.')
+			b.WriteString(escapeDotted(rest))
+		} else {
+			for part := range strings.SplitSeq(rest, ":") {
+				b.WriteByte('.')
+				b.WriteString(escapeBytes(part, "/"))
+			}
+		}
+		return hashLong(key, b.String(), longKey)
+	}
+	return escapeDotted(key)
+}
+
 func (s *cacheStore) value(key string) string {
-	return s.values.key(escape(key))
+	return s.values.key(s.key(key))
 }
 
 func (s *cacheStore) lock(name string) string {
-	return s.locks.key(escape(name))
+	return s.locks.key(s.key(name))
 }
 
 // Get returns the value of key, or nil if it is missing or expired.

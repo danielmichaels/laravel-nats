@@ -37,21 +37,21 @@ For mutual TLS, set `NATS_TLS_CERT` and `NATS_TLS_KEY` together. `NATS_TLS_CA` s
 
 ## Permissions
 
-Grant only the permissions for the features each process uses. These examples assume the default stream `LARAVEL_QUEUES`, subject `laravel.queues`, and buckets `LARAVEL_CACHE`, `LARAVEL_CACHE_LOCKS`, `LARAVEL_SESSIONS`, and `LARAVEL_FEATURES`. If you change `NATS_CACHE_BUCKET`, update both the value and lock names.
+Grant only the permissions for the features each process uses. These examples assume the default stream `LARAVEL_QUEUES`, subject `laravel.queues`, and buckets `LARAVEL_CACHE`, `LARAVEL_LOCKS`, `LARAVEL_SESSIONS`, and `LARAVEL_FEATURES`. If you change `NATS_CACHE_BUCKET`, update both the value and lock names.
 
 | Permission | Why |
 | --- | --- |
 | Publish `laravel.queues.>` | Push jobs |
 | Publish `$JS.ACK.LARAVEL_QUEUES.>` | Delete, release, and renew jobs |
-| Publish `$KV.LARAVEL_QUEUES_LEASES.>`, `$JS.API.DIRECT.GET.KV_LARAVEL_QUEUES_LEASES.>` | Write and read lease records |
-| Publish `$JS.API.INFO`, `$JS.API.STREAM.*.LARAVEL_QUEUES`, `$JS.API.STREAM.*.KV_LARAVEL_QUEUES_LEASES`, `$JS.API.STREAM.MSG.GET.LARAVEL_QUEUES` | Set up the stream and bucket, clear queues, and read sizes |
+| Publish `$KV.LARAVEL_LEASES.>`, `$JS.API.DIRECT.GET.KV_LARAVEL_LEASES.>` | Write and read lease records |
+| Publish `$JS.API.INFO`, `$JS.API.STREAM.*.LARAVEL_QUEUES`, `$JS.API.STREAM.*.KV_LARAVEL_LEASES`, `$JS.API.STREAM.MSG.GET.LARAVEL_QUEUES` | Set up the stream and bucket, clear queues, and read sizes |
 | Publish `$JS.API.CONSUMER.*.LARAVEL_QUEUES.>`, `$JS.API.CONSUMER.MSG.NEXT.LARAVEL_QUEUES.*` | Create consumers and reserve jobs |
 | Publish `$KV.LARAVEL_CACHE.>`, `$JS.API.STREAM.*.KV_LARAVEL_CACHE`, `$JS.API.STREAM.MSG.GET.KV_LARAVEL_CACHE` | Set up, write, read, and flush the cache. Only needed when the app uses the `nats` cache store |
-| Publish `$KV.LARAVEL_CACHE_LOCKS.>`, `$JS.API.STREAM.*.KV_LARAVEL_CACHE_LOCKS`, `$JS.API.STREAM.MSG.GET.KV_LARAVEL_CACHE_LOCKS` | Set up, acquire, check and release cache locks, including scheduler locks |
+| Publish `$KV.LARAVEL_LOCKS.>`, `$JS.API.STREAM.*.KV_LARAVEL_LOCKS`, `$JS.API.STREAM.MSG.GET.KV_LARAVEL_LOCKS` | Set up, acquire, check and release cache locks, including scheduler locks |
 | Publish `$KV.LARAVEL_SESSIONS.>`, `$JS.API.STREAM.INFO.KV_LARAVEL_SESSIONS`, `$JS.API.STREAM.CREATE.KV_LARAVEL_SESSIONS`, `$JS.API.STREAM.UPDATE.KV_LARAVEL_SESSIONS`, `$JS.API.STREAM.MSG.GET.KV_LARAVEL_SESSIONS`, `$JS.API.STREAM.PURGE.KV_LARAVEL_SESSIONS` | Set up, write, read, and destroy sessions. The purge permission also allows deleting all sessions |
 | Publish `$KV.LARAVEL_FEATURES.>`, `$JS.API.STREAM.INFO.KV_LARAVEL_FEATURES`, `$JS.API.STREAM.CREATE.KV_LARAVEL_FEATURES`, `$JS.API.STREAM.UPDATE.KV_LARAVEL_FEATURES`, `$JS.API.STREAM.MSG.GET.KV_LARAVEL_FEATURES`, `$JS.API.STREAM.PURGE.KV_LARAVEL_FEATURES` | Set up, write, read, list, and purge feature values |
 | Subscribe `_INBOX.>` | Receive replies |
-| Subscribe `laravel.queues.*.jobs` | Wake up on new jobs. Only needed with `NATS_QUEUE_BLOCK_FOR` |
+| Subscribe `laravel.queues.jobs.>` | Wake up on new jobs. Only needed with `NATS_QUEUE_BLOCK_FOR` |
 | Publish the subjects of your events, such as `orders.>` | Publish events. Only needed when you publish |
 | Publish the subjects you send requests to, such as `shipping.quote` | Send requests. Only needed with `Request` |
 | Publish `$JS.API.STREAM.NAMES` | Find the stream that stores a subject. Only needed with `Durable` |
@@ -60,7 +60,7 @@ Grant only the permissions for the features each process uses. These examples as
 | Publish `$JS.API.STREAM.*.LARAVEL_EVENTS` | Set up the events stream. Only needed when the application configures managed event subjects |
 | Publish `$JS.API.CONSUMER.*.<stream>.>`, `$JS.API.CONSUMER.MSG.NEXT.<stream>.*`, `$JS.ACK.<stream>.>` | Create, read, acknowledge, and delete the consumers of durable subscriptions, such as `$JS.API.CONSUMER.*.LARAVEL_EVENTS.>`. The create subject ends with the filter subject, and a fanout consumer's name ends with a random ID, so name the stream, not the consumer. Only needed with `Durable` |
 
-**Anyone who can publish to `laravel.queues.>` can queue a job that your workers run**, so grant it only to your application. Anyone who can publish to `$KV.LARAVEL_CACHE.>` can change cached values. **Anyone who can publish to `$KV.LARAVEL_CACHE_LOCKS.>` can overwrite lock owners.** Stream purge access to that bucket can release all locks. **Anyone who can read `KV_LARAVEL_SESSIONS` can read your sessions' data** unless `SESSION_ENCRYPT=true`, and anyone who can publish to `$KV.LARAVEL_SESSIONS.>` can change it or log users out.
+**Anyone who can publish to `laravel.queues.>` can queue a job that your workers run**, so grant it only to your application. Anyone who can publish to `$KV.LARAVEL_CACHE.>` can change cached values. **Anyone who can publish to `$KV.LARAVEL_LOCKS.>` can overwrite lock owners.** Stream purge access to that bucket can release all locks. **Anyone who can read `KV_LARAVEL_SESSIONS` can read your sessions' data** unless `SESSION_ENCRYPT=true`, and anyone who can publish to `$KV.LARAVEL_SESSIONS.>` can change it or log users out.
 
 The examples below cover the queue, cache, sessions and feature flags. Remove the lines for stores you don't use, and add the relevant messaging permissions from the table when needed.
 
@@ -77,20 +77,20 @@ authorization {
           allow: [
             "laravel.queues.>"
             "$JS.ACK.LARAVEL_QUEUES.>"
-            "$KV.LARAVEL_QUEUES_LEASES.>"
-            "$JS.API.DIRECT.GET.KV_LARAVEL_QUEUES_LEASES.>"
+            "$KV.LARAVEL_LEASES.>"
+            "$JS.API.DIRECT.GET.KV_LARAVEL_LEASES.>"
             "$JS.API.INFO"
             "$JS.API.STREAM.*.LARAVEL_QUEUES"
-            "$JS.API.STREAM.*.KV_LARAVEL_QUEUES_LEASES"
+            "$JS.API.STREAM.*.KV_LARAVEL_LEASES"
             "$JS.API.STREAM.MSG.GET.LARAVEL_QUEUES"
             "$JS.API.CONSUMER.*.LARAVEL_QUEUES.>"
             "$JS.API.CONSUMER.MSG.NEXT.LARAVEL_QUEUES.*"
             "$KV.LARAVEL_CACHE.>"
             "$JS.API.STREAM.*.KV_LARAVEL_CACHE"
             "$JS.API.STREAM.MSG.GET.KV_LARAVEL_CACHE"
-            "$KV.LARAVEL_CACHE_LOCKS.>"
-            "$JS.API.STREAM.*.KV_LARAVEL_CACHE_LOCKS"
-            "$JS.API.STREAM.MSG.GET.KV_LARAVEL_CACHE_LOCKS"
+            "$KV.LARAVEL_LOCKS.>"
+            "$JS.API.STREAM.*.KV_LARAVEL_LOCKS"
+            "$JS.API.STREAM.MSG.GET.KV_LARAVEL_LOCKS"
             "$KV.LARAVEL_SESSIONS.>"
             "$JS.API.STREAM.INFO.KV_LARAVEL_SESSIONS"
             "$JS.API.STREAM.CREATE.KV_LARAVEL_SESSIONS"
@@ -106,7 +106,7 @@ authorization {
           ]
         }
         subscribe: {
-          allow: ["_INBOX.>", "laravel.queues.*.jobs"]
+          allow: ["_INBOX.>", "laravel.queues.jobs.>"]
         }
       }
     }
@@ -118,8 +118,8 @@ For a decentralized JWT user, with `nsc`:
 
 ```shell
 nsc edit user --name laravel \
-  --allow-pub 'laravel.queues.>,$JS.ACK.LARAVEL_QUEUES.>,$KV.LARAVEL_QUEUES_LEASES.>,$JS.API.DIRECT.GET.KV_LARAVEL_QUEUES_LEASES.>,$JS.API.INFO,$JS.API.STREAM.*.LARAVEL_QUEUES,$JS.API.STREAM.*.KV_LARAVEL_QUEUES_LEASES,$JS.API.STREAM.MSG.GET.LARAVEL_QUEUES,$JS.API.CONSUMER.*.LARAVEL_QUEUES.>,$JS.API.CONSUMER.MSG.NEXT.LARAVEL_QUEUES.*,$KV.LARAVEL_CACHE.>,$JS.API.STREAM.*.KV_LARAVEL_CACHE,$JS.API.STREAM.MSG.GET.KV_LARAVEL_CACHE,$KV.LARAVEL_CACHE_LOCKS.>,$JS.API.STREAM.*.KV_LARAVEL_CACHE_LOCKS,$JS.API.STREAM.MSG.GET.KV_LARAVEL_CACHE_LOCKS,$KV.LARAVEL_SESSIONS.>,$JS.API.STREAM.INFO.KV_LARAVEL_SESSIONS,$JS.API.STREAM.CREATE.KV_LARAVEL_SESSIONS,$JS.API.STREAM.UPDATE.KV_LARAVEL_SESSIONS,$JS.API.STREAM.MSG.GET.KV_LARAVEL_SESSIONS,$JS.API.STREAM.PURGE.KV_LARAVEL_SESSIONS,$KV.LARAVEL_FEATURES.>,$JS.API.STREAM.INFO.KV_LARAVEL_FEATURES,$JS.API.STREAM.CREATE.KV_LARAVEL_FEATURES,$JS.API.STREAM.UPDATE.KV_LARAVEL_FEATURES,$JS.API.STREAM.MSG.GET.KV_LARAVEL_FEATURES,$JS.API.STREAM.PURGE.KV_LARAVEL_FEATURES' \
-  --allow-sub '_INBOX.>,laravel.queues.*.jobs'
+  --allow-pub 'laravel.queues.>,$JS.ACK.LARAVEL_QUEUES.>,$KV.LARAVEL_LEASES.>,$JS.API.DIRECT.GET.KV_LARAVEL_LEASES.>,$JS.API.INFO,$JS.API.STREAM.*.LARAVEL_QUEUES,$JS.API.STREAM.*.KV_LARAVEL_LEASES,$JS.API.STREAM.MSG.GET.LARAVEL_QUEUES,$JS.API.CONSUMER.*.LARAVEL_QUEUES.>,$JS.API.CONSUMER.MSG.NEXT.LARAVEL_QUEUES.*,$KV.LARAVEL_CACHE.>,$JS.API.STREAM.*.KV_LARAVEL_CACHE,$JS.API.STREAM.MSG.GET.KV_LARAVEL_CACHE,$KV.LARAVEL_LOCKS.>,$JS.API.STREAM.*.KV_LARAVEL_LOCKS,$JS.API.STREAM.MSG.GET.KV_LARAVEL_LOCKS,$KV.LARAVEL_SESSIONS.>,$JS.API.STREAM.INFO.KV_LARAVEL_SESSIONS,$JS.API.STREAM.CREATE.KV_LARAVEL_SESSIONS,$JS.API.STREAM.UPDATE.KV_LARAVEL_SESSIONS,$JS.API.STREAM.MSG.GET.KV_LARAVEL_SESSIONS,$JS.API.STREAM.PURGE.KV_LARAVEL_SESSIONS,$KV.LARAVEL_FEATURES.>,$JS.API.STREAM.INFO.KV_LARAVEL_FEATURES,$JS.API.STREAM.CREATE.KV_LARAVEL_FEATURES,$JS.API.STREAM.UPDATE.KV_LARAVEL_FEATURES,$JS.API.STREAM.MSG.GET.KV_LARAVEL_FEATURES,$JS.API.STREAM.PURGE.KV_LARAVEL_FEATURES' \
+  --allow-sub '_INBOX.>,laravel.queues.jobs.>'
 ```
 
 ## Deploy the listener

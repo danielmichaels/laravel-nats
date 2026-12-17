@@ -29,12 +29,20 @@ func newFeatureStore(c *conn, name string, cfg jetstream.StreamConfig) *featureS
 }
 
 func featureToken(name string) (string, error) {
-	token := escapeToken(name)
+	token := escapeBytes(name, "/")
 	if len(token) > longKey {
 		return "", fmt.Errorf("laravelnats: feature name %q exceeds %d bytes after escaping", name, longKey)
 	}
 
 	return token, nil
+}
+
+func featureScope(scope string) string {
+	kind, id, ok := strings.Cut(scope, "|")
+	if !ok {
+		return escape(scope)
+	}
+	return hashLong(scope, escapeBytes(kind, "/")+"."+escapeBytes(id, "/"), longKey)
 }
 
 // Get returns the stored values of every pair of features and scopes.
@@ -60,7 +68,7 @@ func (s *featureStore) Get(ctx context.Context, features, scopes []string) (map[
 	read := func(start int) {
 		for p := start; p < pairs && ctx.Err() == nil; p += workers {
 			i, scope := p/len(scopes), scopes[p%len(scopes)]
-			e, err := s.read(ctx, s.key(tokens[i], escape(scope)))
+			e, err := s.read(ctx, s.key(tokens[i], featureScope(scope)))
 			if err != nil {
 				cancel(err)
 				return
@@ -92,7 +100,7 @@ func (s *featureStore) Add(ctx context.Context, name, scope string, value []byte
 	if err != nil {
 		return nil, err
 	}
-	subject := s.key(token, escape(scope))
+	subject := s.key(token, featureScope(scope))
 	var earlier []byte
 	_, err = s.swap(ctx, subject, func(current entry) (*nats.Msg, error) {
 		if current.live {
@@ -114,7 +122,7 @@ func (s *featureStore) Set(ctx context.Context, name, scope string, value []byte
 		return err
 	}
 
-	return s.publish(ctx, message(s.key(token, escape(scope)), value, time.Time{}), nil)
+	return s.publish(ctx, message(s.key(token, featureScope(scope)), value, time.Time{}), nil)
 }
 
 // UpdateAll stores value for each scope that has a value of the feature.
@@ -123,7 +131,7 @@ func (s *featureStore) UpdateAll(ctx context.Context, name string, value []byte)
 	if err != nil {
 		return err
 	}
-	subjects, err := s.subjects(ctx, s.key(token, "*"))
+	subjects, err := s.subjects(ctx, s.key(token, ">"))
 	if err != nil {
 		return err
 	}
@@ -150,7 +158,7 @@ func (s *featureStore) Forget(ctx context.Context, name, scope string) error {
 		return err
 	}
 
-	return s.purge(ctx, s.key(token, escape(scope)))
+	return s.purge(ctx, s.key(token, featureScope(scope)))
 }
 
 // Purge removes every value of the features.
@@ -164,7 +172,7 @@ func (s *featureStore) Purge(ctx context.Context, features ...string) error {
 		tokens = append(tokens, token)
 	}
 	for _, token := range tokens {
-		if err := s.purge(ctx, s.key(token, "*")); err != nil {
+		if err := s.purge(ctx, s.key(token, ">")); err != nil {
 			return err
 		}
 	}
@@ -173,7 +181,7 @@ func (s *featureStore) Purge(ctx context.Context, features ...string) error {
 }
 
 func (s *featureStore) Names(ctx context.Context) ([]string, error) {
-	subjects, err := s.subjects(ctx, s.key("*", "*"))
+	subjects, err := s.subjects(ctx, s.key("*", ">"))
 	if err != nil {
 		return nil, err
 	}

@@ -172,7 +172,7 @@ func TestOnlyAnExplicitReplicaCountChangesTheReplicas(t *testing.T) {
 				t.Fatalf("a start with %s returned %v", c.name, err)
 			}
 		}
-		for name, want := range map[string]int{"LARAVEL_QUEUES": c.stream, "KV_LARAVEL_QUEUES_LEASES": c.leases} {
+		for name, want := range map[string]int{"LARAVEL_QUEUES": c.stream, "KV_LARAVEL_LEASES": c.leases} {
 			s, err := js.Stream(t.Context(), name)
 			if err != nil {
 				t.Fatal(err)
