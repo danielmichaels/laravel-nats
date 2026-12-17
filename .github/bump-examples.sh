@@ -22,7 +22,8 @@ for mod in examples/*/go.mod; do
 	)
 done
 
+framework=$(go mod edit -json | jq -r '.Require[] | select(.Path == "go.laravel.com") | .Version')
 sed -i -E \
 	-e "s|($module@)v[0-9]+\.[0-9]+\.[0-9]+|\1$version|g" \
-	-e "s|^laravel-nats v[0-9]+\.[0-9]+\.[0-9]+ |laravel-nats $version |" \
+	-e "s|^laravel-nats v[0-9.]+ works with Laravel for Go .* and includes |laravel-nats $version works with Laravel for Go $framework and includes |" \
 	README.md
