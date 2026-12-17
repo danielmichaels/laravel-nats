@@ -4,10 +4,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,19 +30,48 @@ const (
 // bucket is the JetStream key-value bucket of a store. It connects and
 // sets up the bucket the first time the store uses it.
 type bucket struct {
-	conn     *conn
-	name     string
-	kind     string
-	replicas int
+	conn *conn
+	// name is the bucket, whose keys are subjects under $KV.<name>.
+	name string
+	kind string
+	// cfg is the stream that keeps the keys, after the store's callback.
+	cfg jetstream.StreamConfig
 
 	mu     sync.Mutex
 	js     jetstream.JetStream
 	stream jetstream.Stream
 }
 
-// newBucket returns the bucket name of the kind of store, such as cache.
-func newBucket(c *conn, kind, name string, replicas int) *bucket {
-	return &bucket{conn: c, name: name, kind: kind, replicas: max(replicas, 1)}
+// storeStream returns the configuration of the stream behind the bucket
+// name, before the store's callback changes it. History 1 prevents an
+// expired value from exposing an older revision. Direct reads are off so
+// the leader answers even just after a write. At a size limit, the stream
+// refuses new keys rather than delete live locks or other keys, and still
+// replaces a key with a value of the same size.
+func storeStream(name string, replicas int) jetstream.StreamConfig {
+	return jetstream.StreamConfig{
+		Name:              "KV_" + name,
+		Subjects:          []string{"$KV." + name + ".>"},
+		Storage:           jetstream.FileStorage,
+		Replicas:          replicas,
+		MaxMsgsPerSubject: 1,
+		AllowRollup:       true,
+		DenyDelete:        true,
+		AllowMsgTTL:       true,
+		Discard:           jetstream.DiscardNew,
+	}
+}
+
+// newBucket returns the bucket name of the kind of store, such as cache,
+// kept in the stream of cfg.
+func newBucket(c *conn, kind, name string, cfg jetstream.StreamConfig) *bucket {
+	requireWritable(&cfg)
+	requireSetting(cfg.Name, "Retention", &cfg.Retention, jetstream.LimitsPolicy)
+	if kind != "feature" {
+		requireSetting(cfg.Name, "AllowMsgTTL", &cfg.AllowMsgTTL, true)
+	}
+
+	return &bucket{conn: c, name: name, kind: kind, cfg: cfg}
 }
 
 // ready connects and sets up the bucket the first time it is called.
@@ -61,44 +90,13 @@ func (b *bucket) ready(ctx context.Context) (jetstream.JetStream, jetstream.Stre
 	if err != nil {
 		return nil, nil, err
 	}
-	name := "KV_" + b.name
-	subjects := []string{"$KV." + b.name + ".>"}
-	// History 1 prevents an expired value from exposing an older revision.
-	// Disable direct reads so the leader answers even just after a write.
-	stream, err := js.Stream(ctx, name)
-	switch {
-	case errors.Is(err, jetstream.ErrStreamNotFound):
-		stream, err = js.CreateStream(ctx, jetstream.StreamConfig{
-			Name:              name,
-			Subjects:          subjects,
-			Storage:           jetstream.FileStorage,
-			Replicas:          b.replicas,
-			MaxMsgsPerSubject: 1,
-			AllowRollup:       true,
-			DenyDelete:        true,
-			AllowMsgTTL:       true,
-		})
-	case err == nil:
-		cfg := stream.CachedInfo().Config
-		if !slices.Equal(cfg.Subjects, subjects) {
-			return nil, nil, fmt.Errorf("laravelnats: stream %s uses subjects %q, expected %q: choose another %s bucket", name, cfg.Subjects, subjects, b.kind)
-		}
-		if cfg.Retention != jetstream.LimitsPolicy || cfg.SubjectTransform != nil {
-			return nil, nil, fmt.Errorf("laravelnats: stream %s must use limits retention and no subject transform: choose another %s bucket", name, b.kind)
-		}
-		if !cfg.AllowRollup || !cfg.AllowMsgTTL || cfg.AllowDirect || cfg.MaxMsgsPerSubject != 1 || cfg.Replicas < b.replicas {
-			cfg.AllowMsgTTL, cfg.AllowDirect, cfg.MaxMsgsPerSubject = true, false, 1
-			cfg.AllowRollup = true
-			cfg.Replicas = max(cfg.Replicas, b.replicas)
-			stream, err = js.UpdateStream(ctx, cfg)
-		}
-		if cfg.MaxAge > 0 {
-			slog.WarnContext(ctx, "the bucket has a max age, which removes keys before they expire",
-				"store", b.kind, "bucket", b.name, "max_age", cfg.MaxAge)
-		}
-	}
+	stream, err := provision(ctx, js, b.cfg, true)
 	if err != nil {
-		return nil, nil, fmt.Errorf("laravelnats: set up the %s bucket %s: %w", b.kind, b.name, err)
+		return nil, nil, fmt.Errorf("laravelnats: set up the %s bucket %s in the stream %s: %w", b.kind, b.name, b.cfg.Name, err)
+	}
+	if age := stream.CachedInfo().Config.MaxAge; age > 0 {
+		slog.WarnContext(ctx, "the bucket has a max age, which removes keys before they expire",
+			"store", b.kind, "bucket", b.name, "max_age", age)
 	}
 	b.js, b.stream = js, stream
 
@@ -162,7 +160,7 @@ func (b *bucket) publish(ctx context.Context, msg *nats.Msg, seq *uint64) error 
 	if err != nil {
 		return err
 	}
-	opts := []jetstream.PublishOpt{jetstream.WithExpectStream("KV_" + b.name)}
+	opts := []jetstream.PublishOpt{jetstream.WithExpectStream(b.cfg.Name)}
 	if seq != nil {
 		opts = append(opts, jetstream.WithExpectLastSequencePerSubject(*seq))
 	}
@@ -206,6 +204,45 @@ func (b *bucket) purge(ctx context.Context, subject string) error {
 	return b.gone(stream.Purge(ctx, jetstream.WithPurgeSubject(subject)))
 }
 
+// Stream.Purge discards the count. With history one, a nonzero count means
+// this call removed the revision it read. The sequence bound is exclusive.
+func (b *bucket) purgeRevision(ctx context.Context, subject string, seq uint64) (bool, error) {
+	js, _, err := b.ready(ctx)
+	if err != nil {
+		return false, err
+	}
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, js.Options().DefaultTimeout)
+		defer cancel()
+	}
+	data, err := json.Marshal(jetstream.StreamPurgeRequest{Subject: subject, Sequence: seq + 1})
+	if err != nil {
+		return false, err
+	}
+	endpoint := fmt.Sprintf(server.JSApiStreamPurgeT, b.cfg.Name)
+	msg, err := js.Conn().RequestWithContext(ctx, endpoint, data)
+	if err != nil {
+		return false, b.gone(err)
+	}
+	var res struct {
+		Error   *jetstream.APIError `json:"error"`
+		Success bool                `json:"success"`
+		Purged  uint64              `json:"purged"`
+	}
+	if err := json.Unmarshal(msg.Data, &res); err != nil {
+		return false, err
+	}
+	if res.Error != nil {
+		return false, b.gone(res.Error)
+	}
+	if !res.Success {
+		return false, fmt.Errorf("laravelnats: purge failed on stream %s", b.cfg.Name)
+	}
+
+	return res.Purged > 0, nil
+}
+
 // conflicts reports whether err is a write that another write came before.
 // A replicated stream reports it with another code.
 func conflicts(err error) bool {
@@ -226,17 +263,6 @@ func message(subject string, value []byte, expires time.Time) *nats.Msg {
 		seconds := (time.Until(expires) + time.Second - 1) / time.Second
 		msg.Header.Set(jetstream.MsgTTLHeader, strconv.FormatInt(int64(max(seconds, 1)), 10))
 	}
-
-	return msg
-}
-
-// removal returns a message that removes subject's key. The server removes
-// the message itself a second later.
-func removal(subject string) *nats.Msg {
-	msg := nats.NewMsg(subject)
-	msg.Header.Set(operationHeader, "PURGE")
-	msg.Header.Set(jetstream.MsgRollup, jetstream.MsgRollupSubject)
-	msg.Header.Set(jetstream.MsgTTLHeader, "1")
 
 	return msg
 }

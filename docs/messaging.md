@@ -53,7 +53,7 @@ func (PaymentReceived) PublishDurableOn() string { return "payments.received" }
 func (e PaymentReceived) PublishID() string { return "payment-" + e.PaymentID }
 ```
 
-The dispatch waits for the stream that stores the subject to acknowledge the message, and fails when no stream stores it. It never falls back to a core publish. `PublishID() string` is optional, and the stream drops copies with the same ID within its duplicate window. For a subject of `NATS_EVENTS_SUBJECTS`, the package creates the events stream before the first publish. When the stream is gone, such as after someone deletes it while the app runs, the publish creates it again and tries once more. An event can't have both methods, and dispatching one that does fails.
+The dispatch waits for the stream that stores the subject to acknowledge the message, and fails when no stream stores it. It never falls back to a core publish. `PublishID() string` is optional, and the stream drops copies with the same ID within its duplicate window. For a [managed subject](#streams-and-retention), the package creates the events stream before the first publish. When the stream is gone, such as after someone deletes it while the app runs, the publish creates it again and tries once more. An event can't have both methods, and dispatching one that does fails.
 
 A failed publish fails the dispatch, and the event's later listeners don't run. To publish a message that isn't an event, call `laravelnats.Publish(ctx, "audit.login", v)` for a core publish, or `laravelnats.PublishDurable(ctx, "payments.refunded", v)` for a JetStream publish.
 
@@ -122,14 +122,17 @@ Core subscriptions deliver at most once.
 
 ## Durable subscriptions
 
-To resume after downtime, add `Durable` to your subscription and set the stream subjects in `.env`.
+To resume after downtime, add `Durable` to your subscription. Set the subjects in `ConfigureEvents` if the application manages the stream.
 
 ```go
-laravelnats.Event[events.PaymentReceived]("payments.received").Durable("payments"),
-```
-
-```dotenv
-NATS_EVENTS_SUBJECTS=payments.>
+laravelnats.Install(func(cfg *laravelnats.Config) {
+	cfg.ConfigureEvents = func(s *jetstream.StreamConfig) {
+		s.Subjects = []string{"payments.>"}
+	}
+	cfg.Subscriptions = []laravelnats.Subscription{
+		laravelnats.Event[events.PaymentReceived]("payments.received").Durable("payments"),
+	}
+})
 ```
 
 `Durable("payments")` creates a durable consumer on the stream that stores the subject. The consumer is named after `APP_NAME` and `payments`, such as `shop_payments`, so another app that also uses `Durable("payments")` gets every message too. Messages sent while no `nats:listen` runs wait in the stream. The consumer starts with the messages stored after it is first created, so adding a subscription doesn't replay old ones. The app's `nats:listen` processes share the consumer, so each message goes to one of them. A durable subscription can't use `Queue`.
@@ -167,14 +170,16 @@ laravelnats.Event[events.PaymentReceived]("payments.received").Durable("payments
 
 ### Streams and retention
 
-The package never creates a stream for subjects it doesn't own. Set `NATS_EVENTS_SUBJECTS` to the subjects the package's stream stores, separated by commas, and it creates `LARAVEL_EVENTS` (or `NATS_EVENTS_STREAM`) for them, with `NATS_QUEUE_REPLICAS` replicas. That stream keeps each message for 7 days, or for `NATS_EVENTS_MAX_AGE`, such as `72h` or `30d`. Set it to `0` to keep messages until the stream reaches another limit. A max age under 5 minutes also shortens the stream's duplicate window to the max age. Each process applies the value when `nats:listen` starts, or the first time it makes a durable publish to the stream, so lowering it deletes older messages then.
+Set `s.Subjects` in `ConfigureEvents` to manage `LARAVEL_EVENTS`. Use `s.Name` for another name. The application can replace the subjects and limits of an existing stream with that name if its retention policy and subject transform match. Use a separate name for each application. A durable publish to a managed subject fails if another stream receives it.
 
-To read a stream that someone else owns, leave its subjects out of `NATS_EVENTS_SUBJECTS`, and `Durable` finds it by subject. The app refuses to start `nats:listen` when no stream stores a durable subscription's subject.
+Each process applies the configuration when `nats:listen` starts or on the first durable publish to the managed stream. Lowering `s.MaxAge` deletes older messages then. The default is 7 days. Set it to `0` for no age limit. If you set `s.MaxAge` below 5 minutes in the callback, also set `s.Duplicates` to that duration or less. Alternatively, set `cfg.EventsMaxAge` before the callback to shorten the default duplicate window automatically.
 
-- **`PublishID` deduplicates only within the stream's duplicate window.** That is 5 minutes for `LARAVEL_EVENTS`, or `NATS_EVENTS_MAX_AGE` when that is shorter, and 2 minutes by default for streams you create. A repeat after the window is stored again.
-- **A stream keeps messages only up to its limits.** `LARAVEL_EVENTS` keeps them for `NATS_EVENTS_MAX_AGE`, 7 days by default. A consumer that is down longer misses the older ones, and a stream that reaches a size limit deletes its oldest messages.
+To read a stream that someone else owns, leave its subjects out of the managed stream. `Durable` finds it by subject. With no managed subjects, the package creates no events stream. The app refuses to start `nats:listen` when no stream stores a durable subscription's subject.
 
-[examples/events](../examples/events) runs a durable subscription, and [examples/stream](../examples/stream) runs `Durable("name").Fanout()`, `ReplayAll`, `ReplayFrom`, and `NATS_EVENTS_MAX_AGE`.
+- **`PublishID` deduplicates only within the stream's duplicate window.** The default is 5 minutes for `LARAVEL_EVENTS` and 2 minutes for streams you create yourself. A repeat after the window is stored again.
+- **A stream keeps messages only up to its limits.** A consumer that is down longer than the retention period misses older messages. At a size limit, the default discard policy deletes the oldest messages.
+
+[examples/events](../examples/events) runs a durable subscription, and [examples/stream](../examples/stream) demonstrates `Durable("name").Fanout()`, `ReplayAll`, `ReplayFrom` and event retention.
 
 ## Request and reply
 

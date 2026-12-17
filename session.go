@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 
 	"go.laravel.com/session"
 )
@@ -18,8 +19,8 @@ type sessionStore struct {
 
 var _ session.Store = (*sessionStore)(nil)
 
-func newSessionStore(c *conn, name string, replicas int, lifetime time.Duration) *sessionStore {
-	return &sessionStore{newBucket(c, "session", name, replicas), lifetime}
+func newSessionStore(c *conn, name string, cfg jetstream.StreamConfig, lifetime time.Duration) *sessionStore {
+	return &sessionStore{newBucket(c, "session", name, cfg), lifetime}
 }
 
 // Read returns the session id, or nil if it is missing or expired.
@@ -53,5 +54,5 @@ func (s *sessionStore) Write(ctx context.Context, id string, payload []byte, wri
 
 // Destroy removes the session id.
 func (s *sessionStore) Destroy(ctx context.Context, id string) error {
-	return s.publish(ctx, removal(s.key(escape(id))), nil)
+	return s.purge(ctx, s.key(escape(id)))
 }

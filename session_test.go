@@ -14,7 +14,7 @@ func sessionStoreOn(t *testing.T, url string, lifetime time.Duration) *sessionSt
 	t.Helper()
 	nc := mustConnect(t, url)
 
-	return newSessionStore(&conn{connect: func() (*nats.Conn, error) { return nc, nil }}, "TEST_SESSIONS", 1, lifetime)
+	return newSessionStore(&conn{connect: func() (*nats.Conn, error) { return nc, nil }}, "TEST_SESSIONS", storeStream("TEST_SESSIONS", 1), lifetime)
 }
 
 func readSession(t *testing.T, s *sessionStore, id string) string {
@@ -27,8 +27,7 @@ func readSession(t *testing.T, s *sessionStore, id string) string {
 	return string(payload)
 }
 
-// A request that overlaps a logout must not bring the session back, not
-// even after the server removes the purge marker.
+// A request that overlaps a logout must not bring the session back.
 func TestADestroyedSessionStaysDestroyed(t *testing.T) {
 	srv := runServer(t)
 	web, logout := sessionStoreOn(t, srv.ClientURL(), time.Hour), sessionStoreOn(t, srv.ClientURL(), time.Hour)
@@ -45,25 +44,27 @@ func TestADestroyedSessionStaysDestroyed(t *testing.T) {
 	}
 	cfg := logout.stream.CachedInfo().Config
 	cfg.MaxMsgsPerSubject = 2
+	cfg.MaxMsgs = 2
 	if _, err := logout.js.UpdateStream(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := web.Write(ctx, "other", []byte("keep"), session.Write{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := logout.Destroy(ctx, id); err != nil {
 		t.Fatal(err)
 	}
-	for attempt := range 2 {
-		if attempt == 1 {
-			time.Sleep(1500 * time.Millisecond)
-		}
-		if got := readSession(t, web, id); got != "" {
-			t.Fatalf("the destroyed session returned %q", got)
-		}
-		if err := web.Write(ctx, id, []byte("3"), session.Write{Existing: true}); err != nil {
-			t.Fatal(err)
-		}
-		if got := readSession(t, web, id); got != "" {
-			t.Fatalf("a write to the destroyed session brought it back with %q", got)
-		}
+	if got := readSession(t, web, "other"); got != "keep" {
+		t.Fatalf("logout changed another session to %q", got)
+	}
+	if got := readSession(t, web, id); got != "" {
+		t.Fatalf("the destroyed session returned %q", got)
+	}
+	if err := web.Write(ctx, id, []byte("3"), session.Write{Existing: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := readSession(t, web, id); got != "" {
+		t.Fatalf("a write to the destroyed session brought it back with %q", got)
 	}
 }
 

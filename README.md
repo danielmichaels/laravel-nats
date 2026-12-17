@@ -112,12 +112,13 @@ Run one example at a time. They all use port 8000. To reset an example's NATS da
 
 ## Production
 
-The embedded server is local to one host. For multiple hosts, connect every process to the same cluster. We recommend three replicas in production.
+The embedded server is local to one host. For multiple hosts, connect every process to the same cluster. We recommend setting `cfg.Driver.Replicas = 3` in `Install` for production.
 
 ```dotenv
 NATS_URL=nats://nats-1:4222,nats://nats-2:4222,nats://nats-3:4222
-NATS_QUEUE_REPLICAS=3
 ```
+
+To set storage limits or replicas for each stream and bucket, such as on a hosted account that requires `max_bytes`, use the [configuration callbacks](docs/configuration.md#configure-the-streams).
 
 Review [permissions](docs/production.md#permissions) before granting access. Anyone who can publish to the queue subjects can submit jobs for your workers to run.
 

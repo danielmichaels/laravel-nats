@@ -429,7 +429,7 @@ func consume(ctx context.Context, nc *nats.Conn, s Subscription, handle func(msg
 	stream, err := js.StreamNameBySubject(ctx, s.subject)
 	switch {
 	case errors.Is(err, jetstream.ErrStreamNotFound):
-		return nil, fmt.Errorf("laravelnats: no stream stores %s, which the durable subscription %s reads: add the subject to NATS_EVENTS_SUBJECTS, or create a stream for it", s.subject, s.durable)
+		return nil, fmt.Errorf("laravelnats: no stream stores %s, which the durable subscription %s reads: add the subject in Config.ConfigureEvents, or create a stream for it", s.subject, s.durable)
 	case err != nil:
 		return nil, fmt.Errorf("laravelnats: find the stream that stores %s: %w", s.subject, err)
 	}

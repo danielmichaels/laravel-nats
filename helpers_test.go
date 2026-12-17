@@ -47,6 +47,7 @@ func testDriver(t testing.TB, lease time.Duration, options Options) *Driver {
 	t.Cleanup(nc.Close)
 	d := New(nc, options)
 	d.lease = lease
+	d.leases.TTL = 5 * lease
 
 	return d
 }

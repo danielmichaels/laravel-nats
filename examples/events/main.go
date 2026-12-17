@@ -97,9 +97,7 @@ var prices sync.Map
 func main() {
 	laravel.Run(laravel.Options{
 		Packages: []laravel.Package{laravelnats.Install(func(cfg *laravelnats.Config) {
-			if len(cfg.EventsSubjects) == 0 {
-				cfg.EventsSubjects = []string{"payments.>"}
-			}
+			cfg.EventsSubjects = []string{"payments.>"}
 			cfg.Subscriptions = []laravelnats.Subscription{
 				laravelnats.Event[OrderProcessed]("orders.processed"),
 				laravelnats.Event[PaymentReceived]("payments.received").Durable("payments"),

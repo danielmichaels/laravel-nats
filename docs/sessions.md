@@ -16,8 +16,8 @@ The bucket `LARAVEL_SESSIONS` is the stream `KV_LARAVEL_SESSIONS`. Each session 
 
 - Each write keeps the session for `SESSION_LIFETIME`, with a `Laravel-Expires` header and a `Nats-TTL`, as the cache does. A session that is idle for longer expires, and the server removes it, so no garbage collection is needed.
 - When a request saves a session that it read at its start, the store writes only if the session still exists. It writes with `Nats-Expected-Last-Subject-Sequence`, so a request that overlaps a logout doesn't bring the session back.
-- Logout uses a subject rollup to discard all revisions of the session, even if someone raised the history after startup. The server removes the purge marker after a second.
-- The store sets up the bucket as the [cache](cache.md#how-it-maps-to-kv) does.
+- Logout purges all revisions of the session ID without writing a marker, so it can remove the session even when the bucket is full. The [purge permission](production.md#permissions) also lets the app purge the entire session bucket.
+- The store sets up the bucket as the [cache](cache.md#how-it-maps-to-kv) does. Each start applies the bucket's configuration, and `ConfigureSessions` changes it, such as to set a size limit.
 
 ## Limits of sessions
 
@@ -25,7 +25,8 @@ The bucket `LARAVEL_SESSIONS` is the stream `KV_LARAVEL_SESSIONS`. Each session 
 - **Expiry depends on each host's clock**, and **`client.Travel` doesn't move it**, as with the cache.
 - **A session holds at most the server's `max_payload`**, 1 MB by default.
 - **Purging or deleting the bucket logs out every user.** After a delete, the next request in each process fails, and the request after it creates the bucket again.
-- **A max age on the bucket ends sessions early** when it is shorter than `SESSION_LIFETIME`. The store logs a warning when it starts. Leave it unset.
-- **One replica can lose recent writes**, as the queue can. Set `NATS_QUEUE_REPLICAS=3` in production.
+- **A full bucket can refuse new sessions and updates** rather than delete the oldest sessions. Laravel can still get an error when it saves a replacement session after logout. Size `MaxBytes` for your active sessions.
+- **A max age on the bucket ends sessions early** when it is shorter than `SESSION_LIFETIME`. Each start replaces one set by hand, and the store logs a warning about one set by `ConfigureSessions`. Leave it unset.
+- **One replica can lose recent writes**, as the queue can. Set `cfg.Driver.Replicas = 3` in production.
 
 [Back to laravel-nats](../README.md)

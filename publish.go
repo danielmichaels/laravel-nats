@@ -72,7 +72,7 @@ func Publish(ctx context.Context, subject string, v any) error {
 
 // PublishDurable publishes the JSON encoding of v to the JetStream stream
 // that stores subject, and waits for the stream to acknowledge it. It fails
-// when no stream stores subject. For a subject of Config.EventsSubjects, it
+// when no stream stores subject. For a managed event subject, it
 // creates the events stream first, and again when the stream is gone. With
 // Config.Outbox, PublishDurable in a database transaction writes the
 // message to the outbox and publishes it after the commit. When the
@@ -158,7 +158,8 @@ func (c *conn) send(ctx context.Context, subject, id string, data []byte, durabl
 
 // publishDurable publishes msg to the stream that stores its subject, and
 // succeeds only when the stream acknowledges it. For a subject of the
-// events stream, it creates the stream first. When no stream answers, such
+// events stream, it creates the stream first, and the publish fails when
+// another stream stores the subject. When no stream answers, such
 // as after someone deleted the events stream, it creates the stream again
 // and publishes msg once more.
 func (c *conn) publishDurable(ctx context.Context, nc *nats.Conn, msg *nats.Msg) error {
@@ -167,12 +168,14 @@ func (c *conn) publishDurable(ctx context.Context, nc *nats.Conn, msg *nats.Msg)
 		return err
 	}
 	events := c.storesEvents(msg.Subject)
+	var opts []jetstream.PublishOpt
 	if events {
 		if err := c.eventStream(ctx, nc); err != nil {
 			return err
 		}
+		opts = append(opts, jetstream.WithExpectStream(c.events.Name))
 	}
-	_, err = js.PublishMsg(ctx, msg)
+	_, err = js.PublishMsg(ctx, msg, opts...)
 	if events && errors.Is(err, jetstream.ErrNoStreamResponse) {
 		c.eventsMu.Lock()
 		c.eventsReady = false
@@ -180,7 +183,7 @@ func (c *conn) publishDurable(ctx context.Context, nc *nats.Conn, msg *nats.Msg)
 		if err := c.eventStream(ctx, nc); err != nil {
 			return err
 		}
-		_, err = js.PublishMsg(ctx, msg)
+		_, err = js.PublishMsg(ctx, msg, opts...)
 	}
 
 	return err

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -40,18 +41,28 @@ const requestTimeout = 5 * time.Second
 type Options struct {
 	// Stream is the JetStream stream that keeps every queue's jobs. It
 	// defaults to LARAVEL_QUEUES. The driver also keeps a key-value bucket
-	// named after it with the suffix _LEASES.
+	// named after the final stream name with the suffix _LEASES.
 	Stream string
 	// Subject prefixes the subjects of every queue. It defaults to
 	// laravel.queues, so the default queue's jobs are on
 	// laravel.queues.default.jobs.
 	Subject string
-	// Replicas is the number of replicas of the stream and the bucket. It
-	// defaults to 1.
+	// Replicas is the number of replicas of the stream and the bucket. Zero
+	// keeps the replicas of an existing stream or bucket, and gives a new
+	// one 1. Any other value is applied exactly, so it can also lower them.
 	Replicas int
 	// BlockFor is how long Reserve waits for a job to be pushed when no job
 	// is available. Zero returns at once, and the worker sleeps instead.
 	BlockFor time.Duration
+	// ConfigureStream changes the stream's configuration after the driver
+	// fills it in from the settings above, such as to set MaxBytes. The
+	// stream must cover Subject. The driver keeps work queue retention,
+	// original subjects, acknowledgements, purges and scheduling enabled.
+	ConfigureStream func(*jetstream.StreamConfig)
+	// ConfigureLeases configures the lease bucket. The driver warns and
+	// ignores changes to Bucket and TTL because each stream needs its own
+	// reservation records for 5 times queue.Lease.
+	ConfigureLeases func(*jetstream.KeyValueConfig)
 }
 
 // Driver is a NATS JetStream [queue.Driver], [queue.BulkPusher], and
@@ -64,9 +75,14 @@ type Options struct {
 // reservation, because the server accepts an acknowledgement from any
 // delivery of a message.
 type Driver struct {
-	options Options
-	lease   time.Duration
-	conn    *conn
+	// stream and leases are the configurations of the stream and the lease
+	// bucket, after Options.ConfigureStream and Options.ConfigureLeases.
+	stream   jetstream.StreamConfig
+	leases   jetstream.KeyValueConfig
+	subject  string
+	blockFor time.Duration
+	lease    time.Duration
+	conn     *conn
 	// embedded reports whether the server runs in the application's
 	// processes, for the log line that describes the connection.
 	embedded bool
@@ -125,9 +141,45 @@ func newDriver(c *conn, options Options) *Driver {
 	if options.Subject == "" {
 		options.Subject = "laravel.queues"
 	}
-	options.Replicas = max(options.Replicas, 1)
+	stream := jetstream.StreamConfig{
+		Name:              options.Stream,
+		Subjects:          []string{options.Subject + ".>"},
+		Retention:         jetstream.WorkQueuePolicy,
+		Storage:           jetstream.FileStorage,
+		Replicas:          options.Replicas,
+		Duplicates:        duplicateWindow,
+		AllowRollup:       true,
+		AllowMsgSchedules: true,
+	}
+	if options.ConfigureStream != nil {
+		options.ConfigureStream(&stream)
+		requireWritable(&stream)
+		requireSetting(stream.Name, "Retention", &stream.Retention, jetstream.WorkQueuePolicy)
+		requireSetting(stream.Name, "AllowMsgSchedules", &stream.AllowMsgSchedules, true)
+		requireSetting(stream.Name, "AllowRollup", &stream.AllowRollup, true)
+	}
+	leases := jetstream.KeyValueConfig{
+		Bucket:   stream.Name + "_LEASES",
+		TTL:      5 * queue.Lease,
+		Storage:  jetstream.FileStorage,
+		Replicas: options.Replicas,
+	}
+	if options.ConfigureLeases != nil {
+		bucket, ttl := leases.Bucket, leases.TTL
+		options.ConfigureLeases(&leases)
+		if leases.Bucket != bucket {
+			slog.Warn("laravelnats: ignoring custom lease bucket because each queue stream needs its own reservations",
+				"requested", leases.Bucket, "actual", bucket)
+			leases.Bucket = bucket
+		}
+		if leases.TTL != ttl {
+			slog.Warn("laravelnats: ignoring custom lease TTL because reservation records must survive redelivery",
+				"requested", leases.TTL, "actual", ttl)
+			leases.TTL = ttl
+		}
+	}
 
-	return &Driver{options: options, lease: queue.Lease, conn: c}
+	return &Driver{stream: stream, leases: leases, subject: options.Subject, blockFor: options.BlockFor, lease: queue.Lease, conn: c}
 }
 
 // ready connects and sets up the stream and the bucket the first time it
@@ -147,37 +199,31 @@ func (d *Driver) ready(ctx context.Context) (*backend, error) {
 	if err != nil {
 		return nil, err
 	}
-	replicas, err := replicasOf(ctx, js, d.options.Stream)
+	stream, err := provision(ctx, js, d.stream, true)
 	if err != nil {
-		return nil, err
-	}
-	stream, err := js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
-		Name:              d.options.Stream,
-		Subjects:          []string{d.options.Subject + ".>"},
-		Retention:         jetstream.WorkQueuePolicy,
-		Storage:           jetstream.FileStorage,
-		Replicas:          max(replicas, d.options.Replicas),
-		Duplicates:        duplicateWindow,
-		AllowRollup:       true,
-		AllowMsgSchedules: true,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("laravelnats: create the stream %s: %w", d.options.Stream, err)
+		return nil, fmt.Errorf("laravelnats: set up the stream %s: %w", d.stream.Name, err)
 	}
 	if !stream.CachedInfo().Config.AllowMsgSchedules {
-		return nil, fmt.Errorf("laravelnats: the server didn't enable message schedules on the stream %s, which delayed jobs need: use nats-server 2.14 or later", d.options.Stream)
+		return nil, fmt.Errorf("laravelnats: the server didn't enable message schedules on the stream %s, which delayed jobs need: use nats-server 2.14 or later", d.stream.Name)
 	}
-	replicas, err = replicasOf(ctx, js, "KV_"+d.options.Stream+"_LEASES")
-	if err != nil {
-		return nil, err
-	}
-	leases, err := js.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{
-		Bucket:   d.options.Stream + "_LEASES",
-		TTL:      5 * d.lease,
-		Replicas: max(replicas, d.options.Replicas),
+	cfg := d.leases
+	var leases jetstream.KeyValue
+	err = adopt(ctx, js, jetstream.StreamConfig{
+		Name:      "KV_" + cfg.Bucket,
+		Subjects:  []string{"$KV." + cfg.Bucket + ".>"},
+		Retention: jetstream.LimitsPolicy,
+		Replicas:  cfg.Replicas,
+	}, true, func(replicas int, exists bool) (err error) {
+		cfg.Replicas = replicas
+		if exists {
+			leases, err = js.UpdateKeyValue(ctx, cfg)
+		} else {
+			leases, err = js.CreateKeyValue(ctx, cfg)
+		}
+		return err
 	})
 	if err != nil {
-		return nil, fmt.Errorf("laravelnats: create the bucket %s_LEASES: %w", d.options.Stream, err)
+		return nil, fmt.Errorf("laravelnats: set up the bucket %s: %w", cfg.Bucket, err)
 	}
 	d.backend = &backend{nc: nc, js: js, stream: stream, leases: leases, lease: d.lease}
 	server := "embedded"
@@ -185,7 +231,7 @@ func (d *Driver) ready(ctx context.Context) (*backend, error) {
 		server = nc.ConnectedUrlRedacted()
 	}
 	slog.InfoContext(ctx, "the nats queue connection is ready",
-		"server", server, "stream", d.options.Stream, "replicas", stream.CachedInfo().Config.Replicas)
+		"server", server, "stream", d.stream.Name, "replicas", stream.CachedInfo().Config.Replicas)
 	if d.embedded && d.production {
 		slog.WarnContext(ctx, "embedded NATS in production: jobs stay on this host")
 	}
@@ -193,19 +239,102 @@ func (d *Driver) ready(ctx context.Context) (*backend, error) {
 	return d.backend, nil
 }
 
-// replicasOf returns how many replicas stream has, or 0 if it doesn't
-// exist. Setup never lowers it, so an application started without
-// NATS_QUEUE_REPLICAS doesn't take replicas away that an operator added.
-func replicasOf(ctx context.Context, js jetstream.JetStream, stream string) (int, error) {
-	s, err := js.Stream(ctx, stream)
-	switch {
-	case errors.Is(err, jetstream.ErrStreamNotFound):
-		return 0, nil
-	case err != nil:
-		return 0, fmt.Errorf("laravelnats: look up the stream %s: %w", stream, err)
+func requireSetting[T comparable](stream, field string, value *T, required T) {
+	if *value != required {
+		slog.Warn("laravelnats: ignoring incompatible stream setting",
+			"stream", stream, "field", field, "requested", *value, "actual", required)
+		*value = required
+	}
+}
+
+func requireAcknowledgements(cfg *jetstream.StreamConfig) {
+	requireSetting(cfg.Name, "NoAck", &cfg.NoAck, false)
+	requireSetting(cfg.Name, "Sealed", &cfg.Sealed, false)
+}
+
+func requireWritable(cfg *jetstream.StreamConfig) {
+	requireAcknowledgements(cfg)
+	requireSetting(cfg.Name, "SubjectTransform", &cfg.SubjectTransform, nil)
+	requireSetting(cfg.Name, "DenyPurge", &cfg.DenyPurge, false)
+	requireSetting(cfg.Name, "DiscardNewPerSubject", &cfg.DiscardNewPerSubject, false)
+}
+
+// provision creates the stream of cfg, or updates the existing stream of
+// that name to cfg when [owned] accepts it. It never deletes a stream.
+func provision(ctx context.Context, js jetstream.JetStream, cfg jetstream.StreamConfig, subjects bool) (jetstream.Stream, error) {
+	var stream jetstream.Stream
+	err := adopt(ctx, js, cfg, subjects, func(replicas int, exists bool) (err error) {
+		cfg.Replicas = replicas
+		if exists {
+			stream, err = js.UpdateStream(ctx, cfg)
+		} else {
+			stream, err = js.CreateStream(ctx, cfg)
+		}
+		return err
+	})
+
+	return stream, err
+}
+
+// adopt checks the stream of want with [owned], then creates or updates
+// it with apply. When another process creates or deletes the stream
+// between the check and apply, adopt checks it again and applies once
+// more, so it never updates a stream it didn't check.
+func adopt(ctx context.Context, js jetstream.JetStream, want jetstream.StreamConfig, subjects bool, apply func(replicas int, exists bool) error) error {
+	var err error
+	for range 2 {
+		var replicas int
+		var exists bool
+		if replicas, exists, err = owned(ctx, js, want, subjects); err != nil {
+			return err
+		}
+		err = apply(replicas, exists)
+		if !errors.Is(err, jetstream.ErrStreamNameAlreadyInUse) && !errors.Is(err, jetstream.ErrStreamNotFound) &&
+			!errors.Is(err, jetstream.ErrBucketNotFound) {
+			return err
+		}
 	}
 
-	return s.CachedInfo().Config.Replicas, nil
+	return err
+}
+
+// owned returns an error when a stream named want.Name exists with other
+// retention or subject transform than want, or other subjects when
+// subjects is set, as it does when it belongs to something else.
+// Otherwise it reports whether the stream exists, and returns the replicas
+// to give it: want.Replicas when it is set, the existing stream's when it
+// is zero, and 1 for a new stream.
+func owned(ctx context.Context, js jetstream.JetStream, want jetstream.StreamConfig, subjects bool) (int, bool, error) {
+	s, err := js.Stream(ctx, want.Name)
+	switch {
+	case errors.Is(err, jetstream.ErrStreamNotFound):
+		if want.Replicas == 0 {
+			return 1, false, nil
+		}
+		return want.Replicas, false, nil
+	case err != nil:
+		return 0, false, fmt.Errorf("look up the stream %s: %w", want.Name, err)
+	}
+	cfg := s.CachedInfo().Config
+	if subjects && !sameSubjects(cfg.Subjects, want.Subjects) || cfg.Retention != want.Retention ||
+		!reflect.DeepEqual(cfg.SubjectTransform, want.SubjectTransform) {
+		return 0, true, fmt.Errorf("the stream %s exists with subjects %q and %s retention, or another subject transform, and the configuration expects subjects %q and %s retention: choose another name or change the stream yourself",
+			want.Name, cfg.Subjects, cfg.Retention, want.Subjects, want.Retention)
+	}
+	if want.Replicas == 0 {
+		return cfg.Replicas, true, nil
+	}
+
+	return want.Replicas, true, nil
+}
+
+// sameSubjects reports whether a and b hold the same subjects in any order.
+func sameSubjects(a, b []string) bool {
+	a, b = slices.Clone(a), slices.Clone(b)
+	slices.Sort(a)
+	slices.Sort(b)
+
+	return slices.Equal(a, b)
 }
 
 // consumer returns the durable consumer named durable that reads filter.
@@ -241,14 +370,14 @@ func (d *Driver) Push(ctx context.Context, name string, payload []byte, delay ti
 		return err
 	}
 	if delay <= 0 {
-		_, err = b.js.PublishMsg(ctx, d.jobMessage(name, d.jobs(name), payload))
+		_, err = b.js.PublishMsg(ctx, d.jobMessage(name, d.jobs(name), payload), jetstream.WithExpectStream(d.stream.Name))
 		return err
 	}
 
 	msg := d.jobMessage(name, d.delayed(name)+"."+nuid.Next(), payload)
 	msg.Header.Set("Nats-Schedule", "@at "+time.Now().Add(delay).UTC().Format(time.RFC3339Nano))
 	msg.Header.Set("Nats-Schedule-Target", d.jobs(name))
-	_, err = b.js.PublishMsg(ctx, msg)
+	_, err = b.js.PublishMsg(ctx, msg, jetstream.WithExpectStream(d.stream.Name))
 
 	return err
 }
@@ -280,7 +409,7 @@ func (d *Driver) PushBulk(ctx context.Context, name string, payloads [][]byte) e
 	for chunk := range slices.Chunk(payloads, bulkJobs) {
 		acks := make([]jetstream.PubAckFuture, 0, len(chunk))
 		for _, payload := range chunk {
-			ack, err := b.js.PublishMsgAsync(d.jobMessage(name, d.jobs(name), payload))
+			ack, err := b.js.PublishMsgAsync(d.jobMessage(name, d.jobs(name), payload), jetstream.WithExpectStream(d.stream.Name))
 			if err != nil {
 				return err
 			}
@@ -313,7 +442,7 @@ func (d *Driver) Reserve(ctx context.Context, queues []string) (queue.Reserved, 
 	if err != nil {
 		return nil, err
 	}
-	if d.options.BlockFor <= 0 {
+	if d.blockFor <= 0 {
 		return d.take(ctx, b, queues)
 	}
 
@@ -330,7 +459,7 @@ func (d *Driver) Reserve(ctx context.Context, queues []string) (queue.Reserved, 
 		}
 		defer func() { _ = sub.Unsubscribe() }()
 	}
-	timeout := time.NewTimer(d.options.BlockFor)
+	timeout := time.NewTimer(d.blockFor)
 	defer timeout.Stop()
 	for {
 		job, err := d.take(ctx, b, queues)
@@ -460,15 +589,15 @@ func (d *Driver) Clear(ctx context.Context, name string) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	delayed, err := purge(ctx, b.nc, d.options.Stream, d.delayed(name)+".>")
+	delayed, err := purge(ctx, b.nc, d.stream.Name, d.delayed(name)+".>")
 	if err != nil {
 		return 0, err
 	}
-	jobs, err := purge(ctx, b.nc, d.options.Stream, d.jobs(name))
+	jobs, err := purge(ctx, b.nc, d.stream.Name, d.jobs(name))
 	if err != nil {
 		return 0, err
 	}
-	if _, err := purge(ctx, b.nc, "KV_"+d.options.Stream+"_LEASES", "$KV."+d.options.Stream+"_LEASES."+token(name)+".>"); err != nil {
+	if _, err := purge(ctx, b.nc, "KV_"+d.leases.Bucket, "$KV."+d.leases.Bucket+"."+token(name)+".>"); err != nil {
 		return 0, err
 	}
 
@@ -531,11 +660,11 @@ func (d *Driver) Sizes(ctx context.Context, name string) (queue.Sizes, error) {
 }
 
 func (d *Driver) jobs(name string) string {
-	return d.options.Subject + "." + token(name) + ".jobs"
+	return d.subject + "." + token(name) + ".jobs"
 }
 
 func (d *Driver) delayed(name string) string {
-	return d.options.Subject + "." + token(name) + ".delayed"
+	return d.subject + "." + token(name) + ".delayed"
 }
 
 var plain = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)

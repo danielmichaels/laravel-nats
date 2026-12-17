@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
@@ -23,8 +24,14 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/nats-io/nkeys"
 
+	laravel "go.laravel.com"
+	"go.laravel.com/cache"
+	"go.laravel.com/config"
+	"go.laravel.com/feature"
 	"go.laravel.com/laraveltest"
 	"go.laravel.com/queue"
+	"go.laravel.com/routing"
+	"go.laravel.com/web"
 )
 
 // TestEachWayToAuthenticateRunsAJob starts a server that requires one way to
@@ -155,6 +162,93 @@ func TestEachWayToAuthenticateRunsAJob(t *testing.T) {
 	}
 }
 
+// An account that requires max bytes, as some hosted accounts do, refuses
+// a resource without a limit, and takes each limit the callbacks set.
+func TestAnAccountThatRequiresMaxBytesTakesTheConfiguredLimits(t *testing.T) {
+	operator := newOperator(t, func(a *jwt.AccountClaims) { a.Limits.MaxBytesRequired = true })
+	userJWT, userSeed := operator.user(t)
+	s := runServer(t, operator.configure)
+	env := map[string]string{
+		"NATS_URL": s.ClientURL(), "NATS_USER_JWT": userJWT, "NATS_USER_SEED": string(userSeed),
+		"CACHE_STORE": "nats", "SESSION_DRIVER": "nats", "FEATURE_STORE": "nats",
+	}
+	limits := map[string]int64{
+		"LARAVEL_QUEUES": 1 << 20, "KV_LARAVEL_QUEUES_LEASES": 2 << 20, "LARAVEL_EVENTS": 3 << 20,
+		"KV_LARAVEL_CACHE": 4 << 20, "KV_LARAVEL_SESSIONS": 5 << 20, "KV_LARAVEL_FEATURES": 6 << 20,
+	}
+	limit := func(name string) func(*jetstream.StreamConfig) {
+		return func(cfg *jetstream.StreamConfig) { cfg.MaxBytes = limits[name] }
+	}
+	limited := func(cfg *Config) {
+		cfg.PublishInTests = true
+		cfg.Driver.ConfigureStream = limit("LARAVEL_QUEUES")
+		cfg.Driver.ConfigureLeases = func(kv *jetstream.KeyValueConfig) { kv.MaxBytes = limits["KV_LARAVEL_QUEUES_LEASES"] }
+		cfg.ConfigureEvents = func(s *jetstream.StreamConfig) {
+			s.Subjects = []string{"payments.>"}
+			s.MaxBytes = limits[s.Name]
+			s.NoAck, s.Sealed = true, true
+		}
+		cfg.ConfigureCache = limit("KV_LARAVEL_CACHE")
+		cfg.ConfigureSessions = limit("KV_LARAVEL_SESSIONS")
+		cfg.ConfigureFeatures = limit("KV_LARAVEL_FEATURES")
+	}
+
+	for name, unlimited := range map[string]func(*Config){
+		"the stream": func(cfg *Config) { cfg.Driver.ConfigureStream = nil },
+		"the leases": func(cfg *Config) { cfg.Driver.ConfigureLeases = nil },
+	} {
+		client := newApp(t, env, limited, unlimited)
+		_, err := queue.Dispatch(client.Context(), recordJob{Key: t.Name() + ":" + name})
+		if apiErr, ok := errors.AsType[*jetstream.APIError](err); !ok || apiErr.ErrorCode != jetstream.ErrorCode(server.JSStreamMaxBytesRequired) {
+			t.Errorf("a dispatch without a limit on %s returned %v, want the max bytes required error", name, err)
+		}
+	}
+
+	client := laraveltest.New(t, laravel.Options{
+		Packages: []laravel.Package{Install(limited)},
+		Jobs:     []any{recordJob{}},
+		Features: []feature.Definition{newCheckout},
+		Routes: laravel.Routes{Web: func(route *routing.Router, _ *config.Config) {
+			route.Get("/visit", func(r *web.Request) *web.Response {
+				r.Session().Put("visited", true)
+				return web.Text("ok")
+			})
+		}},
+	}, laraveltest.Env(env), laraveltest.Queue("nats"))
+	assertWorkerRuns(t, client)
+	ctx := client.Context()
+	if err := PublishDurable(ctx, "payments.received", order{N: 1}); err != nil {
+		t.Errorf("PublishDurable returned %v", err)
+	}
+	if err := cache.Put(ctx, "k", 1, time.Minute); err != nil {
+		t.Errorf("cache.Put returned %v", err)
+	}
+	if res := client.Get("/visit"); res.Status != 200 {
+		t.Errorf("a visit that writes the session returned %d: %v", res.Status, res.Cause)
+	}
+	if active, err := feature.Active(ctx, newCheckout); !active || err != nil {
+		t.Errorf("the feature is active %v: %v", active, err)
+	}
+	nc, err := Connection(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	js, err := jetstream.New(nc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range limits {
+		stream, err := js.Stream(t.Context(), name)
+		if err != nil {
+			t.Errorf("look up %s: %v", name, err)
+			continue
+		}
+		if got := stream.CachedInfo().Config.MaxBytes; got != want {
+			t.Errorf("%s has max bytes %d, want %d", name, got, want)
+		}
+	}
+}
+
 func TestAnEmbeddedServerNeedsNoNetwork(t *testing.T) {
 	s := runServer(t, func(o *server.Options) { o.DontListen = true })
 	assertWorkerRuns(t, newApp(t, nil, func(cfg *Config) { cfg.Embedded = s }))
@@ -187,8 +281,8 @@ type operator struct {
 }
 
 // newOperator makes an operator and an account with JetStream for
-// decentralized JWT authentication.
-func newOperator(t *testing.T) *operator {
+// decentralized JWT authentication, after configure changes the account.
+func newOperator(t *testing.T, configure ...func(*jwt.AccountClaims)) *operator {
 	t.Helper()
 	okp, _ := nkeys.CreateOperator()
 	opub, _ := okp.PublicKey()
@@ -200,6 +294,9 @@ func newOperator(t *testing.T) *operator {
 	apub, _ := akp.PublicKey()
 	account := jwt.NewAccountClaims(apub)
 	account.Limits.JetStreamLimits = jwt.JetStreamLimits{MemoryStorage: -1, DiskStorage: -1, Streams: -1, Consumer: -1}
+	for _, change := range configure {
+		change(account)
+	}
 	ajwt, err := account.Encode(okp)
 	if err != nil {
 		t.Fatal(err)
@@ -332,8 +429,8 @@ func TestEventsWorkWithOnlyTheDocumentedPermissions(t *testing.T) {
 		}}}
 	})
 	client := newApp(t, map[string]string{
-		"NATS_URL": s.ClientURL(), "NATS_USER": "laravel", "NATS_PASSWORD": "s3cret", "NATS_EVENTS_SUBJECTS": "payments.>",
-	}, publishInTests)
+		"NATS_URL": s.ClientURL(), "NATS_USER": "laravel", "NATS_PASSWORD": "s3cret",
+	}, publishInTests, eventSubjects("payments.>"))
 	var shared, fanout atomic.Int64
 	stop := listen(t, s, client,
 		Subscribe("payments.received", func(context.Context, order) error { shared.Add(1); return nil }).Durable("payments"),

@@ -62,6 +62,7 @@ var createOrders = db.Migration{
 func main() {
 	laravel.Run(laravel.Options{
 		Packages: []laravel.Package{laravelnats.Install(func(cfg *laravelnats.Config) {
+			cfg.EventsSubjects = []string{"orders.>"}
 			cfg.Subscriptions = []laravelnats.Subscription{
 				laravelnats.Subscribe("orders.placed", shipOrder).Durable("shipping"),
 			}

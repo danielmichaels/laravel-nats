@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 
 	"go.laravel.com/cache"
 )
@@ -20,8 +21,11 @@ type cacheStore struct {
 
 var _ cache.Store = (*cacheStore)(nil)
 
-func newCacheStore(c *conn, name string, replicas int) *cacheStore {
-	return &cacheStore{newBucket(c, "cache", name, replicas)}
+func newCacheStore(c *conn, name string, cfg jetstream.StreamConfig) *cacheStore {
+	requireSetting(cfg.Name, "MaxMsgsPerSubject", &cfg.MaxMsgsPerSubject, 1)
+	requireSetting(cfg.Name, "Discard", &cfg.Discard, jetstream.DiscardNew)
+
+	return &cacheStore{newBucket(c, "cache", name, cfg)}
 }
 
 func (s *cacheStore) value(key string) string {
@@ -87,7 +91,7 @@ func (s *cacheStore) Increment(ctx context.Context, key string, by int64) (int64
 
 // Forget removes key.
 func (s *cacheStore) Forget(ctx context.Context, key string) error {
-	return s.publish(ctx, removal(s.value(key)), nil)
+	return s.purge(ctx, s.value(key))
 }
 
 // Flush removes every value and keeps the locks.
@@ -113,14 +117,22 @@ func (s *cacheStore) AcquireLock(ctx context.Context, name, owner string, ttl ti
 // when owner is empty.
 func (s *cacheStore) ReleaseLock(ctx context.Context, name, owner string) (bool, error) {
 	subject := s.lock(name)
-
-	return s.swap(ctx, subject, func(current entry) (*nats.Msg, error) {
-		if !current.live || owner != "" && string(current.value) != owner {
-			return nil, nil
+	for {
+		current, err := s.read(ctx, subject)
+		if err != nil {
+			return false, err
 		}
-
-		return removal(subject), nil
-	})
+		if !current.live || owner != "" && string(current.value) != owner {
+			return false, nil
+		}
+		released, err := s.purgeRevision(ctx, subject, current.seq)
+		if err != nil || released {
+			return released, err
+		}
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+	}
 }
 
 // LockOwner returns the owner of the lock name, or "" if nobody holds it.
