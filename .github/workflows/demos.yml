@@ -75,6 +75,7 @@ jobs:
     env:
       BRANCH: ${{ github.head_ref }}
       EXAMPLES: ${{ needs.stale.outputs.examples }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v7
         with:
