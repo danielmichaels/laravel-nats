@@ -63,9 +63,10 @@ func (s *sessionStore) Write(ctx context.Context, id string, payload []byte, wri
 	if slot, ok := ctx.Value(s).(*atomic.Pointer[revision]); ok {
 		if r := slot.Swap(nil); r != nil && r.id == id && time.Now().Before(r.expires) {
 			err := s.publish(ctx, message(subject, payload, time.Now().Add(s.lifetime)), &r.seq)
-			// The client rejects oversized messages before JetStream can
-			// check whether a logout already removed the session.
-			if !conflicts(err) && !errors.Is(err, nats.ErrMaxPayload) {
+			// Both the client and the stream can reject oversized messages
+			// before JetStream checks whether logout removed the session.
+			if !conflicts(err) && !errors.Is(err, nats.ErrMaxPayload) &&
+				!errors.Is(err, jetstream.ErrStreamMessageExceedsMaximum) {
 				return err
 			}
 		}

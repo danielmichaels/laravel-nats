@@ -11,6 +11,7 @@ import (
 
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
@@ -113,12 +114,29 @@ func TestSessionsExpireAfterTheLifetime(t *testing.T) {
 func TestALogoutDuringARequestKeepsTheSessionDestroyed(t *testing.T) {
 	srv := runServer(t)
 	web, logout := sessionStoreOn(t, srv.ClientURL(), time.Hour), sessionStoreOn(t, srv.ClientURL(), time.Hour)
+	web.cfg.MaxMsgSize = 1024
+	logout.cfg.MaxMsgSize = web.cfg.MaxMsgSize
 	id := strings.Repeat("c", 40)
-	oversized := make([]byte, server.MAX_PAYLOAD_SIZE+1)
-	for _, payload := range [][]byte{[]byte("2"), oversized} {
+	for _, tc := range []struct {
+		payload []byte
+		liveErr error
+	}{
+		{[]byte("2"), nil},
+		{make([]byte, web.cfg.MaxMsgSize+1), jetstream.ErrStreamMessageExceedsMaximum},
+		{make([]byte, server.MAX_PAYLOAD_SIZE+1), nats.ErrMaxPayload},
+	} {
 		ctx := sessionRequest(t, web)
 		if err := web.Write(ctx, id, []byte("1"), session.Write{}); err != nil {
 			t.Fatal(err)
+		}
+		if tc.liveErr != nil {
+			live := sessionRequest(t, web)
+			if _, err := web.Read(live, id); err != nil {
+				t.Fatal(err)
+			}
+			if err := web.Write(live, id, tc.payload, session.Write{Existing: true}); !errors.Is(err, tc.liveErr) {
+				t.Fatalf("saving %d bytes before logout: %v, want %v", len(tc.payload), err, tc.liveErr)
+			}
 		}
 		if got, err := web.Read(ctx, id); err != nil || string(got) != "1" {
 			t.Fatalf("Read returned %q, %v, want 1", got, err)
@@ -126,8 +144,8 @@ func TestALogoutDuringARequestKeepsTheSessionDestroyed(t *testing.T) {
 		if err := logout.Destroy(t.Context(), id); err != nil {
 			t.Fatal(err)
 		}
-		if err := web.Write(ctx, id, payload, session.Write{Existing: true}); err != nil {
-			t.Fatalf("saving %d bytes after logout: %v", len(payload), err)
+		if err := web.Write(ctx, id, tc.payload, session.Write{Existing: true}); err != nil {
+			t.Fatalf("saving %d bytes after logout: %v", len(tc.payload), err)
 		}
 		if got := readSession(t, logout, id); got != "" {
 			t.Fatalf("the request brought the destroyed session back with %q", got)
@@ -204,8 +222,5 @@ func TestOverlappingRequestsKeepTheirOwnSessionRevisions(t *testing.T) {
 	}
 	if got := readSession(t, s, id); got != "3" {
 		t.Fatalf("session after retry is %q, want 3", got)
-	}
-	if err := s.Write(second, id, make([]byte, server.MAX_PAYLOAD_SIZE+1), session.Write{Existing: true}); !errors.Is(err, nats.ErrMaxPayload) {
-		t.Fatalf("oversized save of a live session returned %v, want ErrMaxPayload", err)
 	}
 }
