@@ -221,6 +221,6 @@ err = json.Unmarshal(raw, &quote, json.RejectUnknownMembers(true))
 
 - **Messages are JSON.** The handler's type sets what decodes: unknown fields are ignored unless the subscription uses [`Strict`](#strict-decoding), missing fields are zero, and a message that doesn't decode is reported and dropped.
 - **A message holds at most the server's `max_payload`, 1 MB by default.** A larger publish fails. Put large data, such as images, somewhere else and send a reference.
-- **NATS can't be a broadcasting connection.** Laravel for Go v0.3.0 accepts only `reverb`, `log`, and `discard` for WebSockets.
+- **NATS can't be a broadcasting connection.** Laravel for Go v0.4.0 accepts only `reverb`, `log`, and `discard` for WebSockets.
 
 [Back to laravel-nats](../README.md)
