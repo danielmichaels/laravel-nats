@@ -86,3 +86,58 @@ func TestSessionsExpireAfterTheLifetime(t *testing.T) {
 		t.Errorf("Read after the lifetime returned %q, want nothing", got)
 	}
 }
+
+// A request reads its session, a logout destroys it, then the request
+// saves the session it read. The session must stay destroyed.
+func TestALogoutDuringARequestKeepsTheSessionDestroyed(t *testing.T) {
+	srv := runServer(t)
+	web, logout := sessionStoreOn(t, srv.ClientURL(), time.Hour), sessionStoreOn(t, srv.ClientURL(), time.Hour)
+	ctx := t.Context()
+	id := strings.Repeat("c", 40)
+	if err := web.Write(ctx, id, []byte("1"), session.Write{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := readSession(t, web, id); got != "1" {
+		t.Fatalf("Read returned %q, want 1", got)
+	}
+	if err := logout.Destroy(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := web.Write(ctx, id, []byte("2"), session.Write{Existing: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := readSession(t, logout, id); got != "" {
+		t.Fatalf("the request brought the destroyed session back with %q", got)
+	}
+}
+
+// Saving the session that a request read costs one write, not another read.
+func TestSavingTheSessionThatARequestReadDoesNotReadItAgain(t *testing.T) {
+	srv := runServer(t)
+	s := sessionStoreOn(t, srv.ClientURL(), time.Hour)
+	ctx := t.Context()
+	id := strings.Repeat("d", 40)
+	if err := s.Write(ctx, id, []byte("1"), session.Write{}); err != nil {
+		t.Fatal(err)
+	}
+	counter := mustConnect(t, srv.ClientURL())
+	reads, err := counter.SubscribeSync("$JS.API.STREAM.MSG.GET.>")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		readSession(t, s, id)
+		if err := s.Write(ctx, id, []byte{'2' + byte(i)}, session.Write{Existing: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := readSession(t, s, id); got != "4" {
+		t.Fatalf("the session is %q, want 4", got)
+	}
+	if err := counter.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if n, _, _ := reads.Pending(); n != 4 {
+		t.Fatalf("%d reads for 4 Reads and 3 Writes, want 4", n)
+	}
+}
