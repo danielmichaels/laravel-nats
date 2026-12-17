@@ -11,7 +11,7 @@ Register `laravelnats.Install()` in [bootstrap/app.go](../README.md#installation
 | `NATS_EMBEDDED_DIR` | Where the embedded server keeps jobs | `storage/nats` |
 | `NATS_QUEUE` | The connection's default queue | `default` |
 | `NATS_QUEUE_BLOCK_FOR` | Seconds an idle `Reserve` waits for a push | `0` |
-| `NATS_CACHE_BUCKET` | The value bucket. Locks use the same name with `_LOCKS` appended. | `LARAVEL_CACHE` |
+| `NATS_CACHE_BUCKET` | The value bucket. Locks use `LARAVEL_LOCKS` by default and `LOCKS_<bucket>` for a custom bucket. | `LARAVEL_CACHE` |
 | `NATS_SESSION_BUCKET` | The sessions' key-value bucket | `LARAVEL_SESSIONS` |
 | `NATS_FEATURE_BUCKET` | The feature flags' key-value bucket | `LARAVEL_FEATURES` |
 | `NATS_OUTBOX` | Enable the [transactional outbox](outbox.md) | `false` |
@@ -29,7 +29,7 @@ Set subjects, stream names, replicas and retention in Go. Each callback runs aft
 | `Driver.ConfigureStream` | The queue stream, `LARAVEL_QUEUES` by default. Its subjects must cover the `Driver.Subject` prefix, which defaults to `laravel.queues` |
 | `Driver.ConfigureLeases` | The queue's lease bucket, for settings such as storage limits and replicas |
 | `ConfigureEvents` | The events stream |
-| `ConfigureLocks` | The [lock bucket](cache.md#how-it-maps-to-kv), `LARAVEL_CACHE_LOCKS` by default. Its limits are independent of `ConfigureCache`. |
+| `ConfigureLocks` | The [lock bucket](cache.md#how-it-maps-to-kv), `LARAVEL_LOCKS` by default. Its limits are independent of `ConfigureCache`. |
 | `ConfigureCache`, `ConfigureSessions`, `ConfigureFeatures` | The stream behind each store's bucket |
 
 ```go
@@ -72,7 +72,7 @@ The package warns and ignores changes to required settings. Other callback setti
 | Cache and locks | `MaxMsgsPerSubject = 1` so only the current revision is visible |
 | Locks | `DiscardNew` so a full bucket cannot evict live locks |
 
-Each queue stream has its own lease bucket, named `<stream>_LEASES` after `ConfigureStream` runs. Two streams can assign the same sequence number to different jobs, so sharing reservation records could cause a worker to skip a job. The driver keeps each record for 5 times `queue.Lease` to cover redelivery. If `ConfigureLeases` changes `Bucket` or `TTL`, the driver logs a warning for each changed field at construction and ignores only those changes.
+The driver chooses the lease bucket after `ConfigureStream` runs. `LARAVEL_QUEUES` uses `LARAVEL_LEASES` and custom streams use `LEASES_<stream>`. Two streams can assign the same sequence number to different jobs, so sharing reservation records could cause a worker to skip a job. The driver keeps each record for 5 times `queue.Lease` to cover redelivery. If `ConfigureLeases` changes `Bucket` or `TTL`, the driver logs a warning for each changed field at construction and ignores only those changes.
 
 The queue stream, lease bucket and store buckets keep their subjects. The package refuses to change an existing stream of the same name with other subjects, retention or subject transform. **The application owns the events stream by name** and can replace its subjects and limits. Use a distinct name for each application sharing an account unless they deliberately manage the same stream.
 

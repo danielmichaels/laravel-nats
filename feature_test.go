@@ -139,6 +139,7 @@ func TestFeatureScansReachOnlyStoredValues(t *testing.T) {
 	values := []struct{ feature, scope, value string }{
 		{"new.api", "User|1", "true"},
 		{"new.api", "User|2", "true"},
+		{"new.api", "User.2", "true"},
 		{"new", "User|1", `"blue"`},
 		{"banner", "__laravel_global", "true"},
 	}
@@ -147,17 +148,24 @@ func TestFeatureScansReachOnlyStoredValues(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if subjects, err := s.subjects(ctx, s.key("*", "User", "1")); err != nil || len(subjects) != 2 {
+		t.Fatalf("expected two features for User 1, got %v, %v", subjects, err)
+	}
 	if err := s.Forget(ctx, "new.api", "User|2"); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.UpdateAll(ctx, "new.api", []byte("false")); err != nil {
 		t.Fatal(err)
 	}
-	stored, err := s.Get(ctx, []string{"new.api", "new"}, []string{"User|1", "User|2"})
+	stored, err := s.Get(ctx, []string{"new.api", "new"}, []string{"User|1", "User|2", "User.2"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := map[feature.Pair]string{{Feature: "new.api", Scope: "User|1"}: "false", {Feature: "new", Scope: "User|1"}: `"blue"`}
+	want := map[feature.Pair]string{
+		{Feature: "new.api", Scope: "User|1"}: "false",
+		{Feature: "new.api", Scope: "User.2"}: "false",
+		{Feature: "new", Scope: "User|1"}:     `"blue"`,
+	}
 	if len(stored) != len(want) {
 		t.Errorf("after Forget and UpdateAll, Get returned %d values, want %d: %q", len(stored), len(want), stored)
 	}

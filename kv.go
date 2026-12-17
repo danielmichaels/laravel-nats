@@ -278,16 +278,26 @@ const longKey = 512
 // escaped becomes =H and its SHA-256, which no other key escapes to either,
 // because H isn't a hex digit.
 func escape(key string) string {
-	token := escapeToken(key)
-	if len(token) > longKey {
+	return hashLong(key, escapeBytes(key, "/"), longKey)
+}
+
+func escapeDotted(key string) string {
+	if strings.HasPrefix(key, ".") || strings.HasSuffix(key, ".") || strings.Contains(key, "..") {
+		return escape(key)
+	}
+	return hashLong(key, escapeBytes(key, "/."), longKey)
+}
+
+func hashLong(key, encoded string, limit int) string {
+	if len(encoded) > limit {
 		sum := sha256.Sum256([]byte(key))
 		return "=H" + hex.EncodeToString(sum[:])
 	}
 
-	return token
+	return encoded
 }
 
-func escapeToken(key string) string {
+func escapeBytes(key, extra string) string {
 	if key == "" {
 		return "="
 	}
@@ -295,7 +305,7 @@ func escapeToken(key string) string {
 	for i := range len(key) {
 		c := key[i]
 		switch {
-		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9', c == '-', c == '_', c == '/':
+		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9', c == '-', c == '_', strings.IndexByte(extra, c) >= 0:
 			b.WriteByte(c)
 		default:
 			fmt.Fprintf(&b, "=%02X", c)

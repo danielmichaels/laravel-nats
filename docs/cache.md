@@ -17,7 +17,7 @@ The store uses the same connection as the queue and the events, and connects the
 
 ## How it maps to KV
 
-`NATS_CACHE_BUCKET` names the value bucket, `LARAVEL_CACHE` by default. The lock bucket adds `_LOCKS`, so its default name is `LARAVEL_CACHE_LOCKS`. Each bucket is created on first use. A full cache does not prevent new locks unless the account or server also runs out of space.
+The default buckets are `LARAVEL_CACHE` for values and `LARAVEL_LOCKS` for locks. A custom `NATS_CACHE_BUCKET` gets its own lock bucket. For example, `NATS_CACHE_BUCKET=PIZZA` uses `PIZZA` and `LOCKS_PIZZA`. Each bucket is created on first use. A full cache does not prevent new locks unless the account or server also runs out of space.
 
 Set limits independently with [ConfigureCache and ConfigureLocks](configuration.md#configure-the-streams). For example, to evict old values but keep live locks:
 
@@ -33,12 +33,28 @@ laravelnats.Install(func(cfg *laravelnats.Config) {
 })
 ```
 
-KV keys allow only letters, digits, and `-_/=.`, so the store writes each other byte, and `=` and `.`, as `=XX`. Read `users:count` with the default prefix like this:
+Laravel adds `CACHE_PREFIX` before the store encodes a key or lock name. Laravel's default prefix, `<app>_cache_`, has no trailing dot, so it joins the first part of every name into one token. Set `CACHE_PREFIX=<app>.`, such as `CACHE_PREFIX=pizza.`, to filter on `pizza.>`. With `CACHE_PREFIX=pizza.`, a lock named `claim.orders.1.kitchen` uses `$KV.LARAVEL_LOCKS.pizza.claim.orders.1.kitchen`. Subscribe to `$KV.LARAVEL_LOCKS.pizza.claim.orders.1.*` to see every claim on order 1.
+
+The store keeps letters, digits, `-`, `_`, `/`, and dots. If the prefixed name starts or ends with a dot or contains `..`, the store writes all its dots as `=2E`. It writes every other byte, including `=`, `*`, and `>`, as `=XX`. Read `users:count` with the default prefix like this:
 
 ```shell
 nats kv ls LARAVEL_CACHE
 nats kv get LARAVEL_CACHE 'laravel_cache_users=3Acount'
 ```
+
+The store recognises these names immediately after `CACHE_PREFIX`. With `CACHE_PREFIX=pizza.`, use the following filters to watch writes:
+
+| Laravel name | NATS filter |
+|---|---|
+| `framework/schedule-<hash>:overlap` | `$KV.LARAVEL_LOCKS.pizza.=schedule.*.overlap` |
+| `framework/command:<length>:<command>` | `$KV.LARAVEL_LOCKS.pizza.=command.>` |
+| `laravel:unique:<length>:<job>:<id>` | `$KV.LARAVEL_LOCKS.pizza.=laravel.unique.>` |
+| `laravel:debounce:<job>:<id>` | `$KV.LARAVEL_CACHE.pizza.=laravel.debounce.>` |
+| `laravel:flexible:created:orders.1` | `$KV.LARAVEL_CACHE.pizza.=laravel.flexible.created.orders.*` |
+
+These rules also apply to application keys with the same prefixes. The leading `=` distinguishes the marker from a literal name: `laravel:queue-restart` becomes `pizza.=laravel.queue-restart`, `laravel.queue-restart` stays `pizza.laravel.queue-restart`, and `=laravel.queue-restart` becomes `pizza.=3Dlaravel.queue-restart`. Colons separate fields and dots inside fields are escaped. The `flexible:created:` and `flexible:lock:` suffixes are application keys, so they keep their dotted hierarchy.
+
+## How the store updates keys
 
 - Each message has a `Laravel-Expires` header in Unix milliseconds, and each read compares it with the clock. The server also removes the message with a `Nats-TTL`, rounded up to whole seconds, so expired keys don't pile up and no pruning is needed.
 - `Add`, `CompareAndSwap`, `Increment`, and `AcquireLock` read the key, then write with `Nats-Expected-Last-Subject-Sequence` set to the sequence they read. If another process wrote the key in between, the server refuses the write, and the store reads again and retries.
@@ -62,7 +78,7 @@ nats kv get LARAVEL_CACHE 'laravel_cache_users=3Acount'
 - **Long keys are hashed.** A subject must fit the server's 4 KB control line, so a key longer than 512 bytes once escaped is stored under `=H` and its SHA-256. `nats kv ls` shows the hash rather than the key.
 - **A value holds at most the server's `max_payload`**, 1 MB by default.
 - **Other KV clients ignore `Laravel-Expires`.** `nats kv get` can show a value for up to a second after it expired, until the server removes it.
-- **Purging or deleting `KV_LARAVEL_CACHE_LOCKS` releases every lock.** `OnOneRunner` can run a task twice and `WithoutOverlapping` can let runs overlap.
+- **Purging or deleting `KV_LARAVEL_LOCKS` releases every lock.** `OnOneRunner` can run a task twice and `WithoutOverlapping` can let runs overlap.
 - **Leave `MaxAge` unset on locks.** A shorter limit removes a lock before its owner expects it to expire. A `MaxAge` set on cache values has no effect on locks.
 - **One replica can lose recent writes**, as the queue can. Set `cfg.Driver.Replicas = 3` in production.
 

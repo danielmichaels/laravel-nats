@@ -89,7 +89,7 @@ func TestTheDriverUsesTheConfiguredStreamAndBucket(t *testing.T) {
 	if _, err := again.ready(t.Context()); err != nil {
 		t.Fatalf("a second start with the same configuration returned %v", err)
 	}
-	for name, want := range map[string]int64{"RENAMED": 1 << 20, "KV_RENAMED_LEASES": 2 << 20} {
+	for name, want := range map[string]int64{"RENAMED": 1 << 20, "KV_LEASES_RENAMED": 2 << 20} {
 		s, err := d.backend.js.Stream(t.Context(), name)
 		if err != nil {
 			t.Fatal(err)
@@ -98,7 +98,7 @@ func TestTheDriverUsesTheConfiguredStreamAndBucket(t *testing.T) {
 			t.Errorf("%s has max bytes %d, want %d", name, got, want)
 		}
 	}
-	leases, err := d.backend.js.Stream(t.Context(), "KV_RENAMED_LEASES")
+	leases, err := d.backend.js.Stream(t.Context(), "KV_LEASES_RENAMED")
 	if err != nil {
 		t.Fatal(err)
 	}

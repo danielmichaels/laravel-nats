@@ -28,11 +28,21 @@ Zero preserves the replica count of an existing stream or bucket. An explicit `c
 
 ## How it maps to JetStream
 
-- One work-queue stream holds every queue. Queue `q` publishes jobs to `<prefix>.q.jobs`. A durable pull consumer named `q` reads them, with `AckWait` set to `queue.Lease`.
+One work-queue stream holds every queue. With the default prefix, the queue `pizza.orders` uses these subjects:
+
+| Subject | Purpose |
+|---|---|
+| `laravel.queues.jobs.pizza.orders` | Jobs ready for a worker |
+| `laravel.queues.delayed.pizza.orders.<id>` | One schedule per delayed job |
+| `$KV.LARAVEL_LEASES.pizza.orders.<sequence>` | The reservation for one job |
+
+Queue names keep their dots, as [cache keys](cache.md#how-it-maps-to-kv) do. The durable pull consumer name must be a single token without slashes, so `pizza.orders` becomes `pizza=2Eorders`. The driver hashes long names to fit the server's name limit.
+
+- The consumer reads only that queue's jobs, with `AckWait` set to `queue.Lease`.
 - `Reserve` fetches from each queue in the order given, so the first queue with a job wins.
 - `Delete` sends `+ACK` and `Release` sends `-NAK` with a delay. `Renew` sends `+WPI`. `Attempts` is the server's delivery count.
 - A delayed `Push` publishes a message schedule (`Nats-Schedule: @at …`). The server publishes it to the queue when it comes due. The job is never delivered early, and its first run is attempt 1.
-- A job dispatched with `queue.DeduplicationID(id)` is published with `Nats-Msg-Id: <prefix>.q.jobs id`, so each queue has its own IDs. The stream drops a job whose ID it stored in the last 5 minutes, the same window as SQS. This holds for delayed jobs too, and the server removes the ID when a delayed job comes due, so the due job isn't dropped.
+- A job dispatched with `queue.DeduplicationID(id)` is published with `Nats-Msg-Id: <prefix>.jobs.<queue> id`, so each queue has its own IDs. The stream drops a job whose ID it stored in the last 5 minutes, the same window as SQS. This holds for delayed jobs too, and the server removes the ID when a delayed job comes due, so the due job isn't dropped.
 - A key-value bucket records which delivery holds each job. The server accepts an ack from any delivery of a message, including a stale one. The bucket lets a lapsed worker's `Renew`, `Delete`, and `Release` return false.
 - `Clear` purges the queue's job and schedule subjects and returns the purged count.
 

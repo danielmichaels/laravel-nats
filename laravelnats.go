@@ -88,8 +88,8 @@ type Config struct {
 	// stream reaches another limit.
 	EventsMaxAge time.Duration
 
-	// CacheBucket names the value bucket. Locks use CacheBucket + "_LOCKS".
-	// NATS_CACHE_BUCKET sets it, and it defaults to LARAVEL_CACHE.
+	// CacheBucket defaults to LARAVEL_CACHE with locks in LARAVEL_LOCKS.
+	// A custom NATS_CACHE_BUCKET uses LOCKS_<bucket>.
 	CacheBucket string
 	// SessionBucket is the key-value bucket of the nats session store.
 	// NATS_SESSION_BUCKET sets it, and it defaults to LARAVEL_SESSIONS. It
@@ -112,7 +112,7 @@ type Config struct {
 	// per key and message TTLs.
 	ConfigureCache func(*jetstream.StreamConfig)
 	// ConfigureLocks changes the stream of the cache's lock bucket,
-	// CacheBucket + "_LOCKS". The store keeps DiscardNew, so a full bucket
+	// LARAVEL_LOCKS by default. The store keeps DiscardNew, so a full bucket
 	// refuses new locks and never evicts a live one, and one revision per
 	// key, so a release checks only the current owner. Leave MaxAge unset,
 	// because it removes locks before they expire.
@@ -233,7 +233,10 @@ func (p *Package) Register(app *laravel.Registrar) error {
 	}
 	d := newDriver(c, cfg.Driver)
 	cache := storeStream(cfg.CacheBucket, cfg.Driver.Replicas)
-	lockBucket := cfg.CacheBucket + "_LOCKS"
+	lockBucket := "LOCKS_" + cfg.CacheBucket
+	if cfg.CacheBucket == "LARAVEL_CACHE" {
+		lockBucket = "LARAVEL_LOCKS"
+	}
 	locks := storeStream(lockBucket, cfg.Driver.Replicas)
 	sessions := storeStream(cfg.SessionBucket, cfg.Driver.Replicas)
 	features := storeStream(cfg.FeatureBucket, cfg.Driver.Replicas)
@@ -275,7 +278,7 @@ func (p *Package) Register(app *laravel.Registrar) error {
 	d.embedded = shared || cfg.Embedded != nil
 	d.production = app.Config().App.Env == config.Production
 	app.QueueConnection("nats", queue.Connection{Driver: d, Queue: cfg.Queue})
-	app.CacheStore("nats", newCacheStore(c, cfg.CacheBucket, cache, locks))
+	app.CacheStore("nats", newCacheStore(c, cfg.CacheBucket, lockBucket, app.Config().Cache.Prefix, cache, locks))
 	app.SessionStore("nats", newSessionStore(c, cfg.SessionBucket, sessions, app.Config().Session.Lifetime))
 	app.FeatureStore("nats", newFeatureStore(c, cfg.FeatureBucket, features))
 	app.Services(c)
