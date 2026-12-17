@@ -2,13 +2,15 @@ package laravelnats
 
 import (
 	"context"
-	"sync"
+	"errors"
+	"sync/atomic"
 	"time"
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"go.laravel.com/session"
+	"go.laravel.com/web"
 )
 
 // sessionStore is a [session.Store] that keeps each session under its ID in
@@ -16,21 +18,13 @@ import (
 type sessionStore struct {
 	*bucket
 	lifetime time.Duration
-
-	// found is the revision that Read last found of each live session, so
-	// the Write at the end of the same request doesn't read it again.
-	mu    sync.Mutex
-	found map[string]revision
 }
 
 type revision struct {
+	id      string
 	seq     uint64
 	expires time.Time
 }
-
-// foundMax bounds found, which keeps a revision until its Write. Requests
-// that fail before they write leave theirs behind.
-const foundMax = 4096
 
 var _ session.Store = (*sessionStore)(nil)
 
@@ -38,20 +32,22 @@ func newSessionStore(c *conn, name string, cfg jetstream.StreamConfig, lifetime 
 	return &sessionStore{bucket: newBucket(c, "session", name, cfg), lifetime: lifetime}
 }
 
+// StartSession passes the same context to Read and Write, but only passes
+// the session payload back to the store. Keep the revision on that request.
+func (s *sessionStore) trackRevision(r *web.Request, next web.Next) *web.Response {
+	ctx := context.WithValue(r.Context(), s, new(atomic.Pointer[revision]))
+	return next(r.WithContext(ctx))
+}
+
 // Read returns the session id, or nil if it is missing or expired.
 func (s *sessionStore) Read(ctx context.Context, id string) ([]byte, error) {
-	subject := s.key(escape(id))
-	e, err := s.read(ctx, subject)
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	e, err := s.read(ctx, s.key(escape(id)))
 	if err != nil || !e.live {
-		delete(s.found, subject)
 		return nil, err
 	}
-	if s.found == nil || len(s.found) >= foundMax {
-		s.found = make(map[string]revision)
+	if slot, ok := ctx.Value(s).(*atomic.Pointer[revision]); ok {
+		slot.Store(&revision{id, e.seq, e.expires})
 	}
-	s.found[subject] = revision{e.seq, e.expires}
 
 	return e.value, nil
 }
@@ -64,18 +60,14 @@ func (s *sessionStore) Write(ctx context.Context, id string, payload []byte, wri
 	if !write.Existing {
 		return s.publish(ctx, message(subject, payload, time.Now().Add(s.lifetime)), nil)
 	}
-	// The revision that Read found is still the session when the server
-	// accepts it as the key's last sequence. A write, a logout, or the
-	// server's expiry since then makes the server refuse, and the session
-	// is read again.
-	s.mu.Lock()
-	r, ok := s.found[subject]
-	delete(s.found, subject)
-	s.mu.Unlock()
-	if ok && time.Now().Before(r.expires) {
-		err := s.publish(ctx, message(subject, payload, time.Now().Add(s.lifetime)), &r.seq)
-		if !conflicts(err) {
-			return err
+	if slot, ok := ctx.Value(s).(*atomic.Pointer[revision]); ok {
+		if r := slot.Swap(nil); r != nil && r.id == id && time.Now().Before(r.expires) {
+			err := s.publish(ctx, message(subject, payload, time.Now().Add(s.lifetime)), &r.seq)
+			// The client rejects oversized messages before JetStream can
+			// check whether a logout already removed the session.
+			if !conflicts(err) && !errors.Is(err, nats.ErrMaxPayload) {
+				return err
+			}
 		}
 	}
 	_, err := s.swap(ctx, subject, func(current entry) (*nats.Msg, error) {

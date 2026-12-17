@@ -27,6 +27,7 @@ import (
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
 	"go.laravel.com/queue"
+	"go.laravel.com/web"
 )
 
 // Config is the package's settings.
@@ -279,7 +280,13 @@ func (p *Package) Register(app *laravel.Registrar) error {
 	d.production = app.Config().App.Env == config.Production
 	app.QueueConnection("nats", queue.Connection{Driver: d, Queue: cfg.Queue})
 	app.CacheStore("nats", newCacheStore(c, cfg.CacheBucket, lockBucket, app.Config().Cache.Prefix, cache, locks))
-	app.SessionStore("nats", newSessionStore(c, cfg.SessionBucket, sessions, app.Config().Session.Lifetime))
+	store := newSessionStore(c, cfg.SessionBucket, sessions, app.Config().Session.Lifetime)
+	app.SessionStore("nats", store)
+	if app.Config().Session.Driver == "nats" {
+		app.Middleware(func(m *laravel.Middleware) {
+			m.Web.Prepend(web.MiddlewareFunc(store.trackRevision))
+		})
+	}
 	app.FeatureStore("nats", newFeatureStore(c, cfg.FeatureBucket, features))
 	app.Services(c)
 	if cfg.Outbox {

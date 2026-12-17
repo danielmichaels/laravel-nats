@@ -1,13 +1,23 @@
 package laravelnats
 
 import (
+	"context"
+	"errors"
+	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 
+	laravel "go.laravel.com"
+	"go.laravel.com/config"
+	"go.laravel.com/laraveltest"
+	"go.laravel.com/routing"
 	"go.laravel.com/session"
+	"go.laravel.com/web"
 )
 
 func sessionStoreOn(t *testing.T, url string, lifetime time.Duration) *sessionStore {
@@ -68,18 +78,29 @@ func TestADestroyedSessionStaysDestroyed(t *testing.T) {
 	}
 }
 
+func sessionRequest(t *testing.T, s *sessionStore) context.Context {
+	t.Helper()
+	r := web.NewRequest(httptest.NewRequestWithContext(t.Context(), "GET", "/", nil))
+	s.trackRevision(r, func(req *web.Request) *web.Response {
+		r = req
+		return web.Text("")
+	})
+	return r.Context()
+}
+
 // The server counts TTLs in whole seconds, and session lifetimes don't.
 func TestSessionsExpireAfterTheLifetime(t *testing.T) {
 	s := sessionStoreOn(t, runServer(t).ClientURL(), 300*time.Millisecond)
+	ctx := sessionRequest(t, s)
 	id := strings.Repeat("b", 40)
 	if err := s.Write(t.Context(), id, []byte("1"), session.Write{}); err != nil {
 		t.Fatal(err)
 	}
-	if got := readSession(t, s, id); got != "1" {
-		t.Fatalf("Read right after Write returned %q, want 1", got)
+	if got, err := s.Read(ctx, id); err != nil || string(got) != "1" {
+		t.Fatalf("Read right after Write returned %q, %v, want 1", got, err)
 	}
 	time.Sleep(400 * time.Millisecond)
-	if err := s.Write(t.Context(), id, []byte("2"), session.Write{Existing: true}); err != nil {
+	if err := s.Write(ctx, id, []byte("2"), session.Write{Existing: true}); err != nil {
 		t.Fatal(err)
 	}
 	if got := readSession(t, s, id); got != "" {
@@ -92,52 +113,99 @@ func TestSessionsExpireAfterTheLifetime(t *testing.T) {
 func TestALogoutDuringARequestKeepsTheSessionDestroyed(t *testing.T) {
 	srv := runServer(t)
 	web, logout := sessionStoreOn(t, srv.ClientURL(), time.Hour), sessionStoreOn(t, srv.ClientURL(), time.Hour)
-	ctx := t.Context()
 	id := strings.Repeat("c", 40)
-	if err := web.Write(ctx, id, []byte("1"), session.Write{}); err != nil {
-		t.Fatal(err)
-	}
-	if got := readSession(t, web, id); got != "1" {
-		t.Fatalf("Read returned %q, want 1", got)
-	}
-	if err := logout.Destroy(ctx, id); err != nil {
-		t.Fatal(err)
-	}
-	if err := web.Write(ctx, id, []byte("2"), session.Write{Existing: true}); err != nil {
-		t.Fatal(err)
-	}
-	if got := readSession(t, logout, id); got != "" {
-		t.Fatalf("the request brought the destroyed session back with %q", got)
+	oversized := make([]byte, server.MAX_PAYLOAD_SIZE+1)
+	for _, payload := range [][]byte{[]byte("2"), oversized} {
+		ctx := sessionRequest(t, web)
+		if err := web.Write(ctx, id, []byte("1"), session.Write{}); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := web.Read(ctx, id); err != nil || string(got) != "1" {
+			t.Fatalf("Read returned %q, %v, want 1", got, err)
+		}
+		if err := logout.Destroy(t.Context(), id); err != nil {
+			t.Fatal(err)
+		}
+		if err := web.Write(ctx, id, payload, session.Write{Existing: true}); err != nil {
+			t.Fatalf("saving %d bytes after logout: %v", len(payload), err)
+		}
+		if got := readSession(t, logout, id); got != "" {
+			t.Fatalf("the request brought the destroyed session back with %q", got)
+		}
 	}
 }
 
-// Saving the session that a request read costs one write, not another read.
-func TestSavingTheSessionThatARequestReadDoesNotReadItAgain(t *testing.T) {
-	srv := runServer(t)
-	s := sessionStoreOn(t, srv.ClientURL(), time.Hour)
-	ctx := t.Context()
-	id := strings.Repeat("d", 40)
-	if err := s.Write(ctx, id, []byte("1"), session.Write{}); err != nil {
-		t.Fatal(err)
-	}
-	counter := mustConnect(t, srv.ClientURL())
+func countSessionReads(t *testing.T, url string) func() int {
+	t.Helper()
+	counter := mustConnect(t, url)
 	reads, err := counter.SubscribeSync("$JS.API.STREAM.MSG.GET.>")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i := range 3 {
-		readSession(t, s, id)
-		if err := s.Write(ctx, id, []byte{'2' + byte(i)}, session.Write{Existing: true}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if got := readSession(t, s, id); got != "4" {
-		t.Fatalf("the session is %q, want 4", got)
-	}
 	if err := counter.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	if n, _, _ := reads.Pending(); n != 4 {
-		t.Fatalf("%d reads for 4 Reads and 3 Writes, want 4", n)
+	return func() int {
+		t.Helper()
+		if err := counter.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		n, _, err := reads.Pending()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+}
+
+func TestSavingTheSessionThatARequestReadDoesNotReadItAgain(t *testing.T) {
+	url := runServer(t).ClientURL()
+	client := laraveltest.New(t, laravel.Options{
+		Packages: []laravel.Package{Install()},
+		Routes: laravel.Routes{Web: func(route *routing.Router, _ *config.Config) {
+			route.Get("/visits", func(r *web.Request) *web.Response {
+				visits, _ := r.Session().Value[int]("visits")
+				r.Session().Put("visits", visits+1)
+				return web.Text(strconv.Itoa(visits + 1))
+			})
+		}},
+	}, laraveltest.Env(map[string]string{"NATS_URL": url, "SESSION_DRIVER": "nats", "SESSION_ENCRYPT": "true"}))
+	reads := countSessionReads(t, url)
+	for want := 1; want <= 4; want++ {
+		if res := client.Get("/visits"); res.Status != 200 || res.Body != strconv.Itoa(want) {
+			t.Fatalf("visit %d returned %d %q: %v", want, res.Status, res.Body, res.Cause)
+		}
+	}
+	if n := reads(); n != 3 {
+		t.Fatalf("%d reads for one new session and three updates, want 3", n)
+	}
+}
+
+func TestOverlappingRequestsKeepTheirOwnSessionRevisions(t *testing.T) {
+	srv := runServer(t)
+	s := sessionStoreOn(t, srv.ClientURL(), time.Hour)
+	id := strings.Repeat("d", 40)
+	first, second := sessionRequest(t, s), sessionRequest(t, s)
+	reads := countSessionReads(t, srv.ClientURL())
+	for i, ctx := range []context.Context{first, second} {
+		value := strconv.Itoa(i + 1)
+		if err := s.Write(t.Context(), id, []byte(value), session.Write{}); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := s.Read(ctx, id); err != nil || string(got) != value {
+			t.Fatalf("Read returned %q, %v, want %s", got, err, value)
+		}
+	}
+	if err := s.Write(first, id, []byte("3"), session.Write{Existing: true}); err != nil {
+		t.Fatal(err)
+	}
+	if n := reads(); n != 3 {
+		t.Fatalf("%d reads, want two requests and one retry for the stale first revision", n)
+	}
+	if got := readSession(t, s, id); got != "3" {
+		t.Fatalf("session after retry is %q, want 3", got)
+	}
+	if err := s.Write(second, id, make([]byte, server.MAX_PAYLOAD_SIZE+1), session.Write{Existing: true}); !errors.Is(err, nats.ErrMaxPayload) {
+		t.Fatalf("oversized save of a live session returned %v, want ErrMaxPayload", err)
 	}
 }
