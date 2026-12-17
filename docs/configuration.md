@@ -11,7 +11,7 @@ Register `laravelnats.Install()` in [bootstrap/app.go](../README.md#installation
 | `NATS_EMBEDDED_DIR` | Where the embedded server keeps jobs | `storage/nats` |
 | `NATS_QUEUE` | The connection's default queue | `default` |
 | `NATS_QUEUE_BLOCK_FOR` | Seconds an idle `Reserve` waits for a push | `0` |
-| `NATS_CACHE_BUCKET` | The cache's key-value bucket | `LARAVEL_CACHE` |
+| `NATS_CACHE_BUCKET` | The value bucket. Locks use the same name with `_LOCKS` appended. | `LARAVEL_CACHE` |
 | `NATS_SESSION_BUCKET` | The sessions' key-value bucket | `LARAVEL_SESSIONS` |
 | `NATS_FEATURE_BUCKET` | The feature flags' key-value bucket | `LARAVEL_FEATURES` |
 | `NATS_OUTBOX` | Enable the [transactional outbox](outbox.md) | `false` |
@@ -22,13 +22,14 @@ For external servers, use **nats-server 2.14 or later**. The package does not ch
 
 ## Configure the streams
 
-Set subjects, stream names, replicas and retention in Go. Each callback runs after the package applies your `Install` settings. `cfg.Driver.Replicas` sets the initial replica count for all six resources. Each callback can override it. Zero keeps the existing count or creates a new resource with one replica.
+Set subjects, stream names, replicas and retention in Go. Each callback runs after the package applies your `Install` settings. `cfg.Driver.Replicas` sets the initial replica count for each resource. Each callback can override it. Zero keeps the existing count or creates a new resource with one replica.
 
 | Field | Resource |
 | --- | --- |
 | `Driver.ConfigureStream` | The queue stream, `LARAVEL_QUEUES` by default. Its subjects must cover the `Driver.Subject` prefix, which defaults to `laravel.queues` |
 | `Driver.ConfigureLeases` | The queue's lease bucket, for settings such as storage limits and replicas |
 | `ConfigureEvents` | The events stream |
+| `ConfigureLocks` | The [lock bucket](cache.md#how-it-maps-to-kv), `LARAVEL_CACHE_LOCKS` by default. Its limits are independent of `ConfigureCache`. |
 | `ConfigureCache`, `ConfigureSessions`, `ConfigureFeatures` | The stream behind each store's bucket |
 
 ```go
@@ -43,6 +44,7 @@ laravelnats.Install(func(cfg *laravelnats.Config) {
 		s.MaxBytes = humanize.GiByte
 	}
 	cfg.ConfigureCache = limit(512 * humanize.MiByte)
+	cfg.ConfigureLocks = limit(16 * humanize.MiByte)
 	cfg.ConfigureSessions = limit(512 * humanize.MiByte)
 	cfg.ConfigureFeatures = limit(64 * humanize.MiByte)
 })
@@ -66,8 +68,9 @@ The package warns and ignores changes to required settings. Other callback setti
 | Queue and stores | No `SubjectTransform`, `DenyPurge` or `DiscardNewPerSubject`. Consumers and keys use their original subjects, clear operations need purge access and stores must replace keys. |
 | Queue | `WorkQueuePolicy`, `AllowMsgSchedules` and `AllowRollup` so jobs can wait for workers and delayed jobs can run. JetStream rejects `DiscardNew` with schedules. |
 | Stores | `LimitsPolicy` so keys stay readable without a consumer |
-| Cache and sessions | `AllowMsgTTL` so the server can expire each key |
-| Cache | `DiscardNew` and `MaxMsgsPerSubject = 1` so a full bucket cannot evict locks and release checks only the current revision |
+| Cache, locks and sessions | `AllowMsgTTL` so the server can expire each key |
+| Cache and locks | `MaxMsgsPerSubject = 1` so only the current revision is visible |
+| Locks | `DiscardNew` so a full bucket cannot evict live locks |
 
 Each queue stream has its own lease bucket, named `<stream>_LEASES` after `ConfigureStream` runs. Two streams can assign the same sequence number to different jobs, so sharing reservation records could cause a worker to skip a job. The driver keeps each record for 5 times `queue.Lease` to cover redelivery. If `ConfigureLeases` changes `Bucket` or `TTL`, the driver logs a warning for each changed field at construction and ignores only those changes.
 

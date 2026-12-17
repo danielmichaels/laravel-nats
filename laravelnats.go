@@ -88,9 +88,8 @@ type Config struct {
 	// stream reaches another limit.
 	EventsMaxAge time.Duration
 
-	// CacheBucket is the key-value bucket of the nats cache store.
-	// NATS_CACHE_BUCKET sets it, and it defaults to LARAVEL_CACHE. It has
-	// the replicas of Driver.Replicas.
+	// CacheBucket names the value bucket. Locks use CacheBucket + "_LOCKS".
+	// NATS_CACHE_BUCKET sets it, and it defaults to LARAVEL_CACHE.
 	CacheBucket string
 	// SessionBucket is the key-value bucket of the nats session store.
 	// NATS_SESSION_BUCKET sets it, and it defaults to LARAVEL_SESSIONS. It
@@ -107,14 +106,22 @@ type Config struct {
 	// the final configuration. Durable publishing requires an unsealed
 	// stream with acknowledgements enabled.
 	ConfigureEvents func(*jetstream.StreamConfig)
-	// ConfigureCache, ConfigureSessions, and ConfigureFeatures change the
-	// configuration of the stream behind each store's bucket, such as to
-	// set MaxBytes. At a size limit, the stream refuses new keys by default
-	// rather than delete the oldest ones, which can be live locks.
-	// Stores keep limits retention, original subjects, acknowledgements,
-	// purges and key replacement. Cache and sessions require message TTLs.
-	// The cache requires DiscardNew and one revision per key for locks.
-	ConfigureCache, ConfigureSessions, ConfigureFeatures func(*jetstream.StreamConfig)
+	// ConfigureCache changes the stream of the cache's value bucket, such as
+	// to set MaxBytes or Replicas. Set Discard to DiscardOld to evict the
+	// oldest values when the bucket is full. The store keeps one revision
+	// per key and message TTLs.
+	ConfigureCache func(*jetstream.StreamConfig)
+	// ConfigureLocks changes the stream of the cache's lock bucket,
+	// CacheBucket + "_LOCKS". The store keeps DiscardNew, so a full bucket
+	// refuses new locks and never evicts a live one, and one revision per
+	// key, so a release checks only the current owner. Leave MaxAge unset,
+	// because it removes locks before they expire.
+	ConfigureLocks func(*jetstream.StreamConfig)
+	// ConfigureSessions changes the stream of the session bucket. The store
+	// keeps message TTLs so the server expires each session.
+	ConfigureSessions func(*jetstream.StreamConfig)
+	// ConfigureFeatures changes the stream of the feature bucket.
+	ConfigureFeatures func(*jetstream.StreamConfig)
 
 	// PublishInTests publishes events and messages from Publish when the
 	// application runs its tests, where publishing otherwise does nothing.
@@ -226,10 +233,15 @@ func (p *Package) Register(app *laravel.Registrar) error {
 	}
 	d := newDriver(c, cfg.Driver)
 	cache := storeStream(cfg.CacheBucket, cfg.Driver.Replicas)
+	lockBucket := cfg.CacheBucket + "_LOCKS"
+	locks := storeStream(lockBucket, cfg.Driver.Replicas)
 	sessions := storeStream(cfg.SessionBucket, cfg.Driver.Replicas)
 	features := storeStream(cfg.FeatureBucket, cfg.Driver.Replicas)
 	if cfg.ConfigureCache != nil {
 		cfg.ConfigureCache(&cache)
+	}
+	if cfg.ConfigureLocks != nil {
+		cfg.ConfigureLocks(&locks)
 	}
 	if cfg.ConfigureSessions != nil {
 		cfg.ConfigureSessions(&sessions)
@@ -245,6 +257,7 @@ func (p *Package) Register(app *laravel.Registrar) error {
 	for _, bucket := range []struct{ variable, name, stream string }{
 		{"the lease bucket of the queue stream", d.leases.Bucket, "KV_" + d.leases.Bucket},
 		{"NATS_CACHE_BUCKET", cfg.CacheBucket, cache.Name},
+		{"the lock bucket of NATS_CACHE_BUCKET", lockBucket, locks.Name},
 		{"NATS_SESSION_BUCKET", cfg.SessionBucket, sessions.Name},
 		{"NATS_FEATURE_BUCKET", cfg.FeatureBucket, features.Name},
 	} {
@@ -262,7 +275,7 @@ func (p *Package) Register(app *laravel.Registrar) error {
 	d.embedded = shared || cfg.Embedded != nil
 	d.production = app.Config().App.Env == config.Production
 	app.QueueConnection("nats", queue.Connection{Driver: d, Queue: cfg.Queue})
-	app.CacheStore("nats", newCacheStore(c, cfg.CacheBucket, cache))
+	app.CacheStore("nats", newCacheStore(c, cfg.CacheBucket, cache, locks))
 	app.SessionStore("nats", newSessionStore(c, cfg.SessionBucket, sessions, app.Config().Session.Lifetime))
 	app.FeatureStore("nats", newFeatureStore(c, cfg.FeatureBucket, features))
 	app.Services(c)

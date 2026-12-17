@@ -194,6 +194,7 @@ func TestStoresRefuseToShareABucket(t *testing.T) {
 	}
 	for _, env := range []map[string]string{
 		{"NATS_FEATURE_BUCKET": "LARAVEL_CACHE"},
+		{"NATS_CACHE_BUCKET": "CUSTOM", "NATS_SESSION_BUCKET": "CUSTOM_LOCKS"},
 		{"NATS_SESSION_BUCKET": "SHARED", "NATS_CACHE_BUCKET": "SHARED"},
 		{"NATS_CACHE_BUCKET": "LARAVEL_QUEUES_LEASES"},
 	} {
@@ -204,6 +205,7 @@ func TestStoresRefuseToShareABucket(t *testing.T) {
 	for name, configure := range map[string]func(*Config){
 		"queue and sessions":  func(cfg *Config) { cfg.Driver.Stream = "KV_LARAVEL_SESSIONS" },
 		"events and features": func(cfg *Config) { cfg.EventsStream = "KV_LARAVEL_FEATURES" },
+		"events and locks":    func(cfg *Config) { cfg.EventsStream = "KV_LARAVEL_CACHE_LOCKS" },
 		"events and leases":   func(cfg *Config) { cfg.EventsStream = "KV_LARAVEL_QUEUES_LEASES" },
 	} {
 		if err := start(nil, configure); err == nil || !strings.Contains(err.Error(), "its own bucket") {
