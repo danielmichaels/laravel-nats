@@ -8,7 +8,7 @@ require (
 	github.com/nats-io/nats.go v1.56.0
 	github.com/nats-io/nkeys v0.4.17
 	github.com/nats-io/nuid v1.0.1
-	go.laravel.com v0.3.0
+	go.laravel.com v0.4.0
 	golang.org/x/sys v0.50.0
 )
 

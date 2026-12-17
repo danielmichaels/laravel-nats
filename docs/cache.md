@@ -5,7 +5,7 @@
 - `cache.Remember`, `cache.Add`, `cache.IncrementOrAdd`, and the rest of the `cache` package
 - `cache.Lock`, including a lock taken in one process and released in another
 - the scheduler's `OnOneRunner`, `WithoutOverlapping`, and `schedule:interrupt`
-- debounced jobs (`DebounceFor`) and rate limits
+- debounced jobs (`DebounceFor`), unique jobs (`Unique` and `UniqueFor`), and rate limits
 
 ```go
 s.Command("reports:generate").Fridays().At("17:00").OnOneRunner().WithoutOverlapping()
@@ -51,6 +51,7 @@ nats kv get LARAVEL_CACHE 'laravel_cache_users=3Acount'
 - Both buckets keep one revision per key. This prevents expired values from exposing older revisions and stops a stale release from counting an older lock revision as a success. Do not recreate the lock bucket while clients use it. A new stream can reuse old sequence numbers.
 - Both buckets refuse new keys at capacity by default. Only `ConfigureCache` can opt into `DiscardOld`. The lock bucket always uses `DiscardNew`.
 - **A full replicated lock bucket can refuse renewals.** It can also reject a new owner after a lock expires until JetStream removes the expired message. Leave room in `MaxMsgs` and `MaxBytes` above peak concurrent lock usage for renewals and expired keys awaiting removal. Releasing a lock still works at capacity.
+- **Each waiting or running unique job holds a lock.** Count them in peak lock usage. A job with `Unique` and no `UniqueFor` holds its lock until it finishes, so a job that `queue:clear` deletes keeps its lock. Laravel then ignores dispatches with the same unique ID for 100 years, unless you release the lock. Prefer `UniqueFor`. When the lock bucket is full, `Dispatch` of a unique job returns the server's error and does not queue the job.
 
 ## Limits of the cache
 
