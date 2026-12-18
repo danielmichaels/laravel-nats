@@ -17,10 +17,10 @@ Run your first job with just Go. The app starts an embedded NATS server and shar
 
 ## Installation
 
-laravel-nats v0.5.0 works with Laravel for Go v0.4.0 and includes every feature above.
+laravel-nats v0.6.0 works with Laravel for Go v0.4.0 and includes every feature above.
 
 ```sh
-go get github.com/danielmichaels/laravel-nats@v0.5.0
+go get github.com/danielmichaels/laravel-nats@v0.6.0
 ```
 
 Import `laravelnats "github.com/danielmichaels/laravel-nats"` in `bootstrap/app.go` and register the package in `laravel.Options`.
