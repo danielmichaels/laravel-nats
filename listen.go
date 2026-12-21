@@ -22,8 +22,8 @@ import (
 )
 
 // Subscription handles the messages on a subject. Create one with
-// [Subscribe] and list it in Config.Subscriptions. The nats:listen command
-// runs every subscription.
+// [Subscribe], [Event], [Reply] or [ReplyMany] and list it in
+// Config.Subscriptions. The nats:listen command runs every subscription.
 //
 // Each subscription joins a queue group named after APP_NAME, so each
 // message goes to one nats:listen process of the application, however many
@@ -35,8 +35,8 @@ type Subscription struct {
 	concurrency int
 	strict      bool
 	handle      func(ctx context.Context, data []byte, strict bool) error
-	// reply answers a request, for a subscription made with Reply.
-	reply func(ctx context.Context, data []byte, strict bool) ([]byte, error)
+	reply       func(ctx context.Context, msg *nats.Msg, strict bool) error
+	streaming   bool
 	// loops reports whether the event that the subscription dispatches
 	// publishes to its own subject.
 	loops bool
@@ -73,7 +73,7 @@ func (p permanent) Unwrap() error { return p.error }
 // Reject returns err marked as a bad message, for a handler or listener to
 // return when trying the message again can't help, such as a message that
 // fails a check. A durable subscription reports the message and drops it
-// at once, without retries, and a [Reply] answers with code 400. Reject
+// at once, without retries. [Reply] and [ReplyMany] answer with code 400. Reject
 // returns nil when err is nil.
 func Reject(err error) error {
 	if err == nil {
@@ -363,6 +363,9 @@ func (l *listenCommand) Run(ctx context.Context, c *console.Console) error {
 			continue
 		}
 		sub, err := nc.QueueSubscribe(s.subject, s.queue, func(msg *nats.Msg) {
+			if s.streaming && msg.Reply == "" {
+				return
+			}
 			start(func() {
 				if s.reply != nil {
 					respond(work, s, msg)

@@ -16,7 +16,7 @@ import (
 
 // ServiceError carries the description from Nats-Service-Error and the code
 // from Nats-Service-Error-Code. Either header alone indicates an error.
-// [Reply] answers with code 400 for a request
+// [Reply] and [ReplyMany] answer with code 400 for a request
 // that doesn't decode or an error made with [Reject], and 500 for another
 // error it returns.
 type ServiceError struct {
@@ -71,7 +71,7 @@ type requestOptions struct {
 // accepts stopping conditions: [MaxReplies], [Stall], [UntilEmpty] and [Sentinel].
 type RequestOption func(*requestOptions) error
 
-// UntilEmpty stops [RequestMany] at the empty end marker.
+// UntilEmpty stops [RequestMany] at the empty end marker sent by [ReplyMany].
 // An empty reply carrying a service error is still yielded.
 func UntilEmpty() RequestOption {
 	return Sentinel(func(m *nats.Msg) bool {
@@ -234,49 +234,85 @@ func decodeReply[T any](subject string, reply *nats.Msg) (Response[T], error) {
 // reported. The application's nats:listen processes share requests by default.
 // Use [Subscription.Fanout] for one reply per listener. Replies can't be durable.
 func Reply[Req, Resp any](subject string, handle func(ctx context.Context, req Req) (Resp, error)) Subscription {
+	return reply(subject, func(ctx context.Context, req Req) iter.Seq2[Resp, error] {
+		return func(yield func(Resp, error) bool) {
+			yield(handle(ctx, req))
+		}
+	})
+}
+
+// ReplyMany sends each value from handle as a separate JSON reply. The first
+// error ends the stream with a service error. An empty message follows even
+// an empty or failed stream. Use [UntilEmpty] to stop reading at that marker.
+// The caller's cancellation doesn't stop the handler.
+func ReplyMany[Req, Resp any](subject string, handle func(context.Context, Req) iter.Seq2[Resp, error]) Subscription {
+	s := reply(subject, handle)
+	s.streaming = true
+	return s
+}
+
+func reply[Req, Resp any](subject string, handle func(context.Context, Req) iter.Seq2[Resp, error]) Subscription {
 	return Subscription{
 		subject:     subject,
 		concurrency: 1,
-		reply: func(ctx context.Context, data []byte, strict bool) ([]byte, error) {
+		reply: func(ctx context.Context, msg *nats.Msg, strict bool) error {
 			var req Req
-			if err := json.Unmarshal(data, &req, json.RejectUnknownMembers(strict)); err != nil {
-				return nil, permanent{fmt.Errorf("decode the request into %T: %w", req, err)}
+			if err := json.Unmarshal(msg.Data, &req, json.RejectUnknownMembers(strict)); err != nil {
+				return permanent{fmt.Errorf("decode the request into %T: %w", req, err)}
 			}
-			resp, err := handle(ctx, req)
-			if err != nil {
-				return nil, err
+			for value, err := range handle(ctx, req) {
+				if err != nil {
+					return err
+				}
+				data, err := json.Marshal(value)
+				if err != nil {
+					return err
+				}
+				if msg.Reply != "" {
+					if err := msg.Respond(data); err != nil {
+						return err
+					}
+				}
 			}
-			return json.Marshal(resp)
+			return nil
 		},
 	}
 }
 
 // respond answers msg with the reply of s, or with the error it returns.
-func respond(ctx context.Context, s Subscription, msg *nats.Msg) {
+func respond(ctx context.Context, s Subscription, msg *nats.Msg) error {
 	out := nats.NewMsg(msg.Reply)
-	var data []byte
-	err := recovered(func() (err error) {
-		data, err = s.reply(ctx, msg.Data, s.strict)
-		return err
-	})
+	report := func(err error) {
+		laravel.Report(ctx, fmt.Errorf("laravelnats: answer a request on %s: %w", msg.Subject, err))
+	}
+	err := recovered(func() error { return s.reply(ctx, msg, s.strict) })
 	if msg.Reply == "" {
 		if err != nil {
-			laravel.Report(ctx, fmt.Errorf("laravelnats: answer a request on %s: %w", msg.Subject, err))
+			report(err)
 		}
-		return
+		return err
 	}
-	out.Data = data
 	if err != nil {
 		code := "500"
 		if errors.As(err, new(permanent)) {
 			code = "400"
 		} else {
-			laravel.Report(ctx, fmt.Errorf("laravelnats: answer a request on %s: %w", msg.Subject, err))
+			report(err)
 		}
-		out.Header.Set("Nats-Service-Error", err.Error())
-		out.Header.Set("Nats-Service-Error-Code", code)
+		out.Header.Set(micro.ErrorHeader, err.Error())
+		out.Header.Set(micro.ErrorCodeHeader, code)
+		if sendErr := msg.RespondMsg(out); sendErr != nil {
+			// Without the error, an end marker would tell the caller that
+			// the stream succeeded.
+			report(sendErr)
+			return errors.Join(err, sendErr)
+		}
 	}
-	if err := msg.RespondMsg(out); err != nil {
-		laravel.Report(ctx, fmt.Errorf("laravelnats: answer a request on %s: %w", msg.Subject, err))
+	if s.streaming {
+		if sendErr := msg.Respond(nil); sendErr != nil {
+			report(sendErr)
+			return errors.Join(err, sendErr)
+		}
 	}
+	return err
 }
