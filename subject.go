@@ -196,3 +196,101 @@ func Subject(pattern string, args ...any) (string, error) {
 		return reflect.ValueOf(v), nil
 	})
 }
+
+// Pattern binds named subject tokens to a struct. Construct it with [NewSubject]
+// or [MustSubject] and share it between callers and listeners.
+type Pattern[T any] struct {
+	p      *subjectPattern
+	fields []int
+}
+
+// NewSubject requires one exported string or integer field per named token,
+// tagged with its name, such as `nats:"account"`. It rejects anonymous wildcards.
+func NewSubject[T any](pattern string) (Pattern[T], error) {
+	var zero Pattern[T]
+	p, err := compilePattern(pattern)
+	if err != nil {
+		return zero, err
+	}
+	if p.anonymous {
+		return zero, fmt.Errorf("laravelnats: typed subjects require named wildcards")
+	}
+	t := reflect.TypeFor[T]()
+	if t.Kind() != reflect.Struct || t.NumField() != len(p.params) {
+		return zero, fmt.Errorf("laravelnats: %q needs a struct with %d tagged fields", pattern, len(p.params))
+	}
+	fields := make([]int, len(p.params))
+	for i, c := range p.params {
+		found := false
+		for j := range t.NumField() {
+			f := t.Field(j)
+			if f.Tag.Get("nats") != c.name {
+				continue
+			}
+			if !f.IsExported() || f.Anonymous {
+				return zero, fmt.Errorf("laravelnats: invalid field %s", f.Name)
+			}
+			if _, err := formatField(reflect.Zero(f.Type)); err != nil {
+				return zero, fmt.Errorf("laravelnats: %s: %w", f.Name, err)
+			}
+			fields[i] = j
+			found = true
+			break
+		}
+		if !found {
+			return zero, fmt.Errorf("laravelnats: missing field for %s", c.name)
+		}
+	}
+	return Pattern[T]{p, fields}, nil
+}
+
+// MustSubject is like [NewSubject] but panics on an invalid declaration.
+func MustSubject[T any](pattern string) Pattern[T] {
+	p, err := NewSubject[T](pattern)
+	if err != nil {
+		panic(err)
+	}
+	return p
+}
+
+// Pattern returns the original pattern for registration with a listener.
+func (p Pattern[T]) Pattern() string { return p.p.original }
+
+// Build substitutes params to form a concrete subject for a request or publish.
+func (p Pattern[T]) Build(params T) (string, error) {
+	v := reflect.ValueOf(params)
+	return p.p.build(func(i int, _ string) (reflect.Value, error) { return v.Field(p.fields[i]), nil })
+}
+
+// Params reads a delivery registered with this pattern. Integer tokens must
+// fit the field and match its canonical decimal representation.
+func (p Pattern[T]) Params(ctx context.Context) (T, error) {
+	var dst, zero T
+	actual, _ := ctx.Value(patternKey{}).(*subjectPattern)
+	m, ok := MessageFrom(ctx)
+	if !ok || (actual == nil && p.p.original != m.Subject) || (actual != nil && actual.original != p.p.original) {
+		return zero, fmt.Errorf("laravelnats: expected delivery for %q", p.p.original)
+	}
+	v := reflect.ValueOf(&dst).Elem()
+	for i, c := range p.p.params {
+		token := c.token(m.Subject)
+		f := v.Field(p.fields[i])
+		valid := validToken(token)
+		switch f.Kind() {
+		case reflect.String:
+			f.SetString(token)
+		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+			n, e := strconv.ParseInt(token, 10, f.Type().Bits())
+			valid = valid && e == nil && strconv.FormatInt(n, 10) == token
+			f.SetInt(n)
+		default:
+			n, e := strconv.ParseUint(token, 10, f.Type().Bits())
+			valid = valid && e == nil && strconv.FormatUint(n, 10) == token
+			f.SetUint(n)
+		}
+		if !valid {
+			return zero, fmt.Errorf("laravelnats: invalid %s", c.name)
+		}
+	}
+	return dst, nil
+}

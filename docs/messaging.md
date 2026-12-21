@@ -162,6 +162,8 @@ if err != nil {
 
 Supply one string or integer per name. Builders reject empty tokens, dots, wildcards, braces, whitespace and control characters. They cannot build a pattern containing anonymous wildcards. Passing a string directly to `Request` or `Publish` does not expand parameters.
 
+For a shared typed credit contract, declare `NewSubject[T]` with one exported string or integer field per name, tagged `nats:"account"` and so on. `MustSubject[T]` panics on an invalid declaration. Register `Pattern()`, send to the result of `Build(params)` and read `Params(ctx)` on the receiving side. The delivery must match the original pattern including its names. Integer fields reject overflow and alternate spellings such as `07`. Use strings for identifiers that must retain their spelling.
+
 ### Run services separately
 
 One binary can run separate roles. Put subscriptions in a named service in `Config.Services`:

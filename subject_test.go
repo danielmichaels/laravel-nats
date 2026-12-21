@@ -23,6 +23,7 @@ const creditPattern = "billing.{account}.credit.{kind}.{actor}"
 const creditFilter = "billing.*.credit.*.*"
 const wire = "billing.7123.credit.user.5342"
 
+var credit = MustSubject[creditFields](creditPattern)
 var example = creditFields{Account: 7123, Kind: "user", Actor: 5342}
 
 func TestSubjectContracts(t *testing.T) {
@@ -44,11 +45,38 @@ func TestSubjectContracts(t *testing.T) {
 		if _, e := Subject("x.{a}", "a", bad); e == nil {
 			t.Error(bad)
 		}
+		v := example
+		v.Kind = bad
+		if _, e := credit.Build(v); e == nil {
+			t.Error(bad)
+		}
 	}
 	for _, args := range [][]any{{}, {"a", true}, {"a", nil}, {"a"}, {"a", 1, "a", 2}, {Params{"a": 1, "b": 2}}, {Params{"b": 2}}} {
 		if _, e := Subject("x.{a}", args...); e == nil {
 			t.Error(args)
 		}
+	}
+	for _, sub := range []string{"x.{a}.{a}", "x.{bad", "x.{1}", "x.{}", "x.{actor}", "x.{account}.{kind}.{unknown}"} {
+		if _, e := NewSubject[creditFields](sub); e == nil {
+			t.Error(sub)
+		}
+	}
+	if _, e := NewSubject[struct {
+		V float32 `nats:"n"`
+	}]("n.{n}"); e == nil {
+		t.Error("float")
+	}
+	for _, bad := range []string{"billing.1.credit.user.4294967296", "billing.1.credit.user.00", "billing.7.credit.user.-1", "billing.+7.credit.user.5", "billing.abc.credit.user.5"} {
+		ctx := subscriptionFor(creditPattern).withMessage(t.Context(), Message{Subject: bad})
+		if _, e := credit.Params(ctx); e == nil {
+			t.Error(bad)
+		}
+	}
+	if _, e := credit.Params(subscriptionFor("billing.{actor}.credit.{kind}.{account}").withMessage(t.Context(), Message{Subject: wire})); e == nil {
+		t.Fatal("different binding accepted")
+	}
+	if _, e := credit.Params(t.Context()); e == nil || Param(t.Context(), "actor") != "" {
+		t.Fatal("outside listener")
 	}
 	f := func(context.Context, order) error { return nil }
 	for _, subs := range [][]Subscription{{Subscribe("orders.{id}", f), Subscribe("orders.*", f)}, {Subscribe("orders.{bad", f)}, {Event[orderCreated]("orders.{id}")}} {
@@ -63,6 +91,14 @@ func TestSubjectNative(t *testing.T) {
 	app := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests, eventSubjects("seen.*"))
 	got := make(chan string, 1)
 	listenWith(t, app, nil, []Service{{Name: "billing", Subscriptions: []Subscription{
+		Reply(credit.Pattern(), func(ctx context.Context, q order) (string, error) {
+			p, e := credit.Params(ctx)
+			if e != nil {
+				return "", Reject(e)
+			}
+			m, _ := MessageFrom(ctx)
+			return fmt.Sprintf("%s:%d:%s:%d:%d", m.Subject, p.Actor, Param(ctx, "kind"), p.Account, q.N), nil
+		}).Concurrency(4),
 		Subscribe("seen.{id}", func(ctx context.Context, q order) error { got <- Param(ctx, "id"); return nil }).Durable("record"),
 		ReplyMany("stream.{id}", func(ctx context.Context, q order) iter.Seq2[string, error] {
 			return func(yield func(string, error) bool) { yield(Param(ctx, "id"), nil) }
@@ -73,6 +109,17 @@ func TestSubjectNative(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer nc.Close()
+	m, e := nc.Request(wire, []byte(`{"n":42}`), 2*time.Second)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if string(m.Data) != `"billing.7123.credit.user.5342:5342:user:7123:42"` {
+		t.Fatal(string(m.Data))
+	}
+	m, e = nc.Request("billing.7123.credit.user.invalid", []byte(`{}`), time.Second)
+	if e != nil || m.Header.Get("Nats-Service-Error-Code") != "400" {
+		t.Fatal(m, e)
+	}
 	if e = nc.Publish("seen.37", []byte(`{}`)); e != nil {
 		t.Fatal(e)
 	}
@@ -137,4 +184,5 @@ var routes = []struct {
 	{"Pairs", creditPattern, func(p creditFields) (string, error) {
 		return Subject(creditPattern, "account", p.Account, "kind", p.Kind, "actor", p.Actor)
 	}, readDynamic},
+	{"Typed", credit.Pattern(), credit.Build, credit.Params},
 }
