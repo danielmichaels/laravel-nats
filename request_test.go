@@ -7,6 +7,8 @@ import (
 	"iter"
 	"log/slog"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -701,5 +703,300 @@ func TestReplyManyDoesNotEndAStreamWhoseErrorWasNotSent(t *testing.T) {
 	}
 	if !errors.Is(final, context.DeadlineExceeded) {
 		t.Fatalf("got %v, want the stream to stay open", final)
+	}
+}
+
+// A caller must not wait for its deadline when the server refuses the reply.
+func TestAReplyThatIsTooLargeGetsAnError(t *testing.T) {
+	s := runServer(t, func(o *server.Options) { o.MaxPayload = 4096 })
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests)
+	large := strings.Repeat("x", 5000)
+	pass := func(ctx context.Context, next Next) error { return next(ctx) }
+	listenWith(t, client, []Subscription{
+		Reply("large.value", func(context.Context, int) (string, error) { return large, nil }),
+		Reply("large.header", func(ctx context.Context, _ int) (string, error) {
+			ReplyHeaders(ctx).Set("X-Large", large)
+			return "ok", nil
+		}),
+	}, []Service{{Name: "large", Middleware: []Middleware{pass}, Subscriptions: []Subscription{
+		Reply("large.service", func(context.Context, int) (string, error) { return large, nil }),
+	}}})
+	for _, subject := range []string{"large.value", "large.header", "large.service"} {
+		_, err := Request[string](client.Context(), subject, 1)
+		if se, ok := errors.AsType[*ServiceError](err); !ok || se.Code != "500" || se.Description != "internal service error" {
+			t.Errorf("%s: got %v, want a generic 500", subject, err)
+		}
+	}
+	client.AssertReported(nats.ErrMaxPayload)
+}
+
+// fieldErrors is an error that Go can't compare with ==.
+type fieldErrors []string
+
+func (e fieldErrors) Error() string { return "invalid " + strings.Join(e, ", ") }
+
+// A late middleware failure replaces a held Reply value. The caller gets one
+// message, without the handler's headers, under both nats:listen roles.
+func TestServiceMiddlewareHoldsAReplyUntilItFinishes(t *testing.T) {
+	s := runServer(t)
+	for _, args := range [][]string{nil, {"--service=pricing"}} {
+		recorder := tracetest.NewSpanRecorder()
+		var reports reportLog
+		client := laraveltest.New(t, laravel.Options{
+			Packages:       []laravel.Package{Install(publishInTests)},
+			TracerProvider: sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder)),
+			Errors:         web.Errors{Report: reports.add},
+		}, laraveltest.Env(map[string]string{"NATS_URL": s.ClientURL()}))
+		late := errors.New("private audit failure")
+		audit := func(ctx context.Context, next Next) error {
+			ReplyHeaders(ctx).Set("X-Request-Id", "r1")
+			_, span := tracing.Start(ctx, "audit")
+			defer span.End()
+			err := next(ctx)
+			if m, _ := MessageFrom(ctx); m.Subject == "quote.late" {
+				return late
+			}
+			return err
+		}
+		price := Reply("quote.*", func(ctx context.Context, n int) (int, error) {
+			ReplyHeaders(ctx).Set("X-Carrier", "express")
+			return 42, nil
+		})
+		stop := listenWith(t, client, nil, []Service{{Name: "pricing", Middleware: []Middleware{audit}, Subscriptions: []Subscription{price}}}, args...)
+
+		got, err := Request[int](client.Context(), "quote.ok", 1)
+		if err != nil || got.Value != 42 || got.Header.Get("X-Carrier") != "express" || got.Header.Get("X-Request-Id") != "r1" {
+			t.Fatalf("%v: got %+v, %v, want 42 with both headers", args, got, err)
+		}
+		nc, err := nats.Connect(s.ClientURL())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer nc.Close()
+		inbox := nats.NewInbox()
+		replies, err := nc.SubscribeSync(inbox)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := nc.PublishRequest("quote.late", inbox, []byte("1")); err != nil {
+			t.Fatal(err)
+		}
+		first, err := replies.NextMsg(time.Second)
+		if err != nil || len(first.Data) != 0 || first.Header.Get("Nats-Service-Error-Code") != "500" ||
+			first.Header.Get("X-Carrier") != "" || first.Header.Get("X-Request-Id") != "r1" {
+			t.Fatalf("%v: got %v, %v, want one 500 with only the middleware's header", args, first, err)
+		}
+		if err := stop(); err != nil {
+			t.Fatal(err)
+		}
+		if second, err := replies.NextMsg(250 * time.Millisecond); !errors.Is(err, nats.ErrTimeout) {
+			t.Fatalf("%v: one request got a second reply %v, %v", args, second, err)
+		}
+		if all := reports.all(); len(all) != 1 || !errors.Is(all[0], late) {
+			t.Fatalf("%v: got reports %v, want the late failure once", args, all)
+		}
+		var audits, delivered []sdktrace.ReadOnlySpan
+		for _, span := range recorder.Ended() {
+			switch span.Name() {
+			case "audit":
+				audits = append(audits, span)
+			case "nats.reply":
+				delivered = append(delivered, span)
+			}
+		}
+		if len(audits) != 2 || len(delivered) != 2 {
+			t.Fatalf("%v: got %d audit and %d reply spans, want 2 of each", args, len(audits), len(delivered))
+		}
+		for i, span := range delivered {
+			if !audits[i].Parent().Equal(span.SpanContext()) || audits[i].EndTime().After(span.EndTime()) {
+				t.Fatalf("%v: the reply span doesn't cover the middleware", args)
+			}
+			if strings.Contains(fmt.Sprint(span.Attributes(), span.Status(), span.Events()), "private") {
+				t.Fatalf("%v: the trace includes the private failure", args)
+			}
+		}
+		if delivered[0].Status().Code == codes.Error || delivered[1].Status().Code != codes.Error {
+			t.Fatalf("%v: got statuses %v and %v, want only the late reply failed", args, delivered[0].Status(), delivered[1].Status())
+		}
+	}
+}
+
+// A stream sends each value at once and ends a late failure with one error
+// and the marker. Stopping the listener waits for the active middleware.
+func TestServiceMiddlewareEndsAStreamWithOneError(t *testing.T) {
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests)
+	pause := make(chan struct{})
+	var closed atomic.Bool
+	flush := func(ctx context.Context, next Next) error {
+		err := next(ctx)
+		if !closed.Load() {
+			t.Error("the middleware returned before the iterator's cleanup ran")
+		}
+		if err == nil {
+			err = errors.New("private flush failure")
+		}
+		return err
+	}
+	prices := ReplyMany("prices", func(_ context.Context, n int) iter.Seq2[int, error] {
+		return func(yield func(int, error) bool) {
+			defer closed.Store(true)
+			if yield(n, nil) {
+				<-pause
+				yield(n+1, nil)
+			}
+		}
+	})
+	stop := listenWith(t, client, nil, []Service{{Name: "pricing", Middleware: []Middleware{flush}, Subscriptions: []Subscription{prices}}})
+	nc, err := nats.Connect(s.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	inbox := nats.NewInbox()
+	replies, err := nc.SubscribeSync(inbox)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := nc.PublishRequest("prices", inbox, []byte("1")); err != nil {
+		t.Fatal(err)
+	}
+	stopped := make(chan error, 1)
+	for i, want := range []string{"1", "2", "500", "end"} {
+		m, err := replies.NextMsg(time.Second)
+		if err != nil {
+			t.Fatalf("reply %d: %v", i, err)
+		}
+		got := string(m.Data)
+		if got == "" {
+			got = m.Header.Get("Nats-Service-Error-Code")
+			if len(m.Header) == 0 {
+				got = "end"
+			}
+		}
+		if got != want {
+			t.Fatalf("reply %d is %q, want %q", i, got, want)
+		}
+		if i == 0 {
+			go func() { stopped <- stop() }()
+			time.Sleep(100 * time.Millisecond)
+			if len(stopped) != 0 {
+				t.Fatal("nats:listen stopped while the middleware ran")
+			}
+			close(pause)
+		}
+	}
+	if err := <-stopped; err != nil {
+		t.Fatal(err)
+	}
+	if m, err := replies.NextMsg(250 * time.Millisecond); !errors.Is(err, nats.ErrTimeout) {
+		t.Fatalf("got another reply %v, %v", m, err)
+	}
+}
+
+// The listener keeps the handler's failure, rejects misuse of next, and
+// recovers a middleware's panic.
+func TestServiceMiddlewareKeepsTheFirstFailure(t *testing.T) {
+	s := runServer(t)
+	var reports reportLog
+	client := laraveltest.New(t, laravel.Options{
+		Packages: []laravel.Package{Install(publishInTests)},
+		Errors:   web.Errors{Report: reports.add},
+	}, laraveltest.Env(map[string]string{"NATS_URL": s.ClientURL()}))
+	var mu sync.Mutex
+	var order []string
+	step := func(s string) {
+		mu.Lock()
+		defer mu.Unlock()
+		order = append(order, s)
+	}
+	replaced := errors.New("private replacement")
+	outer := func(ctx context.Context, next Next) error {
+		step("outer")
+		err := next(ctx)
+		step("outer done")
+		m, _ := MessageFrom(ctx)
+		switch m.Subject {
+		case "ops.swallow":
+			return nil
+		case "ops.replace":
+			return replaced
+		case "ops.join":
+			return errors.Join(err, errors.New("audit write failed"))
+		case "ops.late":
+			return &ReplyError{Code: "audit_failed", Description: "Check the order status."}
+		}
+		return err
+	}
+	inner := func(ctx context.Context, next Next) error {
+		step("inner")
+		m, _ := MessageFrom(ctx)
+		switch m.Subject {
+		case "ops.skip":
+			return nil
+		case "ops.panic":
+			panic("private panic")
+		case "ops.twice":
+			if err := next(ctx); err != nil {
+				return err
+			}
+			return next(ctx)
+		}
+		return next(ctx)
+	}
+	var calls atomic.Int64
+	ops := Reply("ops.*", func(ctx context.Context, n int) (int, error) {
+		step("handler")
+		calls.Add(1)
+		if n == 0 {
+			return 0, &ReplyError{Code: "sold_out", Description: "Choose another product."}
+		}
+		switch m, _ := MessageFrom(ctx); m.Subject {
+		case "ops.fields":
+			return 0, fieldErrors{"quantity"}
+		case "ops.reject":
+			return 0, Reject(fieldErrors{"rejected field"})
+		}
+		return n, nil
+	})
+	listenWith(t, client, nil, []Service{{Name: "ops", Middleware: []Middleware{outer, inner}, Subscriptions: []Subscription{ops}}})
+	for _, c := range []struct {
+		subject, code string
+		calls         int64
+	}{{"ops.ok", "", 1}, {"ops.swallow", "sold_out", 1}, {"ops.replace", "sold_out", 1}, {"ops.join", "sold_out", 1}, {"ops.skip", "500", 0}, {"ops.panic", "500", 0}, {"ops.twice", "500", 1}, {"ops.late", "audit_failed", 1}, {"ops.fields", "500", 1}, {"ops.reject", "400", 1}} {
+		calls.Store(0)
+		n := 1
+		if c.code == "sold_out" {
+			n = 0
+		}
+		_, err := Request[int](client.Context(), c.subject, n)
+		se, _ := errors.AsType[*ServiceError](err)
+		if code := ""; se != nil {
+			code = se.Code
+			if code != c.code {
+				t.Errorf("%s: got %v, want code %q", c.subject, err, c.code)
+			}
+		} else if err != nil || c.code != "" {
+			t.Errorf("%s: got %v, want code %q", c.subject, err, c.code)
+		}
+		if calls.Load() != c.calls {
+			t.Errorf("%s: the handler ran %d times, want %d", c.subject, calls.Load(), c.calls)
+		}
+	}
+	mu.Lock()
+	first := strings.Join(order[:4], ", ")
+	mu.Unlock()
+	if first != "outer, inner, handler, outer done" {
+		t.Errorf("ran %s, want the first middleware outermost", first)
+	}
+	var reported []string
+	for _, err := range reports.all() {
+		reported = append(reported, err.Error())
+	}
+	text := strings.Join(reported, "\n")
+	if len(reported) != 7 || !strings.Contains(text, "invalid quantity") || strings.Contains(text, "rejected field") || !strings.Contains(text, "audit write failed") || strings.Contains(text, "sold_out") ||
+		!strings.Contains(text, "audit_failed") || !strings.Contains(text, "private replacement") || !strings.Contains(text, "private panic") ||
+		!strings.Contains(text, errNextSkipped.Error()) || !strings.Contains(text, errNextUsed.Error()) {
+		t.Errorf("got reports:\n%s\nwant the replacement, the skip, the panic, the second call, both audit failures and the invalid quantity once each", text)
 	}
 }

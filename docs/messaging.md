@@ -165,7 +165,42 @@ laravelnats.Install(func(cfg *laravelnats.Config) {
 
 A service changes only which processes run its subscriptions. Its subscriptions keep their subjects, queue groups, durable consumers, [consumer settings](#consumer-settings) and `Concurrency`. So processes that run everything and processes that run only billing share the billing messages, and each message still goes to one process. With three `nats:listen` processes and two `nats:listen --service=billing` processes, each billing subscription has five instances and each other subscription has three. A `Fanout` subscription in a service reaches every process that runs it.
 
-Service names use letters, digits, `-` and `_`. The app refuses to start when two services have the same name, a service has no subscriptions, or a service's subscription shares a subject and queue group with another subscription.
+Service names use letters, digits, `-` and `_`. The app refuses to start when two services have the same name, a service has no subscriptions, a service's subscription shares a subject and queue group with another subscription, or a service has a `nil` middleware.
+
+### Run middleware around a service
+
+`Service.Middleware` runs around each message of the service's subscriptions, in every `nats:listen` process that runs them. The first entry runs outermost. Subscriptions in `Config.Subscriptions` and direct calls of a handler from HTTP or Go don't run it, so keep checks that every caller needs in the handler's Go function.
+
+```go
+func Audit(ctx context.Context, next laravelnats.Next) error {
+	msg, _ := laravelnats.MessageFrom(ctx)
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	start := time.Now()
+	err := next(ctx)
+	slog.InfoContext(ctx, "handled", "service", "billing", "subject", msg.Subject, "took", time.Since(start), "failed", err != nil)
+	return err
+}
+
+cfg.Services = []laravelnats.Service{
+	{Name: "billing", Middleware: []laravelnats.Middleware{Audit}, Subscriptions: billing},
+}
+```
+
+A middleware starts before the message is decoded, inside the listener's trace span. `ctx` carries `MessageFrom` and, in a reply, `ReplyHeaders`. Call `next` once and synchronously with `ctx` or a context derived from it, or return an error without calling it, such as a `*ReplyError` or `Reject`. Returning `nil` without calling `next` is a failure. A second call of `next` returns an error and runs nothing. A panic in a middleware is recovered, so outer middleware and the listener still finish. A deadline in a middleware only tells the handler to stop. It can't undo work the handler did.
+
+To only observe the work, return the error from `next`. The listener keeps the first failure, with its `*ReplyError` or `Reject` meaning, even when a middleware returns `nil` or another error. For example, if `next` fails and middleware returns `errors.Join(err, auditErr)`, the listener keeps the original outcome and reports the audit failure separately.
+
+When a middleware fails or panics after the handler succeeds, the listener reports the failure and then:
+
+| Subscription | What the caller or stream gets |
+| --- | --- |
+| `Reply` | One error reply instead of the value. The listener holds the value until the middleware returns. The reply drops headers that the handler set, and keeps the headers that a middleware set. |
+| `ReplyMany` | The values already sent, then one error and the end marker. Values are sent at once, not held. |
+| Core `Subscribe` or `Event` | Nothing more. The message isn't delivered again. |
+| Durable `Subscribe` or `Event` | The message is acknowledged and isn't tried again. A failure before the handler succeeds keeps the usual retry rules. |
+
+After a late failure, the caller can't tell whether the work committed. Commit writes, audit rows and outbox records inside the handler before it returns. Don't commit a transaction in a middleware after `next`: a failed commit would look like a late failure, and the durable message wouldn't be tried again. A header in a message proves no identity, so a middleware can't authenticate a caller by reading one.
 
 ### Strict decoding
 
@@ -368,7 +403,7 @@ With `Cause`, the listener reports the typed error once through `laravel.Report`
 
 **Upgrading from v0.7:** `Reject(err)` now sends `400` with `request rejected`. A decoding failure sends `400` with `invalid request`. Neither is reported. The listener logs the reason as a warning with the subject. To keep a deliberate public rejection message, return a `*ReplyError` with code `"400"` and that description. Durable subscription retry rules are unchanged.
 
-Ordinary errors, panics, invalid public errors and encoding failures send `500` with `internal service error`. Laravel reports the failure locally. Even if a custom JSON marshaler returns a `*ReplyError`, only the local report can unwrap the encoding failure. The marshaler cannot choose the public code or description.
+Ordinary errors, panics, invalid public errors, encoding failures and replies larger than the server's `max_payload` send `500` with `internal service error`. Laravel reports the failure locally. Even if a custom JSON marshaler returns a `*ReplyError`, only the local report can unwrap the encoding failure. The marshaler cannot choose the public code or description.
 
 | What the caller observes | What an HTTP controller can do |
 | --- | --- |
