@@ -343,14 +343,14 @@ func testRelayAfterCommit(t *testing.T, databaseURL string) {
 	}
 }
 
-// longEvent has a PublishID longer than a database's default string column.
+// longEvent has a MessageID longer than a database's default string column.
 type longEvent struct{}
 
 func (longEvent) PublishOn() string { return "orders.created" }
 
-func (longEvent) PublishID() string { return strings.Repeat("x", 300) }
+func (longEvent) MessageID() string { return strings.Repeat("x", 300) }
 
-func TestTheOutboxTakesALongPublishID(t *testing.T) {
+func TestTheOutboxTakesALongMessageID(t *testing.T) {
 	eachServer(t, func(t *testing.T, databaseURL string) {
 		s := runServer(t)
 		client := outboxApp(t, s.ClientURL(), databaseURL, laraveltest.RefreshDatabase)

@@ -52,10 +52,10 @@ type PaymentReceived struct {
 
 func (PaymentReceived) PublishDurableOn() string { return "payments.received" }
 
-func (e PaymentReceived) PublishID() string { return "payment-" + e.PaymentID }
+func (e PaymentReceived) MessageID() string { return "payment-" + e.PaymentID }
 ```
 
-The dispatch waits for the stream that stores the subject to acknowledge the message, and fails when no stream stores it. It never falls back to a core publish. `PublishID() string` is optional, and the stream drops copies with the same ID within its duplicate window. For a [managed subject](#streams-and-retention), the package creates the events stream before the first publish. When the stream is gone, such as after someone deletes it while the app runs, the publish creates it again and tries once more. An event can't have both methods, and dispatching one that does fails.
+The dispatch waits for the stream that stores the subject to acknowledge the message, and fails when no stream stores it. It never falls back to a core publish. `MessageID() string` is optional, and the stream drops copies with the same ID within its duplicate window. For a [managed subject](#streams-and-retention), the package creates the events stream before the first publish. When the stream is gone, such as after someone deletes it while the app runs, the publish creates it again and tries once more. An event can't have both methods, and dispatching one that does fails.
 
 A failed publish fails the dispatch, and the event's later listeners don't run. To publish a message that isn't an event, call `laravelnats.Publish(ctx, "audit.login", v)` for a core publish, or `laravelnats.PublishDurable(ctx, "payments.refunded", v)` for a JetStream publish.
 
@@ -221,7 +221,7 @@ Each process applies the configuration when `nats:listen` starts or on the first
 
 To read a stream that someone else owns, leave its subjects out of the managed stream. `Durable` finds it by subject. With no managed subjects, the package creates no events stream. The app refuses to start `nats:listen` when no stream stores a durable subscription's subject.
 
-- **`PublishID` deduplicates only within the stream's duplicate window.** The default is 5 minutes for `LARAVEL_EVENTS` and 2 minutes for streams you create yourself. A repeat after the window is stored again.
+- **`MessageID` deduplicates only within the stream's duplicate window.** The default is 5 minutes for `LARAVEL_EVENTS` and 2 minutes for streams you create yourself. A repeat after the window is stored again.
 - **A stream keeps messages only up to its limits.** A consumer that is down longer than the retention period misses older messages. At a size limit, the default discard policy deletes the oldest messages.
 
 [examples/events](../examples/events) runs a durable subscription, and [examples/stream](../examples/stream) demonstrates `Durable("name").Fanout()`, `ReplayAll`, `ReplayFrom` and event retention.

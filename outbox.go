@@ -46,7 +46,7 @@ var outboxMigration = db.Migration{
 	Run: func(ctx context.Context) error {
 		return schema.Create(ctx, outboxTable, func(table *schema.Blueprint) {
 			table.ID()
-			// A subject or a PublishID may be longer than a string column.
+			// A subject or a MessageID may be longer than a string column.
 			table.Text("subject")
 			table.Text("msg_id")
 			table.LongText("data")
