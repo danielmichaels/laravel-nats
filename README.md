@@ -90,7 +90,11 @@ Live subscribers miss messages while offline. For work that needs to survive dow
 To ask another service for an answer, use `Request`. The [events example](examples/events) gets a shipping quote from Python.
 
 ```go
-quote, err := laravelnats.Request[ShippingQuote](ctx, "shipping.quote", map[string]int{"items": 3})
+reply, err := laravelnats.Request[ShippingQuote](ctx, "shipping.quote", map[string]int{"items": 3})
+if err != nil {
+	return err
+}
+fmt.Println(reply.Value, reply.Header.Get("X-Carrier"))
 ```
 
 ## Examples

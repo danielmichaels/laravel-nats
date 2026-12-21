@@ -186,10 +186,14 @@ To read a stream that someone else owns, leave its subjects out of the managed s
 `Request` sends a message and waits for one answer. In the [events example](../examples/events), a Python service answers shipping requests.
 
 ```go
-quote, err := laravelnats.Request[ShippingQuote](ctx, "shipping.quote", map[string]int{"items": 3})
+reply, err := laravelnats.Request[ShippingQuote](ctx, "shipping.quote", map[string]int{"items": 3})
+if err != nil {
+	return err
+}
+fmt.Println(reply.Value, reply.Header.Get("X-Carrier"))
 ```
 
-`Request` waits until `ctx` ends, or 5 seconds when `ctx` has no deadline. When nothing listens on the subject, it fails at once with an error that wraps `nats.ErrNoResponders`. When the service answers with an error in the `Nats-Service-Error` header, it returns a `*laravelnats.ServiceError` with the code and description. In tests, `Request` returns an error unless `cfg.PublishInTests` is set.
+`Request` waits until `ctx` ends, or 5 seconds when `ctx` has no deadline. When nothing listens on the subject, it fails at once with an error that wraps `nats.ErrNoResponders`. A reply with `Nats-Service-Error` or `Nats-Service-Error-Code` returns a `*laravelnats.ServiceError` with the available code and description. In tests, `Request` returns an error unless `cfg.PublishInTests` is set.
 
 To answer requests, add a `Reply` to the subscriptions:
 
@@ -214,7 +218,7 @@ if err != nil {
 	return err
 }
 var quote ShippingQuote
-err = json.Unmarshal(raw, &quote, json.RejectUnknownMembers(true))
+err = json.Unmarshal(raw.Value, &quote, json.RejectUnknownMembers(true))
 ```
 
 ## Payloads and framework limits

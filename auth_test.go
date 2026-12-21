@@ -414,7 +414,7 @@ func TestRequestAndReplyWorkWithOnlyTheDocumentedPermissions(t *testing.T) {
 				return quote{Cents: req.Items * 125}, nil
 			}))
 			caller := as("caller")
-			if got, err := Request[quote](caller.Context(), "pricing.quote", quoteRequest{Items: 2}); err != nil || got.Cents != 250 {
+			if got, err := Request[quote](caller.Context(), "pricing.quote", quoteRequest{Items: 2}); err != nil || got.Value.Cents != 250 {
 				t.Errorf("Request returned %+v, %v, want 250 cents", got, err)
 			}
 		})

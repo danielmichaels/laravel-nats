@@ -7,34 +7,43 @@ import (
 	"fmt"
 
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/micro"
 
 	laravel "go.laravel.com"
 )
 
-// ServiceError is the error that a service answered a request with, in the
-// Nats-Service-Error and Nats-Service-Error-Code headers that NATS service
-// frameworks use. A [Reply] handler answers with code 400 for a request
+// ServiceError carries the description from Nats-Service-Error and the code
+// from Nats-Service-Error-Code. Either header alone indicates an error.
+// [Reply] answers with code 400 for a request
 // that doesn't decode or an error made with [Reject], and 500 for another
 // error it returns.
 type ServiceError struct {
 	Subject     string
 	Code        string
 	Description string
+	Header      nats.Header
 }
 
 func (e *ServiceError) Error() string {
 	return fmt.Sprintf("laravelnats: %s answered %s: %s", e.Subject, e.Code, e.Description)
 }
 
-// Request sends the JSON encoding of req to subject, waits for one reply,
-// and decodes the reply from JSON into a T. It waits until ctx ends, or 5
+// Response holds one reply from [Request]. Treat Header
+// as read-only. It is available even on service and decoding errors.
+type Response[T any] struct {
+	Value  T
+	Header nats.Header
+}
+
+// Request sends the JSON encoding of req to subject and returns the
+// decoded reply and its headers. It waits until ctx ends, or 5
 // seconds when ctx has no deadline. When nothing listens on subject, it
 // fails at once with an error that wraps nats.ErrNoResponders. When the
 // service answers with an error, Request returns a [*ServiceError]. When
 // the application runs its tests, Request returns an error, unless
 // Config.PublishInTests is set.
-func Request[T any](ctx context.Context, subject string, req any) (T, error) {
-	var resp T
+func Request[T any](ctx context.Context, subject string, req any) (Response[T], error) {
+	var resp Response[T]
 	c := laravel.ServicesOf[*conn](ctx)
 	if c.muted {
 		return resp, fmt.Errorf("laravelnats: the request to %s doesn't run in tests: set Config.PublishInTests to send it", subject)
@@ -58,11 +67,20 @@ func Request[T any](ctx context.Context, subject string, req any) (T, error) {
 	if err != nil {
 		return resp, fmt.Errorf("laravelnats: request %s: %w", subject, err)
 	}
-	if description := reply.Header.Get("Nats-Service-Error"); description != "" {
-		return resp, &ServiceError{Subject: subject, Code: reply.Header.Get("Nats-Service-Error-Code"), Description: description}
+	return decodeReply[T](subject, reply)
+}
+
+func hasServiceError(h nats.Header) bool {
+	return h.Get(micro.ErrorHeader) != "" || h.Get(micro.ErrorCodeHeader) != ""
+}
+
+func decodeReply[T any](subject string, reply *nats.Msg) (Response[T], error) {
+	resp := Response[T]{Header: reply.Header}
+	if hasServiceError(reply.Header) {
+		return resp, &ServiceError{Subject: subject, Code: reply.Header.Get(micro.ErrorCodeHeader), Description: reply.Header.Get(micro.ErrorHeader), Header: reply.Header}
 	}
-	if err := json.Unmarshal(reply.Data, &resp); err != nil {
-		return resp, fmt.Errorf("laravelnats: decode the reply from %s into %T: %w", subject, resp, err)
+	if err := json.Unmarshal(reply.Data, &resp.Value); err != nil {
+		return resp, fmt.Errorf("laravelnats: decode the reply from %s into %T: %w", subject, resp.Value, err)
 	}
 
 	return resp, nil
