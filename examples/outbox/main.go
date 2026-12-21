@@ -38,7 +38,7 @@ import (
 )
 
 // OrderPlaced is a durable publish to orders.placed, so its outbox row is
-// deleted only after the LARAVEL_EVENTS stream stores it. Its PublishID
+// deleted only after the LARAVEL_EVENTS stream stores it. Its MessageID
 // lets the stream drop a copy that the outbox sends again.
 type OrderPlaced struct {
 	OrderID int64  `json:"order_id"`
@@ -47,7 +47,7 @@ type OrderPlaced struct {
 
 func (OrderPlaced) PublishDurableOn() string { return "orders.placed" }
 
-func (e OrderPlaced) PublishID() string { return fmt.Sprintf("order-placed-%d", e.OrderID) }
+func (e OrderPlaced) MessageID() string { return fmt.Sprintf("order-placed-%d", e.OrderID) }
 
 var createOrders = db.Migration{
 	Name: "2026_12_15_000001_create_orders_table",
