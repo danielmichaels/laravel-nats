@@ -1,7 +1,9 @@
 package laravelnats
 
 import (
+	"context"
 	"errors"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -56,6 +58,55 @@ func subscribe(t *testing.T, s *server.Server, subject string) chan *nats.Msg {
 	}
 
 	return got
+}
+
+func TestPublishRejectsInvalidHeadersBeforeConnecting(t *testing.T) {
+	ctx := newApp(t, map[string]string{"NATS_URL": "nats://127.0.0.1:1"}, publishInTests).Context()
+	for _, opts := range [][]PublishOption{
+		{WithHeader("X-Trace", "one\r\nX-Other: two")},
+		{WithMessageID("")},
+		{WithMessageID(" \t")},
+		{WithMessageID("one"), WithHeaders(nats.Header{nats.MsgIdHdr: {"two"}})},
+	} {
+		if err := Publish(ctx, "audit.login", 1, opts...); !errors.Is(err, nats.ErrBadHeaderMsg) {
+			t.Errorf("%v: got %v, want invalid header", opts, err)
+		}
+	}
+}
+
+func TestSubscribersReceivePublishHeaders(t *testing.T) {
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests, eventSubjects("payments.>"))
+	got := make(chan Message, 2)
+	read := func(ctx context.Context, _ int) error {
+		m, _ := MessageFrom(ctx)
+		got <- m
+		return nil
+	}
+	listen(t, s, client, Subscribe("audit.login", read), Subscribe("payments.received", read).Durable("payments"))
+	headers := nats.Header{"X-Tag": {"second", "third"}, "X-Trace": {"trace"}}
+	opts := []PublishOption{WithHeader("X-Tag", "first"), WithHeaders(headers), WithMessageID("msg-1")}
+	headers["X-Tag"][0] = "changed"
+	delete(headers, "X-Trace")
+	for subject, publish := range map[string]func(context.Context, string, any, ...PublishOption) error{
+		"audit.login": Publish, "payments.received": PublishDurable,
+	} {
+		if err := publish(client.Context(), subject, 1, opts...); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case m := <-got:
+			h := m.Header
+			if !slices.Equal(h.Values("X-Tag"), []string{"first", "second", "third"}) || h.Get("X-Trace") != "trace" || h.Get(nats.MsgIdHdr) != "msg-1" {
+				t.Errorf("%s: got headers %v", subject, h)
+			}
+			if durable := subject == "payments.received"; m.Subject != subject || (m.Metadata != nil) != durable {
+				t.Errorf("%s: got subject %s, metadata %v", subject, m.Subject, m.Metadata)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no message on %s", subject)
+		}
+	}
 }
 
 func TestADispatchedEventReachesAnotherNATSClient(t *testing.T) {
@@ -120,6 +171,9 @@ func TestTestsDontPublishUnlessTheyAsk(t *testing.T) {
 	}
 	if err := PublishDurable(client.Context(), "orders.direct", 1); err != nil {
 		t.Fatal(err)
+	}
+	if err := Publish(client.Context(), "orders.direct", 1, WithHeader("bad name", "x")); err == nil {
+		t.Error("an invalid header passed in a test that didn't ask to publish, want the error that production gets")
 	}
 	if _, err := Request[int](client.Context(), "orders.price", 1); err == nil {
 		t.Error("Request succeeded in a test that didn't ask to publish, want an error")

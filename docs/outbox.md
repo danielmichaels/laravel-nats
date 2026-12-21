@@ -10,6 +10,8 @@ Set `NATS_OUTBOX=true` in your application's `.env` or set `cfg.Outbox = true` i
 go run . migrate
 ```
 
+If you already use the outbox, run the migration with the new package before starting updated publishers or relays. It adds a nullable `headers` column. Existing rows still work. Upgrade all relay processes before sending headers because older relays ignore them.
+
 Try the [SQLite example](../examples/outbox) to place an order while NATS is down and watch the message arrive when NATS comes back.
 
 ## What happens on commit
@@ -24,12 +26,14 @@ Outside a transaction, publishes bypass the outbox.
 
 The relay preserves the [publish method](messaging.md#publish-events). A durable row waits for a stream acknowledgement before the relay considers it sent. A Core publish can still miss disconnected subscribers.
 
-Handlers should tolerate duplicates and out-of-order delivery. A crash after publishing but before deletion can cause a repeat. Each row carries the event's `PublishID` or a generated ID. A stream drops duplicates within its duplicate window. Core subscribers can receive both copies.
+The outbox stores headers in plain text and sends them on every retry. Keep secrets out of headers. Each row keeps the event's `PublishID` or the `Nats-Msg-Id` you set with `WithMessageID`. If you supply neither, the outbox generates an ID.
+
+Handlers should tolerate duplicates and out-of-order delivery. A crash after publishing but before deletion can cause a repeat. A stream drops duplicates within its duplicate window. Core subscribers can receive both copies.
 
 | Failure | Relay behaviour |
 | --- | --- |
 | NATS unreachable | Stops the current run without counting an attempt. |
-| Invalid subject or payload larger than `max_payload` | Reports and deletes the row immediately. |
+| Invalid subject, payload larger than `max_payload`, or headers that don't decode | Reports and deletes the row immediately. |
 | Other publish failure, such as a stream rejecting a message | Continues with later rows. Retries start after 20 seconds and double up to an hour. After 20 attempts (about 12 hours), the relay reports and deletes the row. |
 
 ## Database requirements

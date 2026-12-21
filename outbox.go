@@ -2,6 +2,7 @@ package laravelnats
 
 import (
 	"context"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -57,14 +58,24 @@ var outboxMigration = db.Migration{
 	},
 }
 
+var outboxHeadersMigration = db.Migration{
+	Name: "2026_12_20_000000_add_headers_to_nats_outbox_table",
+	Run: func(ctx context.Context) error {
+		return schema.Alter(ctx, outboxTable, func(table *schema.Blueprint) {
+			table.LongText("headers").Nullable()
+		})
+	},
+}
+
 // outboxRow is a message that waits in the outbox.
 type outboxRow struct {
-	ID       int64  `db:"id"`
-	Subject  string `db:"subject"`
-	MsgID    string `db:"msg_id"`
-	Data     string `db:"data"`
-	Durable  bool   `db:"durable"`
-	Attempts int    `db:"attempts"`
+	ID       int64   `db:"id"`
+	Subject  string  `db:"subject"`
+	MsgID    string  `db:"msg_id"`
+	Headers  *string `db:"headers"`
+	Data     string  `db:"data"`
+	Durable  bool    `db:"durable"`
+	Attempts int     `db:"attempts"`
 }
 
 // store writes the message to the outbox in ctx's transaction, and
@@ -72,19 +83,30 @@ type outboxRow struct {
 // row stays, and the relay publishes it later. A message without an ID gets
 // one, so a stream drops the copy that a repeated publish sends. The row
 // keeps durable, so the relay publishes it the way it was asked.
-func (c *conn) store(ctx context.Context, subject, id string, data []byte, durable bool) error {
+func (c *conn) store(ctx context.Context, msg *nats.Msg, durable bool) error {
+	subject := msg.Subject
 	if err := checkSubject(subject); err != nil {
 		return err
 	}
+	id := msg.Header.Get(nats.MsgIdHdr)
 	if id == "" {
 		id = nuid.Next()
 	}
-	row := outboxRow{Subject: subject, MsgID: id, Data: string(data), Durable: durable}
+	row := outboxRow{Subject: subject, MsgID: id, Data: string(msg.Data), Durable: durable}
+	msg.Header.Del(nats.MsgIdHdr)
+	if len(msg.Header) > 0 {
+		headers, err := json.Marshal(msg.Header)
+		if err != nil {
+			return fmt.Errorf("laravelnats: encode headers for %s: %w", subject, err)
+		}
+		row.Headers = new(string(headers))
+	}
 	now := date.Now(ctx)
 	var err error
 	row.ID, err = db.Table(outboxTable).InsertGetID(ctx, db.Values{
 		"subject":      subject,
 		"msg_id":       id,
+		"headers":      row.Headers,
 		"data":         row.Data,
 		"durable":      durable,
 		"available_at": now.Add(outboxGrace),
@@ -115,10 +137,19 @@ func (c *conn) claim(ctx context.Context, row outboxRow) error {
 }
 
 // flush publishes row and deletes it. A row that is larger than the
-// server allows, or has a subject that no message can have, can never
-// publish, so flush reports it and deletes it.
+// server allows, has a subject that no message can have, or has headers
+// that don't decode can never publish, so flush reports it and deletes it.
 func (c *conn) flush(ctx context.Context, row outboxRow) error {
-	err := c.send(ctx, row.Subject, row.MsgID, []byte(row.Data), row.Durable)
+	msg := nats.NewMsg(row.Subject)
+	msg.Data = []byte(row.Data)
+	if row.Headers != nil {
+		if err := json.Unmarshal([]byte(*row.Headers), &msg.Header); err != nil {
+			laravel.Report(ctx, fmt.Errorf("laravelnats: drop the outbox message %d to %s, whose headers don't decode: %w", row.ID, row.Subject, err))
+			return deleteOutboxRow(ctx, row.ID)
+		}
+	}
+	msg.Header.Set(nats.MsgIdHdr, row.MsgID)
+	err := c.send(ctx, msg, row.Durable)
 	if err == nil && !row.Durable {
 		// A core publish only buffers the message, so the row stays until
 		// the server has read it.
@@ -130,8 +161,12 @@ func (c *conn) flush(ctx context.Context, row outboxRow) error {
 	} else if err != nil {
 		return err
 	}
-	if _, err := db.Table(outboxTable).Where("id", "=", row.ID).Delete(ctx); err != nil {
-		return fmt.Errorf("laravelnats: delete the published outbox message %d: %w", row.ID, err)
+	return deleteOutboxRow(ctx, row.ID)
+}
+
+func deleteOutboxRow(ctx context.Context, id int64) error {
+	if _, err := db.Table(outboxTable).Where("id", "=", id).Delete(ctx); err != nil {
+		return fmt.Errorf("laravelnats: delete the outbox message %d: %w", id, err)
 	}
 
 	return nil
@@ -151,7 +186,7 @@ func (c *conn) relay(ctx context.Context) error {
 	var failed []error
 	err = db.Transaction(ctx, func(ctx context.Context) error {
 		rows, err := db.Table(outboxTable).
-			Select("id", "subject", "msg_id", "data", "durable", "attempts").
+			Select("id", "subject", "msg_id", "headers", "data", "durable", "attempts").
 			Where("available_at", "<=", date.Now(ctx)).
 			OrderBy("id").
 			Limit(outboxBatch).

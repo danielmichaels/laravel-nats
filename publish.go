@@ -5,10 +5,13 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"net/http"
+	"strings"
 
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+	"golang.org/x/net/http/httpguts"
 
 	laravel "go.laravel.com"
 	"go.laravel.com/db"
@@ -59,6 +62,62 @@ type DurablePublishable interface {
 	PublishDurableOn() string
 }
 
+// PublishOption configures [Publish] or [PublishDurable].
+type PublishOption interface {
+	applyPublish(*nats.Msg) error
+}
+
+// HeaderOption configures headers on both publishes and requests.
+type HeaderOption interface {
+	PublishOption
+	RequestOption
+}
+
+type headerOption func(nats.Header) error
+
+func (opt headerOption) applyPublish(msg *nats.Msg) error     { return opt(msg.Header) }
+func (opt headerOption) applyRequest(o *requestOptions) error { return opt(o.header) }
+
+// WithHeader appends a value to a case-sensitive NATS header.
+// Nats-Msg-Id accepts a single non-empty value without spaces around it.
+func WithHeader(name, value string) HeaderOption {
+	return headerOption(func(h nats.Header) error {
+		return addHeader(h, name, value)
+	})
+}
+
+// WithHeaders copies headers and appends each value as [WithHeader] does.
+func WithHeaders(headers nats.Header) HeaderOption {
+	values := http.Header(headers).Clone()
+	return headerOption(func(h nats.Header) error {
+		for name, vs := range values {
+			for _, value := range vs {
+				if err := addHeader(h, name, value); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+}
+
+// WithMessageID sets Nats-Msg-Id for [Publish] or [PublishDurable].
+// JetStream drops duplicate IDs within the stream's duplicate window.
+func WithMessageID(id string) PublishOption {
+	return WithHeader(nats.MsgIdHdr, id)
+}
+
+func addHeader(h nats.Header, name, value string) error {
+	if !httpguts.ValidHeaderFieldName(name) || !httpguts.ValidHeaderFieldValue(value) {
+		return fmt.Errorf("laravelnats: invalid header %q: %w", name, nats.ErrBadHeaderMsg)
+	}
+	if name == nats.MsgIdHdr && (strings.TrimSpace(value) != value || value == "" || h.Get(name) != "") {
+		return fmt.Errorf("laravelnats: Nats-Msg-Id needs one non-empty value without surrounding spaces: %w", nats.ErrBadHeaderMsg)
+	}
+	h.Add(name, value)
+	return nil
+}
+
 // Publish publishes the JSON encoding of v to subject with a core publish,
 // on the connection of the application carried by ctx. It doesn't wait for
 // an acknowledgement, and subscribers that aren't connected miss the
@@ -66,8 +125,8 @@ type DurablePublishable interface {
 // the message to the outbox and publishes it after the commit. When the
 // application runs its tests, Publish does nothing, unless
 // Config.PublishInTests is set.
-func Publish(ctx context.Context, subject string, v any) error {
-	return laravel.ServicesOf[*conn](ctx).publish(ctx, subject, "", v, false)
+func Publish(ctx context.Context, subject string, v any, opts ...PublishOption) error {
+	return laravel.ServicesOf[*conn](ctx).publish(ctx, subject, v, false, opts...)
 }
 
 // PublishDurable publishes the JSON encoding of v to the JetStream stream
@@ -78,8 +137,8 @@ func Publish(ctx context.Context, subject string, v any) error {
 // message to the outbox and publishes it after the commit. When the
 // application runs its tests, PublishDurable does nothing, unless
 // Config.PublishInTests is set.
-func PublishDurable(ctx context.Context, subject string, v any) error {
-	return laravel.ServicesOf[*conn](ctx).publish(ctx, subject, "", v, true)
+func PublishDurable(ctx context.Context, subject string, v any, opts ...PublishOption) error {
+	return laravel.ServicesOf[*conn](ctx).publish(ctx, subject, v, true, opts...)
 }
 
 // publishEvent publishes e to the subject it names with a core publish.
@@ -106,15 +165,23 @@ func (c *conn) publishEventOn(ctx context.Context, e any, subject string, durabl
 	if subject == "" {
 		return nil
 	}
-	var id string
+	var opts []PublishOption
 	if identified, ok := e.(interface{ PublishID() string }); ok {
-		id = identified.PublishID()
+		if id := identified.PublishID(); id != "" {
+			opts = append(opts, WithMessageID(id))
+		}
 	}
 
-	return c.publish(ctx, subject, id, e, durable)
+	return c.publish(ctx, subject, e, durable, opts...)
 }
 
-func (c *conn) publish(ctx context.Context, subject, id string, v any, durable bool) error {
+func (c *conn) publish(ctx context.Context, subject string, v any, durable bool, opts ...PublishOption) error {
+	msg := nats.NewMsg(subject)
+	for _, opt := range opts {
+		if err := opt.applyPublish(msg); err != nil {
+			return err
+		}
+	}
 	if c.muted {
 		return nil
 	}
@@ -122,27 +189,21 @@ func (c *conn) publish(ctx context.Context, subject, id string, v any, durable b
 	if err != nil {
 		return fmt.Errorf("laravelnats: encode the message to %s: %w", subject, err)
 	}
+	msg.Data = data
 	if c.outbox && db.InTransaction(ctx) {
-		return c.store(ctx, subject, id, data, durable)
+		return c.store(ctx, msg, durable)
 	}
 
-	return c.send(ctx, subject, id, data, durable)
+	return c.send(ctx, msg, durable)
 }
 
-// send publishes data to subject: to the stream that stores subject when
-// durable is set, and with a core publish otherwise.
-func (c *conn) send(ctx context.Context, subject, id string, data []byte, durable bool) error {
-	if err := checkSubject(subject); err != nil {
+func (c *conn) send(ctx context.Context, msg *nats.Msg, durable bool) error {
+	if err := checkSubject(msg.Subject); err != nil {
 		return err
 	}
 	nc, err := c.get()
 	if err != nil {
 		return err
-	}
-	msg := nats.NewMsg(subject)
-	msg.Data = data
-	if id != "" {
-		msg.Header.Set(jetstream.MsgIDHeader, id)
 	}
 	if durable {
 		err = c.publishDurable(ctx, nc, msg)
@@ -150,7 +211,7 @@ func (c *conn) send(ctx context.Context, subject, id string, data []byte, durabl
 		err = nc.PublishMsg(msg)
 	}
 	if err != nil {
-		return fmt.Errorf("laravelnats: publish to %s: %w", subject, err)
+		return fmt.Errorf("laravelnats: publish to %s: %w", msg.Subject, err)
 	}
 
 	return nil

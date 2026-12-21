@@ -83,6 +83,24 @@ func Reject(err error) error {
 	return permanent{err}
 }
 
+// Message describes the incoming NATS message of a handler. Treat Header
+// as read-only. Metadata is set only for a durable subscription.
+type Message struct {
+	Subject  string
+	Header   nats.Header
+	Metadata *jetstream.MsgMetadata
+}
+
+type messageKey struct{}
+
+// MessageFrom returns the incoming message in a [Subscribe], [Reply] or
+// [ReplyMany] handler, or in a listener for an [Event]. It reports false
+// outside a handler.
+func MessageFrom(ctx context.Context) (Message, bool) {
+	m, ok := ctx.Value(messageKey{}).(Message)
+	return m, ok
+}
+
 // Subscribe returns a [Subscription] that decodes each message on subject
 // from JSON into a T and calls handle with it. subject may have wildcards,
 // such as orders.>. The handler's ctx carries the application, as a
@@ -371,7 +389,7 @@ func (l *listenCommand) Run(ctx context.Context, c *console.Console) error {
 					respond(work, s, msg)
 					return
 				}
-				if err := handle(work, s, msg.Data); err != nil {
+				if err := handle(work, s, msg.Data, Message{Subject: msg.Subject, Header: msg.Header}); err != nil {
 					laravel.Report(work, fmt.Errorf("laravelnats: handle a message on %s: %w", msg.Subject, err))
 				}
 			})
@@ -637,7 +655,8 @@ func hold(s Subscription, msg jetstream.Msg) (release func()) {
 // calls release once the handler returns, and reports whether the process
 // finished the message.
 func settle(ctx context.Context, s Subscription, msg jetstream.Msg, release func()) bool {
-	err := handle(ctx, s, msg.Data())
+	meta, metaErr := msg.Metadata()
+	err := handle(ctx, s, msg.Data(), Message{Subject: msg.Subject(), Header: msg.Headers(), Metadata: meta})
 	release()
 	if err == nil {
 		if err := msg.Ack(); err != nil {
@@ -648,7 +667,7 @@ func settle(ctx context.Context, s Subscription, msg jetstream.Msg, release func
 	}
 
 	tries := s.tries
-	if meta, err := msg.Metadata(); err == nil {
+	if metaErr == nil {
 		tries = int(meta.NumDelivered)
 	}
 	if errors.As(err, new(permanent)) || tries >= s.tries {
@@ -664,7 +683,8 @@ func settle(ctx context.Context, s Subscription, msg jetstream.Msg, release func
 
 // handle runs s's handler for data, and returns a panic as an error so
 // one message can't stop the process.
-func handle(ctx context.Context, s Subscription, data []byte) error {
+func handle(ctx context.Context, s Subscription, data []byte, m Message) error {
+	ctx = context.WithValue(ctx, messageKey{}, m)
 	return recovered(func() error { return s.handle(ctx, data, s.strict) })
 }
 

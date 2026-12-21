@@ -59,6 +59,17 @@ The dispatch waits for the stream that stores the subject to acknowledge the mes
 
 A failed publish fails the dispatch, and the event's later listeners don't run. To publish a message that isn't an event, call `laravelnats.Publish(ctx, "audit.login", v)` for a core publish, or `laravelnats.PublishDurable(ctx, "payments.refunded", v)` for a JetStream publish.
 
+`Publish`, `PublishDurable`, `Request` and `RequestMany` accept `WithHeader` for one value or `WithHeaders` for a `nats.Header`. `WithHeaders` copies the values when you create the option, so you can reuse it even if the original map changes. Both publish functions also accept `WithMessageID`:
+
+```go
+return laravelnats.PublishDurable(ctx, "payments.refunded", refund,
+	laravelnats.WithHeaders(nats.Header{"X-Trace": {traceID}, "X-Tag": {"billing", "refund"}}),
+	laravelnats.WithMessageID(refundID),
+)
+```
+
+Header names are case-sensitive. Repeating a name appends values in order, except for `Nats-Msg-Id`, which takes one non-empty value without spaces around it. In a `Subscribe`, `Reply` or `ReplyMany` handler, or a listener for an incoming `Event`, call `laravelnats.MessageFrom(ctx)` to read the incoming subject and headers, such as `m.Header.Get("X-Trace")`. Use `Values` to read all values for a name. Treat the headers as read-only. In a durable subscription, `m.Metadata` holds the JetStream metadata, such as the stream sequence and the delivery count.
+
 In tests, which run with `APP_ENV=testing`, publishing does nothing, so tests need no NATS server. To publish in a test, set `cfg.PublishInTests = true` in `Install`.
 
 [examples/events](../examples/events) runs core publishes, and [examples/stream](../examples/stream) runs durable ones.
@@ -223,7 +234,9 @@ var quote ShippingQuote
 err = json.Unmarshal(raw.Value, &quote, json.RejectUnknownMembers(true))
 ```
 
-### Reply headers
+### Request and reply headers
+
+Pass `laravelnats.WithHeader("X-Request-ID", id)` to `Request` or `RequestMany`. Header names are case-sensitive. In the handler, read the request headers from `laravelnats.MessageFrom(ctx)` and set response metadata with `laravelnats.ReplyHeaders(ctx).Set("X-Carrier", "express")`. In `ReplyMany`, these response headers apply to subsequent replies until the handler changes or deletes them. The end marker carries no headers.
 
 `Request` returns one `laravelnats.Response[T]`. `RequestMany` yields one per reply. Read the decoded value from `r.Value` and the headers from `r.Header`. The headers remain available when the service returns an error or the reply doesn't decode. A `*laravelnats.ServiceError` also carries the reply headers in `Header`. Treat incoming headers as untrusted input.
 
