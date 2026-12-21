@@ -20,6 +20,7 @@ Use Core NATS for live updates that can be missed. Use JetStream when subscriber
 | Handle messages the stream stored before the subscription existed | `.Durable("name").ReplayAll()` or `.ReplayFrom(t)` | Yes |
 | Reject messages with fields that the handler's type doesn't have | `Subscribe(...).Strict()`, `Event[T](...).Strict()`, or `Reply(...).Strict()` | No |
 | Ask another service and wait for the answer | `Request[T]` | No |
+| Collect several answers to one request | `RequestMany[T]` | No |
 | Answer requests from other services | `Reply` | No |
 
 ## Publish events
@@ -208,7 +209,7 @@ laravelnats.Reply("pricing.quote", func(ctx context.Context, req PriceRequest) (
 }),
 ```
 
-The app's `nats:listen` processes share the requests. When the handler returns an error or panics, the caller gets it in `Nats-Service-Error` with code `500`, and the error is reported. A request that doesn't decode gets code `400`. To tell the caller that the request is bad, return the error through `laravelnats.Reject`. The caller then gets code `400`, and the error isn't reported. A reply can use `Queue`, `Concurrency`, and `Strict`, but not `Fanout` or `Durable`, because each request needs exactly one answer.
+The app's `nats:listen` processes share the requests by default. When the handler returns an error or panics, the caller gets it in `Nats-Service-Error` with code `500`, and the error is reported. A request that doesn't decode gets code `400`. To tell the caller that the request is bad, return the error through `laravelnats.Reject`. The caller then gets code `400`, and the error isn't reported. A reply can use `Queue`, `Fanout`, `Concurrency`, and `Strict`, but not `Durable`.
 
 `Request` has no strict option, because the caller decodes the reply. To reject unknown fields in a reply, request a `jsontext.Value` and decode it with `json.RejectUnknownMembers(true)`:
 
@@ -220,6 +221,36 @@ if err != nil {
 var quote ShippingQuote
 err = json.Unmarshal(raw.Value, &quote, json.RejectUnknownMembers(true))
 ```
+
+### Reply headers
+
+`Request` returns one `laravelnats.Response[T]`. `RequestMany` yields one per reply. Read the decoded value from `r.Value` and the headers from `r.Header`. The headers remain available when the service returns an error or the reply doesn't decode. A `*laravelnats.ServiceError` also carries the reply headers in `Header`. Treat incoming headers as untrusted input.
+
+### Collect several replies
+
+`RequestMany` sends one request. To get one quote per carrier, give each carrier a different `Reply(...).Queue(name)` group. To ask every listening process, use `Reply(...).Fanout()` instead. All those processes run the handler even if the caller stops reading early.
+
+```go
+replies, err := laravelnats.RequestMany[ShippingQuote](ctx, "shipping.quote", map[string]int{"items": 3},
+	laravelnats.MaxReplies(3), laravelnats.Stall(250*time.Millisecond))
+if err != nil {
+	return err
+}
+var quotes []ShippingQuote
+for r, err := range replies {
+	if err != nil {
+		log.Print(err)
+		continue
+	}
+	quotes = append(quotes, r.Value)
+}
+```
+
+The loop stops after three replies or 250 ms without another reply after the first. A service or decoding error counts as one reply and doesn't prevent the next one. If the service sends an end marker, use `laravelnats.Sentinel(func(m *nats.Msg) bool { return m.Header.Get("Done") == "true" })` to stop before decoding that message.
+
+Use `laravelnats.UntilEmpty()` for an empty end marker. It passes service errors through to the loop even when the payload is empty. With several responders, a marker from the first one to finish would stop collection for all of them.
+
+The context deadline (5 seconds by default) ends collection normally unless you requested an end marker. If the deadline arrives before that marker, the loop yields `context.DeadlineExceeded` so you can detect an incomplete stream. `Stall` and `MaxReplies` still end collection normally if reached first. Only `RequestMany` accepts these stopping conditions. Explicit cancellation or `nats.ErrNoResponders` gives the loop a final error. Read the iterator once. Use `break` to release the inbox early. As with `Request`, set `Config.PublishInTests` to send requests in tests.
 
 ## Payloads and framework limits
 

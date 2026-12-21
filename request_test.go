@@ -17,6 +17,189 @@ type quote struct {
 	Cents int `json:"cents"`
 }
 
+func TestRequestsRejectInvalidSubjectsAndOptionsBeforeConnecting(t *testing.T) {
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests)
+	ctx := client.Context()
+	if _, err := Request[int](ctx, "prices.*", 1); !errors.Is(err, nats.ErrBadSubject) {
+		t.Errorf("Request: got %v, want bad subject", err)
+	}
+	if _, err := RequestMany[int](ctx, "prices.*", 1); !errors.Is(err, nats.ErrBadSubject) {
+		t.Errorf("RequestMany: got %v, want bad subject", err)
+	}
+	for _, opt := range []RequestOption{MaxReplies(2), Sentinel(nil)} {
+		if _, err := Request[int](ctx, "prices", 1, opt); !errors.Is(err, nats.ErrInvalidArg) {
+			t.Errorf("got %v, want invalid argument", err)
+		}
+	}
+	if n := s.NumClients(); n != 0 {
+		t.Fatalf("got %d connections, want none", n)
+	}
+}
+
+func TestRequestManyDeadlineOnlyFailsAnUnfinishedStream(t *testing.T) {
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests)
+	listen(t, s, client, Reply("prices", func(context.Context, int) (int, error) { return 42, nil }))
+	for _, stream := range []bool{false, true} {
+		ctx, cancel := context.WithTimeout(client.Context(), 250*time.Millisecond)
+		t.Cleanup(cancel)
+		opts := []RequestOption{Stall(time.Second)}
+		if stream {
+			opts = append(opts, UntilEmpty())
+		}
+		replies, err := RequestMany[int](ctx, "prices", 1, opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got int
+		var final error
+		for r, err := range replies {
+			if err != nil {
+				final = err
+			} else {
+				got = r.Value
+			}
+		}
+		if got != 42 || (stream && !errors.Is(final, context.DeadlineExceeded)) || (!stream && final != nil) {
+			t.Fatalf("stream=%v: got %d, %v", stream, got, final)
+		}
+	}
+}
+
+func TestCodeOnlyServiceErrorIsNotAnEndMarker(t *testing.T) {
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests)
+	nc, err := Connection(client.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nc.Subscribe("prices", func(m *nats.Msg) {
+		out := nats.NewMsg(m.Reply)
+		out.Header.Set("Nats-Service-Error-Code", "503")
+		m.RespondMsg(out)
+		m.Respond(nil)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	replies, err := RequestMany[int](client.Context(), "prices", 1, UntilEmpty())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var final error
+	for _, err := range replies {
+		final = err
+	}
+	if se, ok := errors.AsType[*ServiceError](final); !ok || se.Code != "503" {
+		t.Fatalf("got %v, want a 503 service error", final)
+	}
+}
+
+func TestRequestManyCollectsFanoutReplies(t *testing.T) {
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests)
+	listen(t, s, client,
+		Reply("pricing.quote", func(_ context.Context, req quoteRequest) (quote, error) {
+			return quote{Cents: req.Items * 125}, nil
+		}).Fanout(),
+		Reply("pricing.quote", func(context.Context, quoteRequest) (quote, error) {
+			return quote{}, Reject(errors.New("sold out"))
+		}).Fanout(),
+	)
+	ctx, cancel := context.WithTimeout(client.Context(), 2*time.Second)
+	defer cancel()
+	replies, err := RequestMany[quote](ctx, "pricing.quote", quoteRequest{Items: 3}, Stall(50*time.Millisecond), UntilEmpty())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var prices, rejected int
+	for r, err := range replies {
+		q := r.Value
+		if err == nil && q.Cents == 375 {
+			prices++
+		} else if se, ok := errors.AsType[*ServiceError](err); ok && se.Code == "400" && se.Description == "sold out" {
+			rejected++
+		} else {
+			t.Fatalf("unexpected reply: %+v, %v", q, err)
+		}
+	}
+	if prices != 1 || rejected != 1 || ctx.Err() != nil {
+		t.Fatalf("got %d prices, %d rejections, context %v; want one of each before the deadline", prices, rejected, ctx.Err())
+	}
+}
+
+func TestRequestManyDistinguishesCancellationFromNoResponders(t *testing.T) {
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests)
+	listen(t, s, client, Reply("prices", func(context.Context, int) (int, error) { return 125, nil }))
+	for subject, want := range map[string]error{"prices": context.Canceled, "missing": nats.ErrNoResponders} {
+		ctx, cancel := context.WithCancel(client.Context())
+		t.Cleanup(cancel)
+		replies, err := RequestMany[int](ctx, subject, 1, Stall(time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var final error
+		for _, err := range replies {
+			if err == nil {
+				cancel()
+			}
+			final = err
+		}
+		if !errors.Is(final, want) {
+			t.Fatalf("%s ended with %v, want %v", subject, final, want)
+		}
+	}
+}
+
+func TestRequestManyStopsAndReleasesItsInbox(t *testing.T) {
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests)
+	nc, err := Connection(client.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = nc.Subscribe("prices", func(m *nats.Msg) {
+		for _, data := range []string{"125", "bad", "250", "end", "500"} {
+			m.Respond([]byte(data))
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := nc.NumSubscriptions()
+	for _, tc := range []struct {
+		name string
+		opt  RequestOption
+		want int
+	}{
+		{"limit", MaxReplies(2), 2},
+		{"sentinel", Sentinel(func(m *nats.Msg) bool { return string(m.Data) == "end" }), 3},
+		{"break", MaxReplies(5), 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			replies, err := RequestMany[int](client.Context(), "prices", nil, tc.opt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			n := 0
+			for r, err := range replies {
+				price := r.Value
+				n++
+				if n > tc.want || (err != nil) != (n == 2) || price != []int{125, 0, 250}[n-1] {
+					t.Fatalf("unexpected reply %d: %d, %v", n, price, err)
+				}
+				if tc.name == "break" {
+					break
+				}
+			}
+			if n != tc.want || nc.NumSubscriptions() != before {
+				t.Fatalf("got %d replies and %d subscriptions, want %d and %d", n, nc.NumSubscriptions(), tc.want, before)
+			}
+		})
+	}
+}
+
 func TestARequestGetsTheReplyOrTheServiceError(t *testing.T) {
 	s := runServer(t)
 	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests)

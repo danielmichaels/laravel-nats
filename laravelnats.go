@@ -124,12 +124,13 @@ type Config struct {
 	// ConfigureFeatures changes the stream of the feature bucket.
 	ConfigureFeatures func(*jetstream.StreamConfig)
 
-	// PublishInTests publishes events and messages from Publish when the
-	// application runs its tests, where publishing otherwise does nothing.
+	// PublishInTests enables publishing and requests in application tests.
+	// Otherwise publishing does nothing and Request and RequestMany return errors.
 	PublishInTests bool
-	// Outbox writes each message published in a database transaction to the
-	// nats_outbox table in that transaction, and publishes it after the
-	// commit. Processes that run ticks publish the rows left by a crash.
+	// Outbox stores events and messages from Publish and PublishDurable in
+	// nats_outbox during a database transaction and publishes them after commit.
+	// Request and RequestMany send immediately, even inside a transaction.
+	// Processes that run ticks publish the rows left by a crash.
 	// The package adds the table's migration. NATS_OUTBOX sets it.
 	Outbox bool
 

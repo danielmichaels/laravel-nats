@@ -53,7 +53,7 @@ Grant only the permissions for the features each process uses. These examples as
 | Subscribe `_INBOX.>` | Receive replies |
 | Subscribe `laravel.queues.jobs.>` | Wake up on new jobs. Only needed with `NATS_QUEUE_BLOCK_FOR` |
 | Publish the subjects of your events, such as `orders.>` | Publish events. Only needed when you publish |
-| Publish the subjects you send requests to, such as `shipping.quote` | Send requests. Only needed with `Request` |
+| Publish the subjects you send requests to, such as `shipping.quote` | Send requests. Only needed with `Request` or `RequestMany` |
 | Publish `$JS.API.STREAM.NAMES` | Find the stream that stores a subject. Only needed with `Durable` |
 | Subscribe the subjects of your subscriptions, such as `orders.processed` | Handle messages. Only needed for `nats:listen` |
 | Publish `_INBOX.>`, or set `allow_responses` on the user | Answer requests. Only needed with `Reply` |

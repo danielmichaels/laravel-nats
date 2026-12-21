@@ -5,6 +5,8 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"iter"
+	"time"
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/micro"
@@ -28,7 +30,7 @@ func (e *ServiceError) Error() string {
 	return fmt.Sprintf("laravelnats: %s answered %s: %s", e.Subject, e.Code, e.Description)
 }
 
-// Response holds one reply from [Request]. Treat Header
+// Response holds one reply from [Request] or [RequestMany]. Treat Header
 // as read-only. It is available even on service and decoding errors.
 type Response[T any] struct {
 	Value  T
@@ -42,27 +44,15 @@ type Response[T any] struct {
 // service answers with an error, Request returns a [*ServiceError]. When
 // the application runs its tests, Request returns an error, unless
 // Config.PublishInTests is set.
-func Request[T any](ctx context.Context, subject string, req any) (Response[T], error) {
+func Request[T any](ctx context.Context, subject string, req any, opts ...RequestOption) (Response[T], error) {
 	var resp Response[T]
-	c := laravel.ServicesOf[*conn](ctx)
-	if c.muted {
-		return resp, fmt.Errorf("laravelnats: the request to %s doesn't run in tests: set Config.PublishInTests to send it", subject)
-	}
-	data, err := json.Marshal(req)
-	if err != nil {
-		return resp, fmt.Errorf("laravelnats: encode the request to %s: %w", subject, err)
-	}
-	nc, err := c.get()
+	var o requestOptions
+	nc, msg, err := o.prepare(ctx, subject, req, opts)
 	if err != nil {
 		return resp, err
 	}
-	if _, ok := ctx.Deadline(); !ok {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, requestTimeout)
-		defer cancel()
-	}
-	msg := nats.NewMsg(subject)
-	msg.Data = data
+	ctx, cancel := requestContext(ctx)
+	defer cancel()
 	reply, err := nc.RequestMsgWithContext(ctx, msg)
 	if err != nil {
 		return resp, fmt.Errorf("laravelnats: request %s: %w", subject, err)
@@ -70,8 +60,157 @@ func Request[T any](ctx context.Context, subject string, req any) (Response[T], 
 	return decodeReply[T](subject, reply)
 }
 
+type requestOptions struct {
+	many     bool
+	max      int
+	stall    time.Duration
+	sentinel func(*nats.Msg) bool
+}
+
+// RequestOption configures [Request] or [RequestMany]. Only [RequestMany]
+// accepts stopping conditions: [MaxReplies], [Stall], [UntilEmpty] and [Sentinel].
+type RequestOption func(*requestOptions) error
+
+// UntilEmpty stops [RequestMany] at the empty end marker.
+// An empty reply carrying a service error is still yielded.
+func UntilEmpty() RequestOption {
+	return Sentinel(func(m *nats.Msg) bool {
+		return len(m.Data) == 0 && !hasServiceError(m.Header)
+	})
+}
+
 func hasServiceError(h nats.Header) bool {
 	return h.Get(micro.ErrorHeader) != "" || h.Get(micro.ErrorCodeHeader) != ""
+}
+
+// MaxReplies stops after n replies, including service and decoding errors.
+func MaxReplies(n int) RequestOption {
+	return func(o *requestOptions) error {
+		if n <= 0 {
+			return fmt.Errorf("laravelnats: MaxReplies needs a positive count: %w", nats.ErrInvalidArg)
+		}
+		o.max = n
+		return nil
+	}
+}
+
+// Stall limits how long to wait for each reply after the first.
+func Stall(d time.Duration) RequestOption {
+	return func(o *requestOptions) error {
+		if d <= 0 {
+			return fmt.Errorf("laravelnats: Stall needs a positive duration: %w", nats.ErrInvalidArg)
+		}
+		o.stall = d
+		return nil
+	}
+}
+
+// Sentinel stops before decoding or yielding the first message that matches.
+func Sentinel(match func(*nats.Msg) bool) RequestOption {
+	return func(o *requestOptions) error {
+		if match == nil {
+			return fmt.Errorf("laravelnats: Sentinel needs a predicate: %w", nats.ErrInvalidArg)
+		}
+		o.sentinel = match
+		return nil
+	}
+}
+
+// RequestMany sends one JSON request and returns a single-use iterator over
+// replies in arrival order. Like [Request], it requires Config.PublishInTests
+// in tests. A service or decoding error affects only that reply. Cancellation
+// and transport errors (including nats.ErrNoResponders) yield a final error.
+// [MaxReplies], [Stall] and [Sentinel] end iteration without an error. The
+// deadline (5 seconds by default) ends iteration normally unless waiting for
+// a sentinel, in which case it yields context.DeadlineExceeded.
+func RequestMany[T any](ctx context.Context, subject string, req any, opts ...RequestOption) (iter.Seq2[Response[T], error], error) {
+	o := requestOptions{many: true}
+	nc, msg, err := o.prepare(ctx, subject, req, opts)
+	if err != nil {
+		return nil, err
+	}
+	inbox := nc.NewInbox()
+	sub, err := nc.SubscribeSync(inbox)
+	if err != nil {
+		return nil, fmt.Errorf("laravelnats: subscribe for replies to %s: %w", subject, err)
+	}
+	msg.Reply = inbox
+	if err := nc.PublishMsg(msg); err != nil {
+		sub.Unsubscribe()
+		return nil, fmt.Errorf("laravelnats: request %s: %w", subject, err)
+	}
+	ctx, cancel := requestContext(ctx)
+	// Release the inbox even if the caller never starts the iterator.
+	stop := context.AfterFunc(ctx, func() { sub.Unsubscribe() })
+	return func(yield func(Response[T], error) bool) {
+		stop()
+		defer cancel()
+		defer sub.Unsubscribe()
+		for count := 0; o.max == 0 || count < o.max; count++ {
+			var reply *nats.Msg
+			var err error
+			if count > 0 && o.stall > 0 {
+				wait, done := context.WithTimeoutCause(ctx, o.stall, errStalled)
+				reply, err = sub.NextMsgWithContext(wait)
+				done()
+				if err != nil && context.Cause(wait) == errStalled {
+					return
+				}
+			} else {
+				reply, err = sub.NextMsgWithContext(ctx)
+			}
+			if err != nil {
+				if o.sentinel != nil || !errors.Is(err, context.DeadlineExceeded) {
+					yield(Response[T]{}, fmt.Errorf("laravelnats: request %s: %w", subject, err))
+				}
+				return
+			}
+			if o.sentinel != nil && o.sentinel(reply) {
+				return
+			}
+			if !yield(decodeReply[T](subject, reply)) {
+				return
+			}
+		}
+	}, nil
+}
+
+var errStalled = errors.New("laravelnats: no further replies")
+
+func (o *requestOptions) prepare(ctx context.Context, subject string, req any, opts []RequestOption) (*nats.Conn, *nats.Msg, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, fmt.Errorf("laravelnats: request %s: %w", subject, err)
+	}
+	msg := nats.NewMsg(subject)
+	for _, opt := range opts {
+		if err := opt(o); err != nil {
+			return nil, nil, err
+		}
+	}
+	if !o.many && (o.max != 0 || o.stall != 0 || o.sentinel != nil) {
+		return nil, nil, fmt.Errorf("laravelnats: stopping conditions require RequestMany: %w", nats.ErrInvalidArg)
+	}
+	c := laravel.ServicesOf[*conn](ctx)
+	if c.muted {
+		return nil, nil, fmt.Errorf("laravelnats: the request to %s doesn't run in tests: set Config.PublishInTests to send it", subject)
+	}
+	if err := checkSubject(subject); err != nil {
+		return nil, nil, err
+	}
+	data, err := json.Marshal(req)
+	if err != nil {
+		return nil, nil, fmt.Errorf("laravelnats: encode the request to %s: %w", subject, err)
+	}
+	nc, err := c.get()
+	msg.Data = data
+	return nc, msg, err
+}
+
+func requestContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if _, ok := ctx.Deadline(); ok {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, requestTimeout)
 }
 
 func decodeReply[T any](subject string, reply *nats.Msg) (Response[T], error) {
@@ -92,8 +231,8 @@ func decodeReply[T any](subject string, reply *nats.Msg) (Response[T], error) {
 // the reply carries the error in the Nats-Service-Error header with code
 // 500, and the error is reported. A request that doesn't decode, or whose
 // handler returns an error made with [Reject], gets code 400 and isn't
-// reported. The application's nats:listen processes share the requests, so a
-// reply can't fan out or be durable.
+// reported. The application's nats:listen processes share requests by default.
+// Use [Subscription.Fanout] for one reply per listener. Replies can't be durable.
 func Reply[Req, Resp any](subject string, handle func(ctx context.Context, req Req) (Resp, error)) Subscription {
 	return Subscription{
 		subject:     subject,
@@ -114,6 +253,7 @@ func Reply[Req, Resp any](subject string, handle func(ctx context.Context, req R
 
 // respond answers msg with the reply of s, or with the error it returns.
 func respond(ctx context.Context, s Subscription, msg *nats.Msg) {
+	out := nats.NewMsg(msg.Reply)
 	var data []byte
 	err := recovered(func() (err error) {
 		data, err = s.reply(ctx, msg.Data, s.strict)
@@ -125,7 +265,6 @@ func respond(ctx context.Context, s Subscription, msg *nats.Msg) {
 		}
 		return
 	}
-	out := nats.NewMsg(msg.Reply)
 	out.Data = data
 	if err != nil {
 		code := "500"
