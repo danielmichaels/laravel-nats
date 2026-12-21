@@ -42,14 +42,14 @@ import (
 
 // OrderCreated publishes to orders.created when the app dispatches it.
 // PublishOn makes it a core publish, so a service that isn't connected
-// misses it. PublishID lets a stream that stores the subject drop copies.
+// misses it. MessageID lets a stream that stores the subject drop copies.
 type OrderCreated struct {
 	OrderID int64 `json:"order_id"`
 }
 
 func (OrderCreated) PublishOn() string { return "orders.created" }
 
-func (e OrderCreated) PublishID() string { return "order-created-" + strconv.FormatInt(e.OrderID, 10) }
+func (e OrderCreated) MessageID() string { return "order-created-" + strconv.FormatInt(e.OrderID, 10) }
 
 // OrderProcessed comes from service.py on orders.processed, and the app
 // dispatches it as a Laravel event.
@@ -159,11 +159,12 @@ func shippingQuote(r *web.Request) *web.Response {
 	if err != nil {
 		return web.Text("items must be a number\n").WithStatus(400)
 	}
-	quote, err := laravelnats.Request[ShippingQuote](r, "shipping.quote", map[string]int{"items": items})
+	reply, err := laravelnats.Request[ShippingQuote](r, "shipping.quote", map[string]int{"items": items})
 	if err != nil {
 		return web.Text(err.Error() + "\n").WithStatus(502)
 	}
 
+	quote := reply.Value
 	return web.Text(fmt.Sprintf("shipping %d items costs %d cents\n", quote.Items, quote.Cents))
 }
 

@@ -95,7 +95,7 @@ jobs:
   check:
     name: Demos are current
     needs: [stale, record, commit]
-    if: always()
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - env:
