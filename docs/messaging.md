@@ -85,9 +85,24 @@ return err
 
 Use the stream sequence of the last message on that subject, not a message count. Zero requires that the subject has no messages. `WithExpectLastSequenceForSubject(seq, subject)` checks another subject in the same stream. `WithExpectLastSequence(seq)` and `WithExpectLastMsgID(id)` check the last message across the whole stream. If JetStream rejects an expectation, `errors.As` can still recover the `*jetstream.APIError`.
 
-Core `Publish` rejects all five expectations. Inside an [outbox](outbox.md) transaction, `PublishDurable` accepts only `WithExpectStream`. It rejects sequence and last message ID checks before writing a row because the caller can't handle a conflict after commit. These restrictions also apply to the equivalent NATS headers. Unsupported options return an error that wraps `nats.ErrInvalidArg`.
+Get the sequence from `laravelnats.LastSequence(ctx, "orders.123")`, which returns 0 when the subject has no messages, or from `MessageFrom(ctx).Metadata.Sequence.Stream` in a durable handler. To chain writes without reading again, pass `WithAck(&ack)` and use `ack.Sequence` as the expectation of the next publish:
 
-In tests, which run with `APP_ENV=testing`, publishing does nothing, so tests need no NATS server. To publish in a test, set `cfg.PublishInTests = true` in `Install`.
+```go
+var ack jetstream.PubAck
+for _, change := range changes {
+	if err := laravelnats.PublishDurable(ctx, "orders.123", change,
+		laravelnats.WithExpectLastSequencePerSubject(seq),
+		laravelnats.WithAck(&ack),
+	); err != nil {
+		return err
+	}
+	seq = ack.Sequence
+}
+```
+
+Core `Publish` rejects all five expectations and `WithAck`. Inside an [outbox](outbox.md) transaction, `PublishDurable` accepts only `WithExpectStream`. It rejects sequence and last message ID checks before writing a row because the caller can't handle a conflict after commit. It rejects `WithAck` too, because nothing is published before the commit. These restrictions also apply to the equivalent NATS headers. Unsupported options return an error that wraps `nats.ErrInvalidArg`.
+
+In tests, which run with `APP_ENV=testing`, publishing does nothing, so tests need no NATS server. `LastSequence` returns an error instead, because it has no sequence to give. To publish in a test, set `cfg.PublishInTests = true` in `Install`.
 
 [examples/events](../examples/events) runs core publishes, and [examples/stream](../examples/stream) runs durable ones.
 

@@ -150,7 +150,7 @@ func (c *conn) flush(ctx context.Context, row outboxRow) error {
 		}
 	}
 	msg.Header.Set(nats.MsgIdHdr, row.MsgID)
-	err := c.send(ctx, msg, row.Durable)
+	_, err := c.send(ctx, msg, row.Durable)
 	if err == nil && !row.Durable {
 		// A core publish only buffers the message, so the row stays until
 		// the server has read it.

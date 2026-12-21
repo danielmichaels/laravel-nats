@@ -145,11 +145,36 @@ func TestDurablePublishExpectations(t *testing.T) {
 	if err := PublishDurable(ctx, "orders.a", 3, WithExpectLastSequence(2), WithExpectLastSequenceForSubject(2, "orders.b")); err != nil {
 		t.Fatal(err)
 	}
+	if err := Publish(ctx, "orders.a", 4, WithAck(new(jetstream.PubAck))); !errors.Is(err, nats.ErrInvalidArg) {
+		t.Errorf("WithAck on a core publish returned %v", err)
+	}
+	for _, subject := range []string{"orders.a", "orders.c"} {
+		seq, err := LastSequence(ctx, subject)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ack jetstream.PubAck
+		for range 2 {
+			if err := PublishDurable(ctx, subject, 4, WithExpectLastSequencePerSubject(seq), WithAck(&ack)); err != nil {
+				t.Fatalf("%s after sequence %d: %v", subject, seq, err)
+			}
+			seq = ack.Sequence
+		}
+		if last, err := LastSequence(ctx, subject); err != nil || last != ack.Sequence || ack.Stream != "ORDERS" {
+			t.Errorf("%s: got last sequence %d, %v, want %d from %+v", subject, last, err, ack.Sequence, ack)
+		}
+	}
+	if _, err := LastSequence(ctx, "invoices.a"); !errors.Is(err, jetstream.ErrStreamNotFound) {
+		t.Errorf("LastSequence without a stream returned %v", err)
+	}
 }
 
 func TestManagedStreamHonoursPublishExpectations(t *testing.T) {
 	s := runServer(t)
 	ctx := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests, eventSubjects("orders.>")).Context()
+	if seq, err := LastSequence(ctx, "orders.a"); seq != 0 || err != nil {
+		t.Fatalf("before the stream exists: got %d, %v, want 0", seq, err)
+	}
 	if err := PublishDurable(ctx, "orders.a", 1, WithExpectStream("OTHER")); !errors.Is(err, ErrConflict) {
 		t.Fatalf("got %v, want managed stream conflict", err)
 	}
@@ -220,6 +245,9 @@ func TestTestsDontPublishUnlessTheyAsk(t *testing.T) {
 	}
 	if err := PublishDurable(client.Context(), "orders.direct", 1); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := LastSequence(client.Context(), "orders.direct"); err == nil {
+		t.Error("LastSequence succeeded in a test that didn't ask to publish, want an error")
 	}
 	if err := Publish(client.Context(), "orders.direct", 1, WithHeader("bad name", "x")); err == nil {
 		t.Error("an invalid header passed in a test that didn't ask to publish, want the error that production gets")
