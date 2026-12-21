@@ -260,8 +260,8 @@ func newListen(c *conn, appName string, subscriptions []Subscription) (*listenCo
 			return nil, fmt.Errorf("laravelnats: the event of the subscription to %s publishes to a subject that %s matches, so it would receive its own messages forever: publish it to another subject", s.subject, s.subject)
 		case s.concurrency < 1:
 			return nil, fmt.Errorf("laravelnats: the subscription to %s has a concurrency of %d: give it 1 or more", s.subject, s.concurrency)
-		case s.reply != nil && (s.fanout || s.durable != ""):
-			return nil, fmt.Errorf("laravelnats: the reply on %s fans out or is durable: each request needs one answer, so remove Fanout and Durable", s.subject)
+		case s.reply != nil && s.durable != "":
+			return nil, fmt.Errorf("laravelnats: the reply on %s is durable: remove Durable", s.subject)
 		case s.replay && s.durable == "":
 			return nil, fmt.Errorf("laravelnats: the subscription to %s replays stored messages but isn't durable: add Durable, or remove ReplayAll and ReplayFrom", s.subject)
 		case s.durable != "" && s.queue != "":

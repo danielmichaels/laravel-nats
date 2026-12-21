@@ -97,6 +97,22 @@ if err != nil {
 fmt.Println(reply.Value, reply.Header.Get("X-Carrier"))
 ```
 
+Use `RequestMany` to collect quotes from up to three carriers, each in a different queue group:
+
+```go
+replies, err := laravelnats.RequestMany[ShippingQuote](ctx, "shipping.quote", map[string]int{"items": 3},
+	laravelnats.MaxReplies(3), laravelnats.Stall(250*time.Millisecond))
+if err != nil {
+	return err
+}
+for r, err := range replies {
+	if err != nil {
+		return err
+	}
+	fmt.Println(r.Value, r.Header.Get("X-Carrier"))
+}
+```
+
 ## Examples
 
 Each example has a recording and commands to run it. All need Go. The Python service also needs [uv](https://docs.astral.sh/uv/).
