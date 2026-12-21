@@ -229,7 +229,16 @@ func TestOutboxPreservesHeadersThroughCommitAndRetry(t *testing.T) {
 		t.Fatal("no message after commit")
 	}
 	if err := db.Transaction(ctx, func(ctx context.Context) error {
-		return PublishDurable(ctx, "orders.paid", 2, WithHeaders(nats.Header{"X-Trace": {"retry"}}), WithMessageID("paid-2"))
+		for _, opt := range []PublishOption{
+			WithExpectLastSequence(0), WithExpectLastSequencePerSubject(0),
+			WithExpectLastSequenceForSubject(0, "orders.created"), WithExpectLastMsgID("previous"),
+		} {
+			if err := PublishDurable(ctx, "orders.paid", 1, opt); !errors.Is(err, nats.ErrInvalidArg) {
+				t.Errorf("outbox expectation returned %v, want invalid argument", err)
+			}
+		}
+		return PublishDurable(ctx, "orders.paid", 2,
+			WithHeaders(nats.Header{"X-Trace": {"retry"}}), WithMessageID("paid-2"), WithExpectStream("ORDERS"))
 	}); err != nil {
 		t.Fatal(err)
 	}

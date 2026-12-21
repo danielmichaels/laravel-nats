@@ -138,7 +138,8 @@ func (c *conn) claim(ctx context.Context, row outboxRow) error {
 
 // flush publishes row and deletes it. A row that is larger than the
 // server allows, has a subject that no message can have, or has headers
-// that don't decode can never publish, so flush reports it and deletes it.
+// that don't decode can never publish, and neither can a row that a
+// stream rejects with [ErrConflict], so flush reports it and deletes it.
 func (c *conn) flush(ctx context.Context, row outboxRow) error {
 	msg := nats.NewMsg(row.Subject)
 	msg.Data = []byte(row.Data)
@@ -156,7 +157,7 @@ func (c *conn) flush(ctx context.Context, row outboxRow) error {
 		nc, _ := c.get()
 		err = nc.Flush()
 	}
-	if errors.Is(err, nats.ErrMaxPayload) || errors.Is(err, nats.ErrBadSubject) {
+	if errors.Is(err, nats.ErrMaxPayload) || errors.Is(err, nats.ErrBadSubject) || errors.Is(err, ErrConflict) {
 		laravel.Report(ctx, fmt.Errorf("laravelnats: drop the outbox message %d to %s, which can never publish: %w", row.ID, row.Subject, err))
 	} else if err != nil {
 		return err
