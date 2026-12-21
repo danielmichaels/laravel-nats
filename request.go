@@ -371,32 +371,30 @@ func ReplyMany[Req, Resp any](subject string, handle func(context.Context, Req) 
 }
 
 func reply[Req, Resp any](subject string, handle func(context.Context, Req) iter.Seq2[Resp, error]) Subscription {
-	return Subscription{
-		subject:     subject,
-		concurrency: 1,
-		reply: func(ctx context.Context, msg *nats.Msg, strict bool, send func([]byte) error) error {
-			var req Req
-			if err := json.Unmarshal(msg.Data, &req, json.RejectUnknownMembers(strict)); err != nil {
-				return &ReplyError{Code: "400", Description: "invalid request", reason: fmt.Errorf("decode it into %T: %w", req, err)}
+	s := subscriptionFor(subject)
+	s.reply = func(ctx context.Context, msg *nats.Msg, strict bool, send func([]byte) error) error {
+		var req Req
+		if err := json.Unmarshal(msg.Data, &req, json.RejectUnknownMembers(strict)); err != nil {
+			return &ReplyError{Code: "400", Description: "invalid request", reason: fmt.Errorf("decode it into %T: %w", req, err)}
+		}
+		var failure error
+		for value, err := range handle(ctx, req) {
+			if err != nil {
+				failure = err
+				break
 			}
-			var failure error
-			for value, err := range handle(ctx, req) {
-				if err != nil {
-					failure = err
-					break
-				}
-				data, err := json.Marshal(value)
-				if err != nil {
-					return internalReplyError(fmt.Errorf("encode the reply: %w", err))
-				}
-				if err := send(data); err != nil {
-					return err
-				}
+			data, err := json.Marshal(value)
+			if err != nil {
+				return internalReplyError(fmt.Errorf("encode the reply: %w", err))
 			}
-			// The iterator's deferred work has run.
-			return failure
-		},
+			if err := send(data); err != nil {
+				return err
+			}
+		}
+		// The iterator's deferred work has run.
+		return failure
 	}
+	return s
 }
 
 // respond answers msg with the reply of s, or with the error it returns.
@@ -404,7 +402,7 @@ func reply[Req, Resp any](subject string, handle func(context.Context, Req) iter
 // middleware returns, so a later failure replaces it.
 func respond(ctx context.Context, s Subscription, msg *nats.Msg) error {
 	out := nats.NewMsg(msg.Reply)
-	ctx = context.WithValue(ctx, messageKey{}, Message{Subject: msg.Subject, Header: msg.Header})
+	ctx = s.withMessage(ctx, Message{Subject: msg.Subject, Header: msg.Header})
 	handlerCtx := context.WithValue(ctx, replyHeadersKey{}, out.Header)
 	report := func(err error) {
 		laravel.Report(logContext(ctx), fmt.Errorf("laravelnats: answer a request on %s: %w", msg.Subject, err))

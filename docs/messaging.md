@@ -143,6 +143,25 @@ laravelnats.Subscribe("orders.created", SendReceipt),
 laravelnats.Subscribe("orders.created", RecordAudit).Queue("audit"),
 ```
 
+### Name subject tokens
+
+`Subscribe`, `Event`, `Reply` and `ReplyMany` accept a name in braces for a single token. For example, `billing.{account}.invoice` registers `billing.*.invoice` with NATS. The broker, durable consumer, duplicate check and event loop check all use that native filter. Keep native `*` and `>` when you don't need a name. Use a unique name starting with a letter or underscore, followed by letters, digits or underscores (ASCII).
+
+**Before upgrading to v0.8**, check subscriptions for literal braces. A literal `orders.{id}` now receives every subject matching `orders.*`. Other uses of braces, such as `orders.prefix{id}`, fail registration. Rename literal tokens in producers and consumers before upgrading. Update permissions, stream filters and stored-message handling to match. There is no escape syntax.
+
+Read `laravelnats.Param(ctx, "account")` in middleware or the handler. It returns the raw token, or `""` if the parameter is absent. `MessageFrom(ctx)` still gives the concrete subject. Parameters identify parts of a subject. They do not authenticate a caller.
+
+Use `Subject` to build the concrete string for `Request` or `Publish`. Supply a `laravelnats.Params{"account": "7"}` map or name/value pairs:
+
+```go
+subject, err := laravelnats.Subject("billing.{account}.invoice", "account", "7")
+if err != nil {
+	return err
+}
+```
+
+Supply one string or integer per name. Builders reject empty tokens, dots, wildcards, braces, whitespace and control characters. They cannot build a pattern containing anonymous wildcards. Passing a string directly to `Request` or `Publish` does not expand parameters.
+
 ### Run services separately
 
 One binary can run separate roles. Put subscriptions in a named service in `Config.Services`:
