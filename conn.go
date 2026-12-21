@@ -28,6 +28,8 @@ type conn struct {
 	// outbox makes a publish in a database transaction go through the
 	// outbox table.
 	outbox bool
+	// propagateTraces is Config.PropagateTraces.
+	propagateTraces bool
 	// events is the managed stream after Config.ConfigureEvents.
 	events jetstream.StreamConfig
 

@@ -494,7 +494,11 @@ func (l *listenCommand) Run(ctx context.Context, c *console.Console) error {
 				return
 			}
 			start(func() {
-				ctx, span := startDelivery(work, s)
+				var header nats.Header
+				if s.reply != nil && l.conn.propagateTraces {
+					header = msg.Header
+				}
+				ctx, span := startDelivery(work, s, header)
 				defer span.End()
 				if s.reply != nil {
 					if err := respond(ctx, s, msg); err != nil {
@@ -787,12 +791,23 @@ func hold(s Subscription, msg jetstream.Msg) (release func()) {
 	return func() { close(done) }
 }
 
-func startDelivery(ctx context.Context, s Subscription) (context.Context, tracing.Span) {
+// startDelivery starts the span of one delivery. A non-nil header holds the
+// trace context to continue.
+func startDelivery(ctx context.Context, s Subscription, header nats.Header) (context.Context, tracing.Span) {
 	name := "nats.process"
 	if s.reply != nil {
 		name = "nats.reply"
 	}
-	ctx, span := tracing.Start(ctx, name)
+	parent := ctx
+	if header != nil {
+		parent = continueTrace(ctx, header)
+	}
+	traced, span := tracing.Start(parent, name)
+	if !span.SpanContext().IsValid() {
+		// Without a tracer, keep the remote trace out of logs and requests.
+		return ctx, span
+	}
+	ctx = traced
 	if span.IsRecording() {
 		span.SetAttributes(attribute.String("messaging.system", "nats"), attribute.String("messaging.destination.template", s.subject))
 		if s.service != "" {
@@ -816,7 +831,7 @@ func logContext(ctx context.Context) context.Context {
 // calls release once the handler returns, and reports whether the process
 // finished the message.
 func settle(ctx context.Context, s Subscription, msg jetstream.Msg, release func()) bool {
-	ctx, span := startDelivery(ctx, s)
+	ctx, span := startDelivery(ctx, s, nil)
 	defer span.End()
 	meta, metaErr := msg.Metadata()
 	if metaErr == nil && span.IsRecording() {

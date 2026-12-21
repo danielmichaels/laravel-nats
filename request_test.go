@@ -12,6 +12,7 @@ import (
 
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
+	"go.opentelemetry.io/otel/baggage"
 	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
@@ -430,6 +431,162 @@ func TestReplyManyTracesTheWholeStreamWithoutRecordingPrivateDetails(t *testing.
 	}
 	if strings.Contains(fmt.Sprint(reply.Attributes(), reply.Status(), reply.Events()), "private") {
 		t.Fatal("the trace includes the concrete subject or error text")
+	}
+}
+
+// traceApps runs a caller and a responder as separate applications with
+// their own tracers on s. The responder answers prices. An observer sees the
+// headers of each request that reaches the server.
+func traceApps(t *testing.T, s *server.Server, env map[string]string) (caller *laraveltest.Client, callerSpans, responderSpans *tracetest.SpanRecorder, observed *nats.Subscription, stop func() error) {
+	t.Helper()
+	env["NATS_URL"] = s.ClientURL()
+	app := func() (*laraveltest.Client, *tracetest.SpanRecorder) {
+		recorder := tracetest.NewSpanRecorder()
+		return laraveltest.New(t, laravel.Options{
+			Packages:       []laravel.Package{Install(publishInTests)},
+			TracerProvider: sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder)),
+		}, laraveltest.Env(env)), recorder
+	}
+	caller, callerSpans = app()
+	responder, responderSpans := app()
+	nc, err := nats.Connect(s.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(nc.Close)
+	if observed, err = nc.SubscribeSync("prices"); err != nil {
+		t.Fatal(err)
+	}
+	stop = listen(t, s, responder, Reply("prices", func(context.Context, int) (int, error) { return 1, nil }))
+	return caller, callerSpans, responderSpans, observed, stop
+}
+
+// tracedRequest sends a request from inside a span whose remote parent has
+// tracestate, with baggage in its context, and returns the span.
+func tracedRequest(t *testing.T, caller *laraveltest.Client, opts ...RequestOption) trace.SpanContext {
+	t.Helper()
+	state, _ := trace.ParseTraceState("vendor=private")
+	ctx := trace.ContextWithRemoteSpanContext(caller.Context(), trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID: trace.TraceID{1}, SpanID: trace.SpanID{1}, TraceFlags: trace.FlagsSampled, TraceState: state, Remote: true,
+	}))
+	member, _ := baggage.NewMember("user", "private")
+	b, _ := baggage.New(member)
+	ctx, span := tracing.Start(baggage.ContextWithBaggage(ctx, b), "http")
+	defer span.End()
+	if _, err := Request[int](ctx, "prices", 1, opts...); err != nil {
+		t.Fatal(err)
+	}
+	return span.SpanContext()
+}
+
+func TestTraceContextStaysInTheApplicationByDefault(t *testing.T) {
+	s := runServer(t)
+	caller, callerSpans, responderSpans, observed, stop := traceApps(t, s, map[string]string{})
+	http := tracedRequest(t, caller)
+	if msg, err := observed.NextMsg(time.Second); err != nil || len(msg.Header) != 0 {
+		t.Fatalf("the request carries headers %v, %v", msg.Header, err)
+	}
+	nc, err := nats.Connect(s.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	remote := "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00"
+	if _, err := nc.RequestMsg(&nats.Msg{Subject: "prices", Data: []byte("1"), Header: nats.Header{"traceparent": {remote}}}, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	if spans := callerSpans.Ended(); len(spans) != 2 || spans[0].Name() != "nats.request" || !spans[0].Parent().Equal(http) || spans[1].Name() != "http" {
+		t.Fatalf("the caller recorded %v, want a local request under HTTP", spans)
+	}
+	spans := responderSpans.Ended()
+	if len(spans) != 2 {
+		t.Fatalf("the responder recorded %d spans, want 2", len(spans))
+	}
+	for _, span := range spans {
+		if span.Parent().IsValid() {
+			t.Fatalf("the reply span continues %v", span.Parent())
+		}
+	}
+}
+
+func TestTraceParentDoesNotPushARequestOverMaxPayload(t *testing.T) {
+	s := runServer(t, func(o *server.Options) { o.MaxPayload = 4096 })
+	caller, _, _, observed, _ := traceApps(t, s, map[string]string{"NATS_PROPAGATE_TRACES": "true"})
+	value := strings.Repeat("a", 4050)
+	tracedRequest(t, caller, WithHeader("X-Data", value))
+	msg, err := observed.NextMsg(time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msg.Header) != 1 || msg.Header.Get("X-Data") != value {
+		t.Fatal("expected only the caller's header")
+	}
+}
+
+func TestPropagateTracesJoinsARequestToItsReply(t *testing.T) {
+	s := runServer(t)
+	caller, callerSpans, responderSpans, observed, stop := traceApps(t, s, map[string]string{"NATS_PROPAGATE_TRACES": "true"})
+	http := tracedRequest(t, caller)
+	msg, err := observed.NextMsg(time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msg.Header) != 1 || len(msg.Header["traceparent"]) != 1 {
+		t.Fatalf("got headers %v, want only traceparent", msg.Header)
+	}
+	own := "00-11111111111111111111111111111111-2222222222222222-01"
+	tracedRequest(t, caller, WithHeader("Traceparent", own))
+	if msg, err := observed.NextMsg(time.Second); err != nil || len(msg.Header) != 1 || msg.Header.Get("Traceparent") != own {
+		t.Fatalf("got headers %v, %v, want the caller's traceparent unchanged", msg.Header, err)
+	}
+
+	nc, err := nats.Connect(s.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	parent := func(id byte, flags string) string {
+		return fmt.Sprintf("00-%032x-%016x-%s", id, id, flags)
+	}
+	for _, h := range []nats.Header{
+		{"TraceParent": {parent(3, "01")}},
+		{"traceparent": {parent(4, "00")}},
+		{"traceparent": {parent(5, "01")}, "Traceparent": {parent(5, "01")}},
+		{"traceparent": {"00-00000000000000000000000000000006-0000000000000006-01x"}},
+	} {
+		if _, err := nc.RequestMsg(&nats.Msg{Subject: "prices", Data: []byte("1"), Header: h}, time.Second); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+
+	var request trace.SpanContext
+	for _, span := range callerSpans.Ended() {
+		if span.Name() == "nats.request" && span.Parent().Equal(http) {
+			request = span.SpanContext()
+		}
+	}
+	if !request.IsValid() {
+		t.Fatalf("no request span is a child of the caller's span: %v", callerSpans.Ended())
+	}
+	continued := map[trace.TraceID]trace.SpanContext{}
+	for _, span := range responderSpans.Ended() {
+		if span.Parent().IsValid() {
+			continued[span.Parent().TraceID()] = span.Parent()
+		}
+	}
+	ownID, _ := trace.TraceIDFromHex(strings.Repeat("1", 32))
+	if len(continued) != 3 || !continued[http.TraceID()].IsRemote() || continued[http.TraceID()].SpanID() != request.SpanID() ||
+		!continued[ownID].IsValid() || continued[trace.TraceID{15: 3}].SpanID() != (trace.SpanID{7: 3}) {
+		t.Fatalf("got remote parents %v, want the request span, the caller's own traceparent and the one valid plain traceparent", continued)
+	}
+	if n := len(responderSpans.Ended()); n != 5 {
+		t.Fatalf("the responder recorded %d spans, want 5 without the unsampled request", n)
 	}
 }
 
