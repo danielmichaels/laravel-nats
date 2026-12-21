@@ -22,6 +22,7 @@ Use Core NATS for live updates that can be missed. Use JetStream when subscriber
 | Ask another service and wait for the answer | `Request[T]` | No |
 | Collect several answers to one request | `RequestMany[T]` | No |
 | Answer requests from other services | `Reply` | No |
+| Stream several answers from one handler | `ReplyMany` | No |
 
 ## Publish events
 
@@ -251,6 +252,27 @@ The loop stops after three replies or 250 ms without another reply after the fir
 Use `laravelnats.UntilEmpty()` for an empty end marker. It passes service errors through to the loop even when the payload is empty. With several responders, a marker from the first one to finish would stop collection for all of them.
 
 The context deadline (5 seconds by default) ends collection normally unless you requested an end marker. If the deadline arrives before that marker, the loop yields `context.DeadlineExceeded` so you can detect an incomplete stream. `Stall` and `MaxReplies` still end collection normally if reached first. Only `RequestMany` accepts these stopping conditions. Explicit cancellation or `nats.ErrNoResponders` gives the loop a final error. Read the iterator once. Use `break` to release the inbox early. As with `Request`, set `Config.PublishInTests` to send requests in tests.
+
+### Stream results from one handler
+
+Register `laravelnats.ReplyMany("shipping.quotes", Quotes)` in `Config.Subscriptions`. The handler returns a Go iterator:
+
+```go
+func Quotes(ctx context.Context, req ShippingRequest) iter.Seq2[ShippingQuote, error] {
+	return func(yield func(ShippingQuote, error) bool) {
+		for _, carrier := range carriers {
+			quote, err := carrier.Quote(ctx, req)
+			if !yield(quote, err) {
+				return
+			}
+		}
+	}
+}
+```
+
+Call `RequestMany` with `laravelnats.UntilEmpty()`. Each value arrives as a separate message. The first error ends the stream with the same error headers as `Reply`. The handler sends an empty end marker even after an error or when there are no results. Allow enough response publishes for all results and the marker if you use NATS `allow_responses`.
+
+`ReplyMany` ignores messages without a reply inbox. Core NATS doesn't tell the handler when the caller stops reading. Bound the work in the handler with its own timeout or result limit.
 
 ## Payloads and framework limits
 

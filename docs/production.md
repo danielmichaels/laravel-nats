@@ -56,7 +56,7 @@ Grant only the permissions for the features each process uses. These examples as
 | Publish the subjects you send requests to, such as `shipping.quote` | Send requests. Only needed with `Request` or `RequestMany` |
 | Publish `$JS.API.STREAM.NAMES` | Find the stream that stores a subject. Only needed with `Durable` |
 | Subscribe the subjects of your subscriptions, such as `orders.processed` | Handle messages. Only needed for `nats:listen` |
-| Publish `_INBOX.>`, or set `allow_responses` on the user | Answer requests. Only needed with `Reply` |
+| Publish `_INBOX.>`, or set `allow_responses` on the user | Answer requests. For `ReplyMany`, allow all replies plus the final empty message |
 | Publish `$JS.API.STREAM.*.LARAVEL_EVENTS` | Set up the events stream. Only needed when the application configures managed event subjects |
 | Publish `$JS.API.CONSUMER.*.<stream>.>`, `$JS.API.CONSUMER.MSG.NEXT.<stream>.*`, `$JS.ACK.<stream>.>` | Create, read, acknowledge, and delete the consumers of durable subscriptions, such as `$JS.API.CONSUMER.*.LARAVEL_EVENTS.>`. The create subject ends with the filter subject, and a fanout consumer's name ends with a random ID, so name the stream, not the consumer. Only needed with `Durable` |
 

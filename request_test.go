@@ -3,9 +3,12 @@ package laravelnats
 import (
 	"context"
 	"errors"
+	"iter"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 )
 
@@ -92,6 +95,53 @@ func TestCodeOnlyServiceErrorIsNotAnEndMarker(t *testing.T) {
 	}
 	if se, ok := errors.AsType[*ServiceError](final); !ok || se.Code != "503" {
 		t.Fatalf("got %v, want a 503 service error", final)
+	}
+}
+
+func TestReplyManyEndsEmptySuccessfulAndFailedStreams(t *testing.T) {
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests)
+	listen(t, s, client, ReplyMany("prices", func(ctx context.Context, n int) iter.Seq2[int, error] {
+		if n == -1 {
+			t.Error("ReplyMany invoked for a publish without a reply inbox")
+		}
+		return func(yield func(int, error) bool) {
+			for i := range n {
+				if i == 2 {
+					yield(0, Reject(errors.New("sold out")))
+					return
+				}
+				if !yield(125+i, nil) {
+					return
+				}
+			}
+		}
+	}))
+	if err := Publish(client.Context(), "prices", -1); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []int{0, 2, 3} {
+		ctx, cancel := context.WithTimeout(client.Context(), time.Second)
+		t.Cleanup(cancel)
+		replies, err := RequestMany[int](ctx, "prices", n, UntilEmpty())
+		if err != nil {
+			t.Fatal(err)
+		}
+		count := 0
+		for r, err := range replies {
+			price := r.Value
+			if count == 2 {
+				if se, ok := errors.AsType[*ServiceError](err); !ok || se.Code != "400" {
+					t.Fatalf("want rejection, got %v", err)
+				}
+			} else if price != 125+count || err != nil {
+				t.Fatalf("unexpected price %d, %v", price, err)
+			}
+			count++
+		}
+		if count != n || ctx.Err() != nil {
+			t.Fatalf("got %d replies, context %v; want %d followed by the end marker", count, ctx.Err(), n)
+		}
 	}
 }
 
@@ -238,5 +288,30 @@ func TestARequestGetsTheReplyOrTheServiceError(t *testing.T) {
 	start := time.Now()
 	if _, err := Request[quote](ctx, "nobody.listens", quoteRequest{}); !errors.Is(err, nats.ErrNoResponders) || time.Since(start) > time.Second {
 		t.Errorf("Request returned %v after %s, want no responders at once", err, time.Since(start))
+	}
+}
+
+func TestReplyManyDoesNotEndAStreamWhoseErrorWasNotSent(t *testing.T) {
+	s := runServer(t, func(o *server.Options) { o.MaxPayload = 4096 })
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests)
+	listen(t, s, client, ReplyMany("prices", func(ctx context.Context, n int) iter.Seq2[int, error] {
+		return func(yield func(int, error) bool) {
+			if yield(n, nil) {
+				yield(0, Reject(errors.New(strings.Repeat("x", 5000))))
+			}
+		}
+	}))
+	ctx, cancel := context.WithTimeout(client.Context(), time.Second)
+	defer cancel()
+	replies, err := RequestMany[int](ctx, "prices", 1, UntilEmpty())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var final error
+	for _, err := range replies {
+		final = err
+	}
+	if !errors.Is(final, context.DeadlineExceeded) {
+		t.Fatalf("got %v, want the stream to stay open", final)
 	}
 }
