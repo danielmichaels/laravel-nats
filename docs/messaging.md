@@ -201,6 +201,24 @@ func ChargePayment(ctx context.Context, e events.PaymentReceived) error {
 
 Later messages can arrive before a retry, so handlers may see messages out of order.
 
+### Consumer settings
+
+`Configure` runs once after the package fills in the JetStream consumer settings. Use it to change the number of tries, the waits between them, or how many messages can wait for an acknowledgement:
+
+```go
+laravelnats.Subscribe("payments.received", ChargePayment).
+	Durable("charge").
+	Configure(func(c *jetstream.ConsumerConfig) {
+		c.MaxDeliver = 10
+		c.BackOff = []time.Duration{time.Second, 10 * time.Second, time.Minute}
+		c.MaxAckPending = 100
+	})
+```
+
+Retries follow `MaxDeliver`, and `BackOff` replaces the waits between them. The application refuses to start if you change `Durable`, `FilterSubject` or `AckPolicy`, set `MaxDeliver` below 1 or enable `HeadersOnly`. The handler needs the message body to decode JSON. The listener reports progress every third of the shortest acknowledgement wait, so `AckWait` or each entry in `BackOff` must be at least 3 ns.
+
+The package still sets where the consumer starts for `ReplayAll`, `ReplayFrom` and a fanout consumer that it creates again, and a fanout consumer always has one replica. The server refuses to change some settings of a consumer that exists. When you change one, `nats:listen` fails to start, so give the subscription a new name.
+
 ### Replay
 
 To start a new consumer with older messages, add `ReplayAll()` for everything the stream keeps, or `ReplayFrom(t)` for the messages stored at or after `t`. Replay applies only when the consumer is created. A consumer that exists keeps its place, so adding `ReplayAll` to a subscription that already runs changes nothing. To replay again, give the subscription a new name:
