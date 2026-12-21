@@ -186,3 +186,76 @@ var routes = []struct {
 	}, readDynamic},
 	{"Typed", credit.Pattern(), credit.Build, credit.Params},
 }
+
+func BenchmarkSubjects(b *testing.B) {
+	for _, mode := range []string{"Build", "Read", "Core", "Request"} {
+		for _, r := range routes {
+			b.Run(mode+"/"+r.name, func(b *testing.B) {
+				b.ReportAllocs()
+				switch mode {
+				case "Build":
+					for b.Loop() {
+						v, e := r.build(example)
+						if e != nil || v != wire {
+							b.Fatal(v, e)
+						}
+					}
+					return
+				case "Read":
+					ctx := subscriptionFor(r.pattern).withMessage(b.Context(), Message{Subject: wire})
+					for b.Loop() {
+						v, e := r.read(ctx)
+						if e != nil || v != example {
+							b.Fatal(v, e)
+						}
+					}
+					return
+				}
+				s := runServer(b)
+				env := map[string]string{"NATS_URL": s.ClientURL()}
+				handler := newApp(b, env, publishInTests)
+				caller := newApp(b, env, publishInTests)
+				ctx := caller.Context()
+				run := func(c context.Context, q order) (int, error) {
+					v, e := r.read(c)
+					if e != nil || v != example {
+						return 0, fmt.Errorf("wrong credit %v %v", v, e)
+					}
+					return q.N + int(v.Actor), nil
+				}
+				done := make(chan int, 1)
+				sub := Reply(r.pattern, run)
+				if mode == "Core" {
+					sub = Subscribe(r.pattern, func(c context.Context, q order) error { v, e := run(c, q); done <- v; return e })
+				}
+				listenWith(b, handler, []Subscription{sub}, nil)
+				if _, e := Connection(ctx); e != nil {
+					b.Fatal(e)
+				}
+				one := func() {
+					v, e := r.build(example)
+					if e != nil {
+						b.Fatal(e)
+					}
+					if mode == "Request" {
+						out, e := Request[int](ctx, v, order{42})
+						if e != nil || out.Value != 5384 {
+							b.Fatal(e, out)
+						}
+						return
+					}
+					if e := Publish(ctx, v, order{42}); e != nil {
+						b.Fatal(e)
+					}
+					if <-done != 5384 {
+						b.Fatal("wrong answer")
+					}
+				}
+				one()
+				for b.Loop() {
+					one()
+				}
+			})
+		}
+	}
+}

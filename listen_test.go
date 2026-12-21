@@ -40,7 +40,7 @@ func listen(t *testing.T, _ *server.Server, client *laraveltest.Client, subs ...
 
 // listenWith runs nats:listen with args for subs and services in client's
 // application until the returned stop is called.
-func listenWith(t *testing.T, client *laraveltest.Client, subs []Subscription, services []Service, args ...string) (stop func() error) {
+func listenWith(t testing.TB, client *laraveltest.Client, subs []Subscription, services []Service, args ...string) (stop func() error) {
 	t.Helper()
 	l, err := newListen(laravel.ServicesOf[*conn](client.Context()), config.From(client.Context()).App.Name, subs, services)
 	if err != nil {

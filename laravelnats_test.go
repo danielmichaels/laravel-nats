@@ -42,7 +42,7 @@ func (f napFlow) Handle(run *workflow.Run) error {
 
 // newApp returns an application whose default queue connection is nats,
 // with env added to its environment.
-func newApp(t *testing.T, env map[string]string, configure ...func(cfg *Config)) *laraveltest.Client {
+func newApp(t testing.TB, env map[string]string, configure ...func(cfg *Config)) *laraveltest.Client {
 	t.Helper()
 
 	return laraveltest.New(t, laravel.Options{
