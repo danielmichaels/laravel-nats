@@ -184,7 +184,7 @@ laravelnats.Install(func(cfg *laravelnats.Config) {
 
 ### Retries
 
-When the handler or a listener returns an error or panics, the message is tried again after 1 second, 10 seconds, 1 minute, and 5 minutes. After the fifth try, it is reported and dropped. A message that doesn't decode is reported and dropped at once. A message can arrive more than once, such as after a crash, so make the handlers idempotent. From the moment a message arrives until its handler returns, `nats:listen` tells the server it still has the message, so a slow handler, or a message that waits for one, keeps its lease.
+When the handler or a listener returns an error or panics, the message is tried again after 1 second, 10 seconds, 1 minute, and 5 minutes. After the fifth try, it is reported and dropped. A message that doesn't decode is reported and dropped at once. To keep the messages that are dropped, see [Dead letters](#dead-letters). A message can arrive more than once, such as after a crash, so make the handlers idempotent. From the moment a message arrives until its handler returns, `nats:listen` tells the server it still has the message, so a slow handler, or a message that waits for one, keeps its lease.
 
 A retry can't fix a bad message, such as one with a missing ID. To drop it at once, return the error through `laravelnats.Reject`. The message is reported and dropped without retries:
 
@@ -200,6 +200,45 @@ func ChargePayment(ctx context.Context, e events.PaymentReceived) error {
 `Reject` also works in a listener of an `Event` subscription. On a core subscription it changes nothing, because a core subscription never retries.
 
 Later messages can arrive before a retry, so handlers may see messages out of order.
+
+### Consumer settings
+
+`Configure` runs once after the package fills in the JetStream consumer settings. Use it to change the number of tries, the waits between them, or how many messages can wait for an acknowledgement:
+
+```go
+laravelnats.Subscribe("payments.received", ChargePayment).
+	Durable("charge").
+	Configure(func(c *jetstream.ConsumerConfig) {
+		c.MaxDeliver = 10
+		c.BackOff = []time.Duration{time.Second, 10 * time.Second, time.Minute}
+		c.MaxAckPending = 100
+	})
+```
+
+Retries follow `MaxDeliver`, and `BackOff` replaces the waits between them. The application refuses to start if you change `Durable`, `FilterSubject` or `AckPolicy`, set `MaxDeliver` below 1 or enable `HeadersOnly`. The handler needs the message body to decode JSON. The listener reports progress every third of the shortest acknowledgement wait, so `AckWait` or each entry in `BackOff` must be at least 3 ns.
+
+The package still sets where the consumer starts for `ReplayAll`, `ReplayFrom` and a fanout consumer that it creates again, and a fanout consumer always has one replica. The server refuses to change some settings of a consumer that exists. When you change one, `nats:listen` fails to start, so give the subscription a new name.
+
+### Dead letters
+
+When `nats:listen` drops a message, after its last try, because it doesn't decode, or because the handler returned `Reject`, it reports the error and terminates the message. The server stops delivering the message to that consumer and publishes an advisory with its stream sequence:
+
+```json
+{"type":"io.nats.jetstream.advisory.v1.terminated","stream":"LARAVEL_EVENTS","consumer":"shop_charge","consumer_seq":3,"stream_seq":1,"deliveries":3}
+```
+
+The message stays in the stream until the stream's limits remove it, so a separate process can keep a copy. The server publishes advisories with core NATS, and a process that isn't connected misses them. To keep them, store them in a stream:
+
+```sh
+nats stream add DEAD_LETTERS --defaults \
+  --subjects '$JS.EVENT.ADVISORY.CONSUMER.MSG_TERMINATED.LARAVEL_EVENTS.>,$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.LARAVEL_EVENTS.>'
+```
+
+Then read `DEAD_LETTERS` with a durable consumer. For each advisory, get the message at `stream_seq` from the stream that `stream` names, such as `nats stream get LARAVEL_EVENTS 1` or `GetMsg` in the `jetstream` package, and save it where you keep dead letters. Get it before the stream's age limit removes it, 7 days by default for `LARAVEL_EVENTS`.
+
+- **Capture `MAX_DELIVERIES` too.** When the process stops during the last try, nothing terminates the message. The server publishes a `MAX_DELIVERIES` advisory instead when the try times out.
+- **Consumer names end the subject.** A shared consumer is named after `APP_NAME` and the subscription, such as `shop_charge`. A fanout consumer's name ends with a random ID, so match consumers with `>`.
+- **The reader needs permissions** to read `DEAD_LETTERS` and to publish `$JS.API.STREAM.MSG.GET.LARAVEL_EVENTS`.
 
 ### Replay
 

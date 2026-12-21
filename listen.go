@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -57,7 +58,11 @@ type Subscription struct {
 	replayFrom time.Time
 	// idle is how long the server keeps the consumer of a durable fanout
 	// subscription after its process stops reading it.
-	idle time.Duration
+	idle      time.Duration
+	configure func(*jetstream.ConsumerConfig)
+	// consumer holds the consumer settings, with the changes of configure,
+	// which newListen computes once.
+	consumer jetstream.ConsumerConfig
 }
 
 // fanoutIdle is the default idle time of a durable fanout subscription's
@@ -241,6 +246,22 @@ func (s Subscription) Strict() Subscription {
 	return s
 }
 
+// Configure returns a copy of a durable subscription s that calls
+// configure once with the settings of its JetStream consumer, after the
+// package fills them in, such as to set MaxAckPending or a longer
+// AckWait. The retries follow MaxDeliver, and BackOff replaces the waits
+// between them. Keep Durable, FilterSubject and AckPolicy unchanged,
+// HeadersOnly off and MaxDeliver at least 1. AckWait (or each BackOff
+// entry) must be at least 3 ns. Otherwise the application refuses to start.
+// The package still sets where the consumer starts for ReplayAll, ReplayFrom
+// and a fanout consumer that it creates again, and gives a fanout consumer
+// one replica.
+func (s Subscription) Configure(configure func(*jetstream.ConsumerConfig)) Subscription {
+	s.configure = configure
+
+	return s
+}
+
 // Concurrency returns a copy of s that handles up to n messages at once in
 // each process. It defaults to 1, which handles messages in order.
 func (s Subscription) Concurrency(n int) Subscription {
@@ -280,6 +301,8 @@ func newListen(c *conn, appName string, subscriptions []Subscription) (*listenCo
 			return nil, fmt.Errorf("laravelnats: the subscription to %s has a concurrency of %d: give it 1 or more", s.subject, s.concurrency)
 		case s.reply != nil && s.durable != "":
 			return nil, fmt.Errorf("laravelnats: the reply on %s is durable: remove Durable", s.subject)
+		case s.configure != nil && s.durable == "":
+			return nil, fmt.Errorf("laravelnats: the subscription to %s configures a consumer but isn't durable: add Durable, or remove Configure", s.subject)
 		case s.replay && s.durable == "":
 			return nil, fmt.Errorf("laravelnats: the subscription to %s replays stored messages but isn't durable: add Durable, or remove ReplayAll and ReplayFrom", s.subject)
 		case s.durable != "" && s.queue != "":
@@ -288,6 +311,20 @@ func newListen(c *conn, appName string, subscriptions []Subscription) (*listenCo
 			s.durable = group + "_" + s.durable
 			if s.fanout && s.idle == 0 {
 				s.idle = fanoutIdle
+			}
+			cfg, err := s.consumerConfig()
+			if err != nil {
+				return nil, err
+			}
+			s.consumer = cfg
+			s.tries, s.ackWait = cfg.MaxDeliver, cfg.AckWait
+			if len(cfg.BackOff) > 0 {
+				// The server waits BackOff[n] for the nth delivery, so the
+				// process reports progress within the shortest one.
+				s.ackWait = slices.Min(cfg.BackOff)
+			}
+			if s.ackWait/3 <= 0 {
+				return nil, fmt.Errorf("laravelnats: the durable subscription to %s needs an AckWait or BackOff entries of at least 3 ns to report progress", s.subject)
 			}
 			key := [2]string{"durable", s.durable}
 			if seen[key] {
@@ -473,24 +510,17 @@ func consume(ctx context.Context, nc *nats.Conn, s Subscription, handle func(msg
 // the server deleted the consumer, and a fanout consumer starts after the
 // messages the process finished.
 func (r *reader) start(ctx context.Context, resume bool) error {
-	cfg := jetstream.ConsumerConfig{
-		Durable:           r.name,
-		FilterSubject:     r.s.subject,
-		DeliverPolicy:     jetstream.DeliverNewPolicy,
-		AckPolicy:         jetstream.AckExplicitPolicy,
-		AckWait:           r.s.ackWait,
-		MaxDeliver:        r.s.tries,
-		InactiveThreshold: r.s.idle,
-	}
+	cfg := r.s.consumer
+	cfg.Durable = r.name
 	switch {
 	case resume && r.s.fanout:
 		r.mu.Lock()
-		cfg.DeliverPolicy, cfg.OptStartSeq = jetstream.DeliverByStartSequencePolicy, r.finished()+1
+		cfg.DeliverPolicy, cfg.OptStartSeq, cfg.OptStartTime = jetstream.DeliverByStartSequencePolicy, r.finished()+1, nil
 		r.mu.Unlock()
 	case r.s.replay && r.s.replayFrom.IsZero():
-		cfg.DeliverPolicy = jetstream.DeliverAllPolicy
+		cfg.DeliverPolicy, cfg.OptStartSeq, cfg.OptStartTime = jetstream.DeliverAllPolicy, 0, nil
 	case r.s.replay:
-		cfg.DeliverPolicy, cfg.OptStartTime = jetstream.DeliverByStartTimePolicy, &r.s.replayFrom
+		cfg.DeliverPolicy, cfg.OptStartSeq, cfg.OptStartTime = jetstream.DeliverByStartTimePolicy, 0, &r.s.replayFrom
 	}
 	var consumer jetstream.Consumer
 	var err error
@@ -520,6 +550,32 @@ func (r *reader) start(ctx context.Context, resume bool) error {
 	r.cc = cc
 
 	return nil
+}
+
+// consumerConfig returns the consumer settings of the durable subscription
+// s, with the changes of its Configure callback.
+func (s Subscription) consumerConfig() (jetstream.ConsumerConfig, error) {
+	cfg := jetstream.ConsumerConfig{
+		Durable:           s.durable,
+		FilterSubject:     s.subject,
+		DeliverPolicy:     jetstream.DeliverNewPolicy,
+		AckPolicy:         jetstream.AckExplicitPolicy,
+		AckWait:           s.ackWait,
+		MaxDeliver:        s.tries,
+		InactiveThreshold: s.idle,
+	}
+	if s.configure == nil {
+		return cfg, nil
+	}
+	s.configure(&cfg)
+	if cfg.HeadersOnly {
+		return cfg, fmt.Errorf("laravelnats: the durable subscription to %s needs the message body to decode JSON: disable HeadersOnly", s.subject)
+	}
+	if cfg.Durable != s.durable || cfg.FilterSubject != s.subject || cfg.AckPolicy != jetstream.AckExplicitPolicy || cfg.MaxDeliver < 1 {
+		return cfg, fmt.Errorf("laravelnats: Configure on the durable subscription to %s changes Durable, FilterSubject or AckPolicy, or leaves MaxDeliver below 1: keep them", s.subject)
+	}
+
+	return cfg, nil
 }
 
 // shared creates the consumer that the application's processes share, or
@@ -676,7 +732,11 @@ func settle(ctx context.Context, s Subscription, msg jetstream.Msg, release func
 		return true
 	}
 	slog.WarnContext(ctx, "a NATS message failed and will be tried again", "subject", msg.Subject(), "try", tries, "error", err)
-	_ = msg.NakWithDelay(s.backoff[min(max(tries, 1), len(s.backoff))-1])
+	// With a consumer BackOff, the server delivers again after BackOff[n]
+	// and adds that wait to a nak's delay, so leave the message unacknowledged.
+	if len(s.consumer.BackOff) == 0 {
+		_ = msg.NakWithDelay(s.backoff[min(max(tries, 1), len(s.backoff))-1])
+	}
 
 	return false
 }

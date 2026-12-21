@@ -289,6 +289,10 @@ func (*badOrder) UnmarshalJSON([]byte) error {
 	return errors.New("bad message")
 }
 
+func fastRetries(c *jetstream.ConsumerConfig) {
+	c.MaxDeliver, c.BackOff = 3, []time.Duration{100 * time.Millisecond}
+}
+
 func TestADurableSubscriptionRetriesFailuresButNotBadMessages(t *testing.T) {
 	badDecodes.Store(0)
 	s := runServer(t)
@@ -303,11 +307,8 @@ func TestADurableSubscriptionRetriesFailuresButNotBadMessages(t *testing.T) {
 			return errors.New("failed")
 		}
 		return nil
-	}).Durable("retry")
-	bad := Subscribe("payments.bad", func(context.Context, badOrder) error { return nil }).Durable("bad")
-	for _, sub := range []*Subscription{&retry, &bad} {
-		sub.tries, sub.backoff = 3, []time.Duration{10 * time.Millisecond}
-	}
+	}).Durable("retry").Configure(fastRetries)
+	bad := Subscribe("payments.bad", func(context.Context, badOrder) error { return nil }).Durable("bad").Configure(fastRetries)
 	listen(t, s, client, retry, bad)
 
 	send(t, s, "payments.bad", `{}`)
@@ -317,6 +318,32 @@ func TestADurableSubscriptionRetriesFailuresButNotBadMessages(t *testing.T) {
 	if calls[1].Load() != 2 || calls[2].Load() != 3 || calls[3].Load() != 1 || badDecodes.Load() != 1 {
 		t.Errorf("handled the message that fails once %d times, the one that always fails %d times, the rejected one %d times, and decoded the bad one %d times, want 2, 3, 1, and 1",
 			calls[1].Load(), calls[2].Load(), calls[3].Load(), badDecodes.Load())
+	}
+}
+
+// The server already waits BackOff[n] before it delivers again. A delayed
+// nak on top of it would add the two waits.
+func TestAConfiguredBackOffSetsTheWaitBetweenTries(t *testing.T) {
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, eventSubjects("payments.>"))
+	var mu sync.Mutex
+	var tries []time.Time
+	sub := Subscribe("payments.received", func(context.Context, order) error {
+		mu.Lock()
+		defer mu.Unlock()
+		tries = append(tries, time.Now())
+		return errors.New("failed")
+	}).Durable("payments").Configure(func(c *jetstream.ConsumerConfig) {
+		c.MaxDeliver, c.BackOff = 3, []time.Duration{100 * time.Millisecond, 600 * time.Millisecond}
+	})
+	listen(t, s, client, sub)
+
+	send(t, s, "payments.received", `{"n":1}`)
+	waitFor(t, func() bool { mu.Lock(); defer mu.Unlock(); return len(tries) == 3 })
+	mu.Lock()
+	defer mu.Unlock()
+	if wait := tries[2].Sub(tries[1]); wait < 500*time.Millisecond || wait > 900*time.Millisecond {
+		t.Errorf("waited %s before the third try, want about 600ms", wait)
 	}
 }
 
@@ -346,8 +373,7 @@ func TestADurableMessageThatWaitsForASlotRunsOnce(t *testing.T) {
 		// it again.
 		time.Sleep(map[int]time.Duration{1: 3 * time.Second, 2: 500 * time.Millisecond}[o.N])
 		return nil
-	}).Durable("payments")
-	sub.ackWait = time.Second
+	}).Durable("payments").Configure(func(c *jetstream.ConsumerConfig) { c.AckWait = time.Second })
 	listen(t, s, client, sub)
 
 	send(t, s, "payments.received", `{"n":1}`, `{"n":2}`)
@@ -435,6 +461,41 @@ func TestADurableFanoutGivesEachProcessEveryMessage(t *testing.T) {
 	}
 }
 
+func TestAConfiguredFanoutConsumerIsCreatedAgain(t *testing.T) {
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, eventSubjects("prices.>"))
+	var got, calls atomic.Int64
+	start := time.Now()
+	listen(t, s, client, Subscribe("prices.changed", func(_ context.Context, o order) error { got.Add(int64(o.N)); return nil }).
+		Durable("prices").Fanout().Configure(func(c *jetstream.ConsumerConfig) {
+		calls.Add(1)
+		c.DeliverPolicy, c.OptStartTime = jetstream.DeliverByStartTimePolicy, &start
+	}))
+	send(t, s, "prices.changed", `{"n":1}`)
+	waitFor(t, func() bool { return got.Load() == 1 })
+
+	nc, err := nats.Connect(s.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	js, _ := jetstream.New(nc)
+	stream, err := js.Stream(context.Background(), "LARAVEL_EVENTS")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name := range stream.ConsumerNames(context.Background()).Name() {
+		if err := stream.DeleteConsumer(context.Background(), name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send(t, s, "prices.changed", `{"n":2}`)
+	waitFor(t, func() bool { return got.Load() == 3 })
+	if calls.Load() != 1 {
+		t.Errorf("Configure ran %d times, want once", calls.Load())
+	}
+}
+
 func TestADurableSubscriptionCanReplayStoredMessages(t *testing.T) {
 	s := runServer(t)
 	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests, eventSubjects("payments.>"))
@@ -465,9 +526,18 @@ func TestADurableSubscriptionCanReplayStoredMessages(t *testing.T) {
 	}
 }
 
-func TestReplayNeedsADurableSubscriptionWithoutAQueue(t *testing.T) {
+func TestReplayAndConfigureNeedAValidDurableSubscription(t *testing.T) {
 	h := func(context.Context, order) error { return nil }
-	for _, sub := range []Subscription{Subscribe("a", h).ReplayAll(), Subscribe("a", h).Durable("a").Queue("q")} {
+	for _, sub := range []Subscription{
+		Subscribe("a", h).ReplayAll(),
+		Subscribe("a", h).Durable("a").Queue("q"),
+		Subscribe("a", h).Configure(fastRetries),
+		Subscribe("a", h).Durable("a").Configure(func(c *jetstream.ConsumerConfig) { c.FilterSubject = ">" }),
+		Subscribe("a", h).Durable("a").Configure(func(c *jetstream.ConsumerConfig) { c.MaxDeliver = -1 }),
+		Subscribe("a", h).Durable("a").Configure(func(c *jetstream.ConsumerConfig) { c.HeadersOnly = true }),
+		Subscribe("a", h).Durable("a").Configure(func(c *jetstream.ConsumerConfig) { c.AckWait = 2 * time.Nanosecond }),
+		Subscribe("a", h).Durable("a").Configure(func(c *jetstream.ConsumerConfig) { c.BackOff = []time.Duration{time.Second, time.Nanosecond} }),
+	} {
 		if _, err := newListen(nil, "app", []Subscription{sub}); err == nil {
 			t.Errorf("%+v is allowed, want an error", sub)
 		}
