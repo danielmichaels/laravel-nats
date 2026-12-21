@@ -232,6 +232,7 @@ func TestOutboxPreservesHeadersThroughCommitAndRetry(t *testing.T) {
 		for _, opt := range []PublishOption{
 			WithExpectLastSequence(0), WithExpectLastSequencePerSubject(0),
 			WithExpectLastSequenceForSubject(0, "orders.created"), WithExpectLastMsgID("previous"),
+			WithAck(new(jetstream.PubAck)),
 		} {
 			if err := PublishDurable(ctx, "orders.paid", 1, opt); !errors.Is(err, nats.ErrInvalidArg) {
 				t.Errorf("outbox expectation returned %v, want invalid argument", err)

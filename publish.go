@@ -65,8 +65,17 @@ type DurablePublishable interface {
 
 // PublishOption configures [Publish] or [PublishDurable].
 type PublishOption interface {
-	applyPublish(*nats.Msg) error
+	applyPublish(*publishOptions) error
 }
+
+type publishOptions struct {
+	header nats.Header
+	ack    *jetstream.PubAck
+}
+
+type publishOption func(*publishOptions) error
+
+func (opt publishOption) applyPublish(o *publishOptions) error { return opt(o) }
 
 // HeaderOption configures headers on both publishes and requests.
 type HeaderOption interface {
@@ -76,7 +85,7 @@ type HeaderOption interface {
 
 type headerOption func(nats.Header) error
 
-func (opt headerOption) applyPublish(msg *nats.Msg) error     { return opt(msg.Header) }
+func (opt headerOption) applyPublish(o *publishOptions) error { return opt(o.header) }
 func (opt headerOption) applyRequest(o *requestOptions) error { return opt(o.header) }
 
 // WithHeader appends a value to a case-sensitive NATS header.
@@ -106,6 +115,68 @@ func WithHeaders(headers nats.Header) HeaderOption {
 // JetStream drops duplicate IDs within the stream's duplicate window.
 func WithMessageID(id string) PublishOption {
 	return WithHeader(nats.MsgIdHdr, id)
+}
+
+// WithAck makes [PublishDurable] store the stream's acknowledgement in ack.
+// Pass ack.Sequence to [WithExpectLastSequencePerSubject] to chain the
+// next publish to the subject. WithAck fails with [Publish], and in an
+// outbox transaction, which publishes nothing before the commit. In tests
+// without Config.PublishInTests, ack stays unchanged.
+func WithAck(ack *jetstream.PubAck) PublishOption {
+	return publishOption(func(o *publishOptions) error {
+		if ack == nil {
+			return fmt.Errorf("laravelnats: WithAck needs a PubAck to fill: %w", nats.ErrInvalidArg)
+		}
+		o.ack = ack
+		return nil
+	})
+}
+
+// LastSequence returns the stream sequence of the last message on
+// subject, or 0 when the subject has no messages. Pass it to
+// [WithExpectLastSequencePerSubject] to publish only when no other message
+// on subject came first. It fails when no stream stores subject, unless
+// subject is a managed event subject whose stream doesn't exist yet. When
+// the application runs its tests, LastSequence returns an error, unless
+// Config.PublishInTests is set.
+func LastSequence(ctx context.Context, subject string) (uint64, error) {
+	return laravel.ServicesOf[*conn](ctx).lastSequence(ctx, subject)
+}
+
+func (c *conn) lastSequence(ctx context.Context, subject string) (uint64, error) {
+	if err := checkSubject(subject); err != nil {
+		return 0, err
+	}
+	if c.muted {
+		return 0, fmt.Errorf("laravelnats: LastSequence on %s doesn't run in tests: set Config.PublishInTests to read the stream", subject)
+	}
+	nc, err := c.get()
+	if err != nil {
+		return 0, err
+	}
+	js, err := jetstream.New(nc)
+	if err != nil {
+		return 0, err
+	}
+	name, err := js.StreamNameBySubject(ctx, subject)
+	if errors.Is(err, jetstream.ErrStreamNotFound) && c.storesEvents(subject) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("laravelnats: find the stream that stores %s: %w", subject, err)
+	}
+	stream, err := js.Stream(ctx, name)
+	if err != nil {
+		return 0, fmt.Errorf("laravelnats: read the stream %s: %w", name, err)
+	}
+	msg, err := stream.GetLastMsgForSubject(ctx, subject)
+	if errors.Is(err, jetstream.ErrMsgNotFound) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("laravelnats: read the last message on %s: %w", subject, err)
+	}
+	return msg.Sequence, nil
 }
 
 // ErrConflict means a [PublishDurable] expectation didn't match the stream.
@@ -247,14 +318,18 @@ func (c *conn) publishEventOn(ctx context.Context, e any, subject string, durabl
 
 func (c *conn) publish(ctx context.Context, subject string, v any, durable bool, opts ...PublishOption) error {
 	msg := nats.NewMsg(subject)
+	o := publishOptions{header: msg.Header}
 	for _, opt := range opts {
-		if err := opt.applyPublish(msg); err != nil {
+		if err := opt.applyPublish(&o); err != nil {
 			return err
 		}
 	}
 	outbox := c.outbox && db.InTransaction(ctx)
 	if err := checkExpectations(msg.Header, durable, outbox); err != nil {
 		return err
+	}
+	if o.ack != nil && (!durable || outbox) {
+		return fmt.Errorf("laravelnats: WithAck requires PublishDurable outside an outbox transaction: %w", nats.ErrInvalidArg)
 	}
 	if c.muted {
 		return nil
@@ -270,8 +345,12 @@ func (c *conn) publish(ctx context.Context, subject string, v any, durable bool,
 		}
 		return c.store(ctx, msg, durable)
 	}
+	ack, err := c.send(ctx, msg, durable)
+	if err == nil && o.ack != nil {
+		*o.ack = *ack
+	}
 
-	return c.send(ctx, msg, durable)
+	return err
 }
 
 func (c *conn) checkManagedStream(msg *nats.Msg) error {
@@ -282,27 +361,30 @@ func (c *conn) checkManagedStream(msg *nats.Msg) error {
 	return nil
 }
 
-func (c *conn) send(ctx context.Context, msg *nats.Msg, durable bool) error {
+// send publishes msg, and returns the stream's acknowledgement of a
+// durable publish.
+func (c *conn) send(ctx context.Context, msg *nats.Msg, durable bool) (*jetstream.PubAck, error) {
 	if err := checkSubject(msg.Subject); err != nil {
-		return err
+		return nil, err
 	}
 	if err := c.checkManagedStream(msg); err != nil {
-		return err
+		return nil, err
 	}
 	nc, err := c.get()
 	if err != nil {
-		return err
+		return nil, err
 	}
+	var ack *jetstream.PubAck
 	if durable {
-		err = c.publishDurable(ctx, nc, msg)
+		ack, err = c.publishDurable(ctx, nc, msg)
 	} else {
 		err = nc.PublishMsg(msg)
 	}
 	if err != nil {
-		return fmt.Errorf("laravelnats: publish to %s: %w", msg.Subject, err)
+		return nil, fmt.Errorf("laravelnats: publish to %s: %w", msg.Subject, err)
 	}
 
-	return nil
+	return ack, nil
 }
 
 // publishDurable publishes msg to the stream that stores its subject, and
@@ -311,39 +393,39 @@ func (c *conn) send(ctx context.Context, msg *nats.Msg, durable bool) error {
 // another stream stores the subject. When no stream answers, such
 // as after someone deleted the events stream, it creates the stream again
 // and publishes msg once more.
-func (c *conn) publishDurable(ctx context.Context, nc *nats.Conn, msg *nats.Msg) error {
+func (c *conn) publishDurable(ctx context.Context, nc *nats.Conn, msg *nats.Msg) (*jetstream.PubAck, error) {
 	js, err := jetstream.New(nc)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	events := c.storesEvents(msg.Subject)
 	var opts []jetstream.PublishOpt
 	if events {
 		if err := c.eventStream(ctx, nc); err != nil {
-			return err
+			return nil, err
 		}
 		opts = append(opts, jetstream.WithExpectStream(c.events.Name))
 	}
-	_, err = js.PublishMsg(ctx, msg, opts...)
+	ack, err := js.PublishMsg(ctx, msg, opts...)
 	if events && errors.Is(err, jetstream.ErrNoStreamResponse) {
 		c.eventsMu.Lock()
 		c.eventsReady = false
 		c.eventsMu.Unlock()
 		if err := c.eventStream(ctx, nc); err != nil {
-			return err
+			return nil, err
 		}
-		_, err = js.PublishMsg(ctx, msg, opts...)
+		ack, err = js.PublishMsg(ctx, msg, opts...)
 	}
 	var apiErr *jetstream.APIError
 	if errors.As(err, &apiErr) {
 		switch server.ErrorIdentifier(apiErr.ErrorCode) {
 		case server.JSStreamNotMatchErr, server.JSStreamWrongLastMsgIDErrF,
 			server.JSStreamWrongLastSequenceErrF, server.JSStreamWrongLastSequenceConstantErr:
-			return fmt.Errorf("%w: %w", ErrConflict, err)
+			return nil, fmt.Errorf("%w: %w", ErrConflict, err)
 		}
 	}
 
-	return err
+	return ack, err
 }
 
 // checkSubject returns an error that wraps nats.ErrBadSubject when no
