@@ -33,7 +33,7 @@ func TestARequestGetsTheReplyOrTheServiceError(t *testing.T) {
 	ctx := client.Context()
 	extra := map[string]any{"items": 3, "currency": "AUD"}
 
-	if got, err := Request[quote](ctx, "pricing.quote", extra); err != nil || got.Cents != 375 {
+	if got, err := Request[quote](ctx, "pricing.quote", extra); err != nil || got.Value.Cents != 375 {
 		t.Errorf("Request returned %+v, %v, want 375 cents", got, err)
 	}
 	_, err := Request[quote](ctx, "pricing.strict", extra)
