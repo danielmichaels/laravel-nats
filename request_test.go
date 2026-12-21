@@ -3,13 +3,19 @@ package laravelnats
 import (
 	"context"
 	"errors"
+	"fmt"
 	"iter"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
+
+	laravel "go.laravel.com"
+	"go.laravel.com/laraveltest"
+	"go.laravel.com/web"
 )
 
 type quoteRequest struct {
@@ -108,7 +114,8 @@ func TestReplyManyEndsEmptySuccessfulAndFailedStreams(t *testing.T) {
 		return func(yield func(int, error) bool) {
 			for i := range n {
 				if i == 2 {
-					yield(0, Reject(errors.New("sold out")))
+					ReplyHeaders(ctx).Set("Retry-After", "5")
+					yield(0, &ReplyError{Code: "sold_out", Description: "product unavailable"})
 					return
 				}
 				if !yield(125+i, nil) {
@@ -131,7 +138,7 @@ func TestReplyManyEndsEmptySuccessfulAndFailedStreams(t *testing.T) {
 		for r, err := range replies {
 			price := r.Value
 			if count == 2 {
-				if se, ok := errors.AsType[*ServiceError](err); !ok || se.Code != "400" {
+				if se, ok := errors.AsType[*ServiceError](err); !ok || se.Code != "sold_out" || se.Header.Get("Retry-After") != "5" {
 					t.Fatalf("want rejection, got %v", err)
 				}
 			} else if price != 125+count || err != nil {
@@ -143,6 +150,37 @@ func TestReplyManyEndsEmptySuccessfulAndFailedStreams(t *testing.T) {
 			t.Fatalf("got %d replies, context %v; want %d followed by the end marker", count, ctx.Err(), n)
 		}
 	}
+
+	nc, err := nats.Connect(s.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	inbox := nc.NewInbox()
+	sub, err := nc.SubscribeSync(inbox)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := nc.PublishRequest("prices", inbox, []byte("3")); err != nil {
+		t.Fatal(err)
+	}
+	for i, data := range []string{"125", "126", "", ""} {
+		msg, err := sub.NextMsg(time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(msg.Data) != data {
+			t.Fatalf("reply %d: got %q, want %q", i, msg.Data, data)
+		}
+		if i == 2 {
+			if msg.Header.Get("Nats-Service-Error-Code") != "sold_out" || msg.Header.Get("Nats-Service-Error") != "product unavailable" || msg.Header.Get("Retry-After") != "5" {
+				t.Fatalf("missing rejection headers: %v", msg.Header)
+			}
+		} else if len(msg.Header) != 0 {
+			t.Fatalf("reply %d: unexpected headers %v", i, msg.Header)
+		}
+	}
+	client.AssertNothingReported()
 }
 
 func TestRequestHeadersRoundTrip(t *testing.T) {
@@ -201,7 +239,7 @@ func TestRequestManyCollectsFanoutReplies(t *testing.T) {
 		q := r.Value
 		if err == nil && q.Cents == 375 {
 			prices++
-		} else if se, ok := errors.AsType[*ServiceError](err); ok && se.Code == "400" && se.Description == "sold out" {
+		} else if se, ok := errors.AsType[*ServiceError](err); ok && se.Code == "400" && se.Description == "request rejected" {
 			rejected++
 		} else {
 			t.Fatalf("unexpected reply: %+v, %v", q, err)
@@ -285,6 +323,10 @@ func TestRequestManyStopsAndReleasesItsInbox(t *testing.T) {
 }
 
 func TestARequestGetsTheReplyOrTheServiceError(t *testing.T) {
+	written := &logs{}
+	defaultLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(written, nil)))
+	t.Cleanup(func() { slog.SetDefault(defaultLogger) })
 	s := runServer(t)
 	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests)
 	price := func(_ context.Context, req quoteRequest) (quote, error) {
@@ -304,25 +346,120 @@ func TestARequestGetsTheReplyOrTheServiceError(t *testing.T) {
 		t.Errorf("Request returned %+v, %v, want 375 cents", got, err)
 	}
 	_, err := Request[quote](ctx, "pricing.strict", extra)
-	if se, ok := errors.AsType[*ServiceError](err); !ok || se.Code != "400" {
+	if se, ok := errors.AsType[*ServiceError](err); !ok || se.Code != "400" || se.Description != "invalid request" {
 		t.Errorf("Request returned %v, want code 400 from a strict reply for a request with an unknown field", err)
 	}
+	client.AssertNothingReported()
 	_, err = Request[quote](ctx, "pricing.quote", quoteRequest{Items: -1})
-	if se, ok := errors.AsType[*ServiceError](err); !ok || se.Code != "500" || se.Description != "no price for negative items" {
-		t.Errorf("Request returned %v, want the handler's error with code 500", err)
+	if se, ok := errors.AsType[*ServiceError](err); !ok || se.Code != "500" || se.Description != "internal service error" {
+		t.Errorf("Request returned %v, want a generic 500", err)
 	}
 	_, err = Request[quote](ctx, "pricing.quote", quoteRequest{Items: 101})
-	if se, ok := errors.AsType[*ServiceError](err); !ok || se.Code != "400" || se.Description != "at most 100 items" {
-		t.Errorf("Request returned %v, want the rejected error with code 400", err)
+	if se, ok := errors.AsType[*ServiceError](err); !ok || se.Code != "400" || se.Description != "request rejected" {
+		t.Errorf("Request returned %v, want a generic rejection", err)
 	}
 	_, err = Request[quote](ctx, "pricing.quote", "not an object")
 	if se, ok := errors.AsType[*ServiceError](err); !ok || se.Code != "400" {
 		t.Errorf("Request returned %v, want code 400 for a request that doesn't decode", err)
 	}
+	for _, want := range []string{"level=WARN", "subject=pricing.strict", "currency", "subject=pricing.quote", "at most 100 items"} {
+		if !strings.Contains(written.String(), want) {
+			t.Errorf("the log is %q, want it to give %q for a rejected request", written.String(), want)
+		}
+	}
 	start := time.Now()
 	if _, err := Request[quote](ctx, "nobody.listens", quoteRequest{}); !errors.Is(err, nats.ErrNoResponders) || time.Since(start) > time.Second {
 		t.Errorf("Request returned %v after %s, want no responders at once", err, time.Since(start))
 	}
+}
+
+func TestReplyReportsTheCauseWithoutForwardingPrivateDetails(t *testing.T) {
+	s := runServer(t)
+	var reports []error
+	client := laraveltest.New(t, laravel.Options{
+		Packages: []laravel.Package{Install(publishInTests)},
+		Errors: web.Errors{Report: func(ctx context.Context, err error) {
+			reports = append(reports, err)
+			if e, ok := errors.AsType[*ReplyError](err); ok {
+				e.Description = "diagnostic detail"
+			}
+			if h := ReplyHeaders(ctx); h != nil {
+				h.Set("X-Diagnostic", "local only")
+			}
+		}},
+	}, laraveltest.Env(map[string]string{"NATS_URL": s.ClientURL()}))
+	cause := errors.New("private database address")
+	public := &ReplyError{Code: "pricing_unavailable", Description: "Try again later.", Cause: cause}
+	stop := listen(t, s, client, Reply("prices", func(ctx context.Context, _ int) (int, error) {
+		ReplyHeaders(ctx).Set("Nats-Service-Error", "private override")
+		ReplyHeaders(ctx).Set("Nats-Service-Error-Code", "wrong")
+		return 0, fmt.Errorf("private wrapper: %w", public)
+	}))
+	_, err := Request[int](client.Context(), "prices", 1)
+	if se, ok := errors.AsType[*ServiceError](err); !ok || se.Code != "pricing_unavailable" || se.Description != "Try again later." || se.Header.Get("X-Diagnostic") != "" {
+		t.Fatalf("unexpected reply: %v", err)
+	}
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	if len(reports) != 1 || !errors.Is(reports[0], cause) || !errors.Is(reports[0], public) || strings.Contains(reports[0].Error(), "private") {
+		t.Fatalf("want one safe report with the original cause, got %v", reports)
+	}
+}
+
+type unencodableReply struct{ err error }
+
+func (r unencodableReply) MarshalJSON() ([]byte, error) { return nil, r.err }
+
+func TestReplyEncodingFailureStaysPrivate(t *testing.T) {
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests)
+	cause := &ReplyError{Code: "encoder_error", Description: "private encoder detail"}
+	listen(t, s, client, Reply("encode", func(context.Context, int) (unencodableReply, error) {
+		return unencodableReply{cause}, nil
+	}))
+	_, err := Request[int](client.Context(), "encode", 1)
+	if se, ok := errors.AsType[*ServiceError](err); !ok || se.Code != "500" || se.Description != "internal service error" {
+		t.Fatalf("unexpected encoding error: %v", err)
+	}
+	client.AssertReported(cause)
+}
+
+func TestOnlyAnExplicitReplyErrorPublishesItsDescription(t *testing.T) {
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests)
+	private := &ReplyError{Code: "private", Description: "private detail"}
+	cause := errors.New("private database address")
+	listen(t, s, client,
+		Reply("upstream", func(context.Context, int) (int, error) { return 0, private }),
+		Reply("gateway", func(ctx context.Context, which string) (int, error) {
+			switch which {
+			case "panic":
+				panic(private)
+			case "join":
+				return 0, errors.Join(private, errors.New("other failure"))
+			case "invalid":
+				return 0, &ReplyError{Code: "403", Description: "private\r\nX-Extra: value", Cause: cause}
+			case "reject":
+				return 0, Reject(private)
+			default:
+				_, err := Request[int](ctx, "upstream", 1)
+				return 0, err
+			}
+		}),
+	)
+	for _, which := range []string{"reject", "panic", "join", "invalid", "upstream"} {
+		_, err := Request[int](client.Context(), "gateway", which)
+		code, description := "500", "internal service error"
+		if which == "reject" {
+			client.AssertNothingReported()
+			code, description = "400", "request rejected"
+		}
+		if se, ok := errors.AsType[*ServiceError](err); !ok || se.Code != code || se.Description != description {
+			t.Errorf("%s: got %v, want %s %s", which, err, code, description)
+		}
+	}
+	client.AssertReported(cause)
 }
 
 func TestReplyManyDoesNotEndAStreamWhoseErrorWasNotSent(t *testing.T) {
@@ -331,7 +468,7 @@ func TestReplyManyDoesNotEndAStreamWhoseErrorWasNotSent(t *testing.T) {
 	listen(t, s, client, ReplyMany("prices", func(ctx context.Context, n int) iter.Seq2[int, error] {
 		return func(yield func(int, error) bool) {
 			if yield(n, nil) {
-				yield(0, Reject(errors.New(strings.Repeat("x", 5000))))
+				yield(0, &ReplyError{Code: "400", Description: strings.Repeat("x", 5000)})
 			}
 		}
 	}))

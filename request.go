@@ -6,7 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"log/slog"
+	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/micro"
@@ -16,9 +20,8 @@ import (
 
 // ServiceError carries the description from Nats-Service-Error and the code
 // from Nats-Service-Error-Code. Either header alone indicates an error.
-// [Reply] and [ReplyMany] answer with code 400 for a request
-// that doesn't decode or an error made with [Reject], and 500 for another
-// error it returns.
+// Returning a received ServiceError from a handler does not forward it.
+// Use [ReplyError] to choose what the next caller may see.
 type ServiceError struct {
 	Subject     string
 	Code        string
@@ -28,6 +31,52 @@ type ServiceError struct {
 
 func (e *ServiceError) Error() string {
 	return fmt.Sprintf("laravelnats: %s answered %s: %s", e.Subject, e.Code, e.Description)
+}
+
+// ReplyError lets a [Reply] or [ReplyMany] handler publish a service error.
+// Code and Description must be nonempty single lines without control characters
+// or surrounding whitespace. A non-nil Cause makes Laravel report the error.
+// The report can unwrap Cause, but neither Error nor the reply includes it.
+type ReplyError struct {
+	Code        string
+	Description string
+	Cause       error
+	// reason is why the listener refused the request. It is logged as a
+	// warning, not reported, so bad input can't flood the error reports.
+	reason error
+}
+
+func (e *ReplyError) Error() string { return e.Code + ": " + e.Description }
+func (e *ReplyError) Unwrap() error { return e.Cause }
+
+func internalReplyError(cause error) *ReplyError {
+	return &ReplyError{Code: "500", Description: "internal service error", Cause: cause}
+}
+
+// Only follow single-error wrappers. A joined error doesn't say which
+// failure the handler intended to publish.
+func handlerError(err error) error {
+	for current := err; current != nil; current = errors.Unwrap(current) {
+		switch e := current.(type) {
+		case permanent:
+			return &ReplyError{Code: "400", Description: "request rejected", reason: err}
+		case *ReplyError:
+			if e == nil || !validReplyField(e.Code) || !validReplyField(e.Description) {
+				invalid := errors.New("laravelnats: invalid ReplyError code or description")
+				if e != nil && e.Cause != nil {
+					return fmt.Errorf("%w: %w", invalid, e.Cause)
+				}
+				return invalid
+			}
+			return e
+		}
+	}
+	return err
+}
+
+func validReplyField(s string) bool {
+	return s != "" && strings.TrimSpace(s) == s && utf8.ValidString(s) &&
+		!strings.ContainsFunc(s, unicode.IsControl) && !strings.ContainsAny(s, "\u2028\u2029")
 }
 
 // Response holds one reply from [Request] or [RequestMany]. Treat Header
@@ -246,11 +295,11 @@ func decodeReply[T any](subject string, reply *nats.Msg) (Response[T], error) {
 
 // Reply returns a [Subscription] that answers each request on subject. It
 // decodes the request from JSON into a Req, calls handle, and replies with
-// the JSON encoding of its result. When handle returns an error or panics,
-// the reply carries the error in the Nats-Service-Error header with code
-// 500, and the error is reported. A request that doesn't decode, or whose
-// handler returns an error made with [Reject], gets code 400 and isn't
-// reported. The application's nats:listen processes share requests by default.
+// the JSON encoding of its result. Return a *[ReplyError] for a public code
+// and description. A request that doesn't decode or a [Reject] gets a generic
+// 400, and its reason is logged as a warning. Other errors and panics are
+// reported and get a generic 500.
+// The application's nats:listen processes share requests by default.
 // Use [Subscription.Fanout] for one reply per listener. Replies can't be durable.
 func Reply[Req, Resp any](subject string, handle func(ctx context.Context, req Req) (Resp, error)) Subscription {
 	return reply(subject, func(ctx context.Context, req Req) iter.Seq2[Resp, error] {
@@ -277,15 +326,17 @@ func reply[Req, Resp any](subject string, handle func(context.Context, Req) iter
 		reply: func(ctx context.Context, msg *nats.Msg, strict bool) error {
 			var req Req
 			if err := json.Unmarshal(msg.Data, &req, json.RejectUnknownMembers(strict)); err != nil {
-				return permanent{fmt.Errorf("decode the request into %T: %w", req, err)}
+				return &ReplyError{Code: "400", Description: "invalid request", reason: fmt.Errorf("decode it into %T: %w", req, err)}
 			}
+			var failure error
 			for value, err := range handle(ctx, req) {
 				if err != nil {
-					return err
+					failure = err
+					break
 				}
 				data, err := json.Marshal(value)
 				if err != nil {
-					return err
+					return internalReplyError(fmt.Errorf("encode the reply: %w", err))
 				}
 				if msg.Reply != "" {
 					if err := msg.RespondMsg(&nats.Msg{Data: data, Header: ReplyHeaders(ctx)}); err != nil {
@@ -293,7 +344,8 @@ func reply[Req, Resp any](subject string, handle func(context.Context, Req) iter
 					}
 				}
 			}
-			return nil
+			// Validate the final error after the iterator's deferred work runs.
+			return handlerError(failure)
 		},
 	}
 }
@@ -302,26 +354,26 @@ func reply[Req, Resp any](subject string, handle func(context.Context, Req) iter
 func respond(ctx context.Context, s Subscription, msg *nats.Msg) error {
 	out := nats.NewMsg(msg.Reply)
 	ctx = context.WithValue(ctx, messageKey{}, Message{Subject: msg.Subject, Header: msg.Header})
-	ctx = context.WithValue(ctx, replyHeadersKey{}, out.Header)
+	handlerCtx := context.WithValue(ctx, replyHeadersKey{}, out.Header)
 	report := func(err error) {
 		laravel.Report(ctx, fmt.Errorf("laravelnats: answer a request on %s: %w", msg.Subject, err))
 	}
-	err := recovered(func() error { return s.reply(ctx, msg, s.strict) })
-	if msg.Reply == "" {
-		if err != nil {
-			report(err)
-		}
-		return err
-	}
+	err := recovered(func() error { return s.reply(handlerCtx, msg, s.strict) })
 	if err != nil {
-		code := "500"
-		if errors.As(err, new(permanent)) {
-			code = "400"
-		} else {
-			report(err)
+		public, ok := err.(*ReplyError)
+		if !ok {
+			public = internalReplyError(err)
 		}
-		out.Header.Set(micro.ErrorHeader, err.Error())
-		out.Header.Set(micro.ErrorCodeHeader, code)
+		out.Header.Set(micro.ErrorHeader, public.Description)
+		out.Header.Set(micro.ErrorCodeHeader, public.Code)
+		if public.Cause != nil {
+			report(err)
+		} else if public.reason != nil {
+			slog.WarnContext(ctx, "a NATS request was rejected", "subject", msg.Subject, "error", public.reason)
+		}
+		if msg.Reply == "" {
+			return err
+		}
 		if sendErr := msg.RespondMsg(out); sendErr != nil {
 			// Without the error, an end marker would tell the caller that
 			// the stream succeeded.

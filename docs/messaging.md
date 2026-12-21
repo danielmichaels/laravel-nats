@@ -176,7 +176,7 @@ laravelnats.Event[events.PaymentReceived]("payments.received").Durable("payments
 laravelnats.Reply("pricing.quote", Quote).Strict(),
 ```
 
-The subscription handles a rejected message as a message that doesn't decode. A core subscription reports it and drops it. A durable subscription reports it and drops it at once, without retries. A reply answers it with code `400` in `Nats-Service-Error`. `Strict` doesn't reject missing fields. They still decode as zero.
+The subscription handles a rejected message as a message that doesn't decode. A core subscription reports it and drops it. A durable subscription reports it and drops it at once, without retries. A reply answers it with code `400` in `Nats-Service-Error-Code`. `Strict` doesn't reject missing fields. They still decode as zero.
 
 ### Delivery and concurrency
 
@@ -316,7 +316,7 @@ laravelnats.Reply("pricing.quote", func(ctx context.Context, req PriceRequest) (
 }),
 ```
 
-The app's `nats:listen` processes share the requests by default. When the handler returns an error or panics, the caller gets it in `Nats-Service-Error` with code `500`, and the error is reported. A request that doesn't decode gets code `400`. To tell the caller that the request is bad, return the error through `laravelnats.Reject`. The caller then gets code `400`, and the error isn't reported. A reply can use `Queue`, `Fanout`, `Concurrency`, and `Strict`, but not `Durable`.
+The app's `nats:listen` processes share the requests by default. A reply can use `Queue`, `Fanout`, `Concurrency`, and `Strict`, but not `Durable`.
 
 `Request` has no strict option, because the caller decodes the reply. To reject unknown fields in a reply, request a `jsontext.Value` and decode it with `json.RejectUnknownMembers(true)`:
 
@@ -334,6 +334,58 @@ err = json.Unmarshal(raw.Value, &quote, json.RejectUnknownMembers(true))
 Pass `laravelnats.WithHeader("X-Request-ID", id)` to `Request` or `RequestMany`. Header names are case-sensitive. In the handler, read the request headers from `laravelnats.MessageFrom(ctx)` and set response metadata with `laravelnats.ReplyHeaders(ctx).Set("X-Carrier", "express")`. In `ReplyMany`, these response headers apply to subsequent replies until the handler changes or deletes them. The end marker carries no headers.
 
 `Request` returns one `laravelnats.Response[T]`. `RequestMany` yields one per reply. Read the decoded value from `r.Value` and the headers from `r.Header`. The headers remain available when the service returns an error or the reply doesn't decode. A `*laravelnats.ServiceError` also carries the reply headers in `Header`. Treat incoming headers as untrusted input.
+
+### Let callers choose what to do after a failure
+
+An HTTP controller and a plain NATS client can call the same subject. Put checks that apply to both callers in the operation or its trusted service boundary. An HTTP middleware check alone cannot protect a direct request. A service name selects subscriptions, and a caller-supplied actor header proves no identity.
+
+Return a `*laravelnats.ReplyError` to choose the public code and description. For example, a pricing handler can tell both callers to choose another product without making them match the error text:
+
+```go
+if soldOut {
+	return PriceQuote{}, &laravelnats.ReplyError{
+		Code:        "sold_out",
+		Description: "Choose another product.",
+	}
+}
+if err != nil {
+	laravelnats.ReplyHeaders(ctx).Set("Retry-After", "5")
+	return PriceQuote{}, &laravelnats.ReplyError{
+		Code:        "pricing_unavailable",
+		Description: "Try again later.",
+		Cause:       err,
+	}
+}
+```
+
+`Reply` and `ReplyMany` send an empty body and set `Nats-Service-Error-Code` and `Nats-Service-Error` on failure. Other reply headers remain public. Read `se.Code` on a `*laravelnats.ServiceError`, or `msg.Header.Get("Nats-Service-Error-Code")` on a raw NATS reply. In a stream, check for an error before treating an empty body as the end. The error can follow valid results.
+
+Both fields must be nonempty, single-line strings without control characters or surrounding whitespace. Codes are case-sensitive. A single `%w` wrapper preserves the public error without publishing the wrapper text. The outermost `Reject` or `*ReplyError` wins. Explicitly map joined errors and upstream `*ServiceError` values or the caller gets a generic `500`.
+
+With `Cause`, the listener reports the typed error once through `laravel.Report`. Its text contains only the public code and description. The application's `Errors.Report` hook can inspect the cause with `errors.Is` or `errors.As`. Don't also report it manually. Laravel logs before calling the hook, so keep secrets out of public fields, headers and ordinary error messages.
+
+**Upgrading from v0.7:** `Reject(err)` now sends `400` with `request rejected`. A decoding failure sends `400` with `invalid request`. Neither is reported. The listener logs the reason as a warning with the subject. To keep a deliberate public rejection message, return a `*ReplyError` with code `"400"` and that description. Durable subscription retry rules are unchanged.
+
+Ordinary errors, panics, invalid public errors and encoding failures send `500` with `internal service error`. Laravel reports the failure locally. Even if a custom JSON marshaler returns a `*ReplyError`, only the local report can unwrap the encoding failure. The marshaler cannot choose the public code or description.
+
+| What the caller observes | What an HTTP controller can do |
+| --- | --- |
+| Service code `sold_out` | Ask the customer to choose another product. |
+| Service code `500` or an unknown code | Return a generic failure. Don't assume a remote service sends safe descriptions. |
+| `errors.Is(err, nats.ErrNoResponders)` | Return `503`. No subscription matched the request. |
+| `errors.Is(err, context.DeadlineExceeded)` | Return `504`. The operation may still finish. Do not repeat a side effect unless it is safe to do so. |
+
+A wildcard subscriber that only observes traffic can match the request without answering it. In that case the caller can time out even when the pricing service is offline.
+
+### Share checks across handlers
+
+Use a Go function that checks access to the requested resource using an identity the service has verified. Call it before the operation runs. Keep the decision separate from how each handler reports it:
+
+- In `Reply`, return a `*ReplyError` with a code such as `access_denied` that an HTTP controller can map to `403`.
+- In `ReplyMany`, check access inside the iterator before yielding any data. On denial, yield the error once and return. Start and finish tracing inside the iterator too. A `defer` in the function that returns the iterator runs before iteration starts.
+- In a durable `Subscribe`, use `Reject` for a permanent denial. Return a normal error if the policy service is temporarily unavailable. Let the listener handle retries and acknowledgements.
+
+These checks run after decoding. They cannot hide a subject or prevent a client from publishing to it. Configure NATS account and subject permissions separately.
 
 ### Collect several replies
 
