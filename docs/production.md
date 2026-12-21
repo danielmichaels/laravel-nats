@@ -1,5 +1,15 @@
 # Production
 
+## Trace listener work
+
+Use Laravel's tracing configuration (`OTEL_EXPORTER_OTLP_ENDPOINT` or `laravel.Options.TracerProvider`). Without a configured tracer, the listener records no spans. It does not install an exporter or read trace context from NATS headers.
+
+`nats:listen` starts a span when a concurrency slot becomes available, before decoding. `nats.reply` covers one request, including all `ReplyMany` results and the end marker. `nats.process` covers one Core subscription or event delivery, or one durable attempt through settlement. A retry gets a new span. Pass the handler's `ctx` to Laravel queries and other instrumented work to see them as children.
+
+The listener records `messaging.system=nats`, the configured subscription pattern in `messaging.destination.template`, `nats.service` for a named service and `nats.delivery.attempt` when JetStream supplies it. Keep identifiers out of configured names. A failed attempt or error reply, including an expected rejection, sets error status with a fixed description. This does not change which errors Laravel reports.
+
+The listener keeps trace and span IDs on Laravel reports but passes a non-recording span to the report hook. This prevents Laravel from copying the listener's error logs into span events. Logs can still contain concrete subjects and internal errors. Application logs written with the handler context can become span events. Keep secrets out of them and use [typed reply errors](messaging.md#let-callers-choose-what-to-do-after-a-failure) to separate public descriptions from private causes.
+
 ## Clusters
 
 List several servers in `NATS_URL`, separated by commas. Set three replicas in Go so a worker keeps its reservation when its server fails and can settle the job through another server.

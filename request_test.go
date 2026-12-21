@@ -12,9 +12,14 @@ import (
 
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
+	"go.opentelemetry.io/otel/codes"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 
 	laravel "go.laravel.com"
 	"go.laravel.com/laraveltest"
+	"go.laravel.com/tracing"
 	"go.laravel.com/web"
 )
 
@@ -370,6 +375,61 @@ func TestARequestGetsTheReplyOrTheServiceError(t *testing.T) {
 	start := time.Now()
 	if _, err := Request[quote](ctx, "nobody.listens", quoteRequest{}); !errors.Is(err, nats.ErrNoResponders) || time.Since(start) > time.Second {
 		t.Errorf("Request returned %v after %s, want no responders at once", err, time.Since(start))
+	}
+}
+
+func TestReplyManyTracesTheWholeStreamWithoutRecordingPrivateDetails(t *testing.T) {
+	s := runServer(t)
+	recorder := tracetest.NewSpanRecorder()
+	var reported trace.SpanContext
+	client := laraveltest.New(t, laravel.Options{
+		Packages:       []laravel.Package{Install(publishInTests)},
+		TracerProvider: sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder)),
+		Errors: web.Errors{Report: func(ctx context.Context, err error) {
+			reported = trace.SpanContextFromContext(ctx)
+		}},
+	}, laraveltest.Env(map[string]string{"NATS_URL": s.ClientURL()}))
+	prices := ReplyMany("prices.*", func(ctx context.Context, _ int) iter.Seq2[int, error] {
+		return func(yield func(int, error) bool) {
+			if yield(42, nil) {
+				_, child := tracing.Start(ctx, "calculate")
+				child.End()
+				yield(0, errors.New("private failure"))
+			}
+		}
+	})
+	stop := listenWith(t, client, nil, []Service{{Name: "pricing", Subscriptions: []Subscription{prices}}})
+	replies, err := RequestMany[int](client.Context(), "prices.private", 1, UntilEmpty())
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for r, err := range replies {
+		count++
+		if count == 1 {
+			if err != nil || r.Value != 42 {
+				t.Fatalf("first reply: %v, %v", r, err)
+			}
+		} else if se, ok := errors.AsType[*ServiceError](err); !ok || se.Code != "500" || se.Description != "internal service error" {
+			t.Fatalf("unexpected stream error: %v", err)
+		}
+	}
+	if count != 2 {
+		t.Fatalf("got %d replies, want a value and an error", count)
+	}
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	spans := recorder.Ended()
+	if len(spans) != 2 || spans[0].Name() != "calculate" || spans[1].Name() != "nats.reply" {
+		t.Fatalf("want a child span followed by one reply span, got %v", spans)
+	}
+	reply := spans[1]
+	if !reported.IsValid() || !reported.Equal(reply.SpanContext()) || !spans[0].Parent().Equal(reported) || reply.Status().Code != codes.Error {
+		t.Fatalf("expected one failed span shared by the handler and report: %v, %v", reported, reply.Status())
+	}
+	if strings.Contains(fmt.Sprint(reply.Attributes(), reply.Status(), reply.Events()), "private") {
+		t.Fatal("the trace includes the concrete subject or error text")
 	}
 }
 
