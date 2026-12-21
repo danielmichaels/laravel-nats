@@ -10,8 +10,8 @@ github.com/cenkalti/backoff/v5 v5.0.3 h1:ZN+IMa753KfX5hd8vVaMixjnqRZ3y8CuJKRKj1x
 github.com/cenkalti/backoff/v5 v5.0.3/go.mod h1:rkhZdG3JZukswDf7f0cwqPNk4K0sa+F97BxZthm/crw=
 github.com/cespare/xxhash/v2 v2.3.0 h1:UL815xU9SqsFlibzuggzjXhog7bL6oX9BbNZnL2UFvs=
 github.com/cespare/xxhash/v2 v2.3.0/go.mod h1:VGX0DQ3Q6kWi7AoAeZDth3/j3BFtOZR5XLFGgcrjCOs=
-github.com/danielmichaels/laravel-nats v0.6.0 h1:u40noTQXxbtAF3Ayd0tanPss9RLXi8C9U1Uo27QLvcA=
-github.com/danielmichaels/laravel-nats v0.6.0/go.mod h1:2hodhytCvgp7IXOPbeRNAfEl0/Mthtx1Q0+LFCZ7LyQ=
+github.com/danielmichaels/laravel-nats v0.7.0 h1:/1fTb8VQPcpz13vH76421m/ET2/7KnPV84hBWEr0vMY=
+github.com/danielmichaels/laravel-nats v0.7.0/go.mod h1:zrnjsdMlWV6FPpPFpw7QwxtSIAftHcenqnig/DmKgqg=
 github.com/dustin/go-humanize v1.1.0 h1:dbKTrvD0klcbBV/h4AWJdMuZogJACoMlvWIWZ5b2xWg=
 github.com/dustin/go-humanize v1.1.0/go.mod h1:hc1CvRkJMsgxqjmjMQF3QNRAZBwY8AXBAzKYoSX9sFI=
 github.com/gabriel-vasile/mimetype v1.4.16 h1:5izNFuvA37st1dDRAcA7TtmngBmRgiIPDmTtiEvjx1E=
