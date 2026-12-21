@@ -68,7 +68,24 @@ return laravelnats.PublishDurable(ctx, "payments.refunded", refund,
 )
 ```
 
-Header names are case-sensitive. Repeating a name appends values in order, except for `Nats-Msg-Id`, which takes one non-empty value without spaces around it. In a `Subscribe`, `Reply` or `ReplyMany` handler, or a listener for an incoming `Event`, call `laravelnats.MessageFrom(ctx)` to read the incoming subject and headers, such as `m.Header.Get("X-Trace")`. Use `Values` to read all values for a name. Treat the headers as read-only. In a durable subscription, `m.Metadata` holds the JetStream metadata, such as the stream sequence and the delivery count.
+Header names are case-sensitive. Repeating a name appends values in order. `Nats-Msg-Id` takes one non-empty value without spaces around it, and each JetStream expectation takes one non-empty value. In a `Subscribe`, `Reply` or `ReplyMany` handler, or a listener for an incoming `Event`, call `laravelnats.MessageFrom(ctx)` to read the incoming subject and headers, such as `m.Header.Get("X-Trace")`. Use `Values` to read all values for a name. Treat the headers as read-only. In a durable subscription, `m.Metadata` holds the JetStream metadata, such as the stream sequence and the delivery count.
+
+`PublishDurable` can check the stream before it stores a message. For example, to publish only if nobody has updated this order since you read it:
+
+```go
+err := laravelnats.PublishDurable(ctx, "orders.123", order,
+	laravelnats.WithExpectStream("ORDERS"),
+	laravelnats.WithExpectLastSequencePerSubject(lastSeq),
+)
+if errors.Is(err, laravelnats.ErrConflict) {
+	return reloadOrder(ctx)
+}
+return err
+```
+
+Use the stream sequence of the last message on that subject, not a message count. Zero requires that the subject has no messages. `WithExpectLastSequenceForSubject(seq, subject)` checks another subject in the same stream. `WithExpectLastSequence(seq)` and `WithExpectLastMsgID(id)` check the last message across the whole stream. If JetStream rejects an expectation, `errors.As` can still recover the `*jetstream.APIError`.
+
+Core `Publish` rejects all five expectations. Inside an [outbox](outbox.md) transaction, `PublishDurable` accepts only `WithExpectStream`. It rejects sequence and last message ID checks before writing a row because the caller can't handle a conflict after commit. These restrictions also apply to the equivalent NATS headers. Unsupported options return an error that wraps `nats.ErrInvalidArg`.
 
 In tests, which run with `APP_ENV=testing`, publishing does nothing, so tests need no NATS server. To publish in a test, set `cfg.PublishInTests = true` in `Install`.
 

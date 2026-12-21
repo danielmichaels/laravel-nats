@@ -109,6 +109,55 @@ func TestSubscribersReceivePublishHeaders(t *testing.T) {
 	}
 }
 
+func TestDurablePublishExpectations(t *testing.T) {
+	s := runServer(t)
+	ctx := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests).Context()
+	nc, err := Connection(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	js, _ := jetstream.New(nc)
+	if _, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "ORDERS", Subjects: []string{"orders.>"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := PublishDurable(ctx, "orders.a", 1, WithExpectStream("ORDERS"), WithExpectLastSequence(0), WithMessageID("a")); err != nil {
+		t.Fatal(err)
+	}
+	if err := PublishDurable(ctx, "orders.b", 2, WithExpectLastSequencePerSubject(0), WithExpectLastMsgID("a"), WithMessageID("b")); err != nil {
+		t.Fatal(err)
+	}
+	for name, opt := range map[string]PublishOption{
+		"stream":        WithExpectStream("OTHER"),
+		"sequence":      WithExpectLastSequence(1),
+		"subject":       WithExpectLastSequencePerSubject(2),
+		"other subject": WithExpectLastSequenceForSubject(1, "orders.b"),
+		"message ID":    WithExpectLastMsgID("a"),
+	} {
+		if err := Publish(ctx, "orders.a", 3, opt); !errors.Is(err, nats.ErrInvalidArg) {
+			t.Errorf("%s: Core publish returned %v", name, err)
+		}
+		err := PublishDurable(ctx, "orders.a", 3, opt)
+		var apiErr *jetstream.APIError
+		if !errors.Is(err, ErrConflict) || !errors.As(err, &apiErr) {
+			t.Errorf("%s: got %v, want conflict with JetStream error", name, err)
+		}
+	}
+	if err := PublishDurable(ctx, "orders.a", 3, WithExpectLastSequence(2), WithExpectLastSequenceForSubject(2, "orders.b")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestManagedStreamHonoursPublishExpectations(t *testing.T) {
+	s := runServer(t)
+	ctx := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests, eventSubjects("orders.>")).Context()
+	if err := PublishDurable(ctx, "orders.a", 1, WithExpectStream("OTHER")); !errors.Is(err, ErrConflict) {
+		t.Fatalf("got %v, want managed stream conflict", err)
+	}
+	if err := PublishDurable(ctx, "orders.a", 2, WithExpectStream("LARAVEL_EVENTS"), WithExpectLastSequence(0)); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestADispatchedEventReachesAnotherNATSClient(t *testing.T) {
 	for name, jetStream := range map[string]bool{"jetstream": true, "core only": false} {
 		t.Run(name, func(t *testing.T) {

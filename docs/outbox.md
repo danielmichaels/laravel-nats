@@ -33,7 +33,7 @@ Handlers should tolerate duplicates and out-of-order delivery. A crash after pub
 | Failure | Relay behaviour |
 | --- | --- |
 | NATS unreachable | Stops the current run without counting an attempt. |
-| Invalid subject, payload larger than `max_payload`, or headers that don't decode | Reports and deletes the row immediately. |
+| Invalid subject, payload larger than `max_payload`, headers that don't decode, or an `ErrConflict`, such as a `WithExpectStream` mismatch | Reports and deletes the row immediately. |
 | Other publish failure, such as a stream rejecting a message | Continues with later rows. Retries start after 20 seconds and double up to an hour. After 20 attempts (about 12 hours), the relay reports and deletes the row. |
 
 ## Database requirements
