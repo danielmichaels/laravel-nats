@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,7 +13,11 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
+	laravel "go.laravel.com"
+	"go.laravel.com/db"
+	"go.laravel.com/db/sqlite"
 	"go.laravel.com/event"
+	"go.laravel.com/laraveltest"
 )
 
 type orderCreated struct {
@@ -22,7 +27,7 @@ type orderCreated struct {
 
 func (orderCreated) PublishOn() string { return "orders.created" }
 
-func (e orderCreated) PublishID() string { return "order-created-" + strconv.FormatInt(e.OrderID, 10) }
+func (e orderCreated) MessageID() string { return "order-created-" + strconv.FormatInt(e.OrderID, 10) }
 
 type orderPaid struct {
 	OrderID int64 `json:"order_id"`
@@ -30,7 +35,7 @@ type orderPaid struct {
 
 func (orderPaid) PublishDurableOn() string { return "orders.paid" }
 
-func (e orderPaid) PublishID() string { return "order-paid-" + strconv.FormatInt(e.OrderID, 10) }
+func (e orderPaid) MessageID() string { return "order-paid-" + strconv.FormatInt(e.OrderID, 10) }
 
 func publishInTests(cfg *Config) { cfg.PublishInTests = true }
 
@@ -293,6 +298,20 @@ type bothWays struct{}
 func (bothWays) PublishOn() string { return "orders.created" }
 
 func (bothWays) PublishDurableOn() string { return "orders.paid" }
+
+// An event with both publish methods fails inside the transaction that
+// dispatches it, so the transaction doesn't commit without the event.
+func TestAnEventWithBothPublishMethodsFailsBeforeTheCommit(t *testing.T) {
+	s := runServer(t)
+	client := laraveltest.New(t, laravel.Options{
+		Packages: []laravel.Package{Install(publishInTests)},
+		Drivers:  []db.Driver{sqlite.Driver},
+	}, laraveltest.Env(map[string]string{"NATS_URL": s.ClientURL(), "DATABASE_URL": "sqlite::memory:"}))
+	err := db.Transaction(client.Context(), func(ctx context.Context) error { return event.Dispatch(ctx, bothWays{}) })
+	if err == nil || !strings.Contains(err.Error(), "keep one") || errors.As(err, new(*db.AfterCommitError)) {
+		t.Errorf("got %v, want an error that asks to keep one method before the commit", err)
+	}
+}
 
 func TestEventsMaxAgeSetsHowLongTheStreamKeepsMessages(t *testing.T) {
 	for name, want := range map[string]time.Duration{"default": 7 * 24 * time.Hour, "short": time.Minute, "unlimited": 0} {

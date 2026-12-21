@@ -26,7 +26,7 @@ Outside a transaction, publishes bypass the outbox.
 
 The relay preserves the [publish method](messaging.md#publish-events). A durable row waits for a stream acknowledgement before the relay considers it sent. A Core publish can still miss disconnected subscribers.
 
-The outbox stores headers in plain text and sends them on every retry. Keep secrets out of headers. Each row keeps the event's `PublishID` or the `Nats-Msg-Id` you set with `WithMessageID`. If you supply neither, the outbox generates an ID.
+The outbox stores headers in plain text and sends them on every retry. Keep secrets out of headers. Each row keeps the event's `MessageID` or the `Nats-Msg-Id` you set with `WithMessageID`. If you supply neither, the outbox generates an ID.
 
 Handlers should tolerate duplicates and out-of-order delivery. A crash after publishing but before deletion can cause a repeat. A stream drops duplicates within its duplicate window. Core subscribers can receive both copies.
 

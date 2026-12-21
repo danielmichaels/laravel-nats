@@ -56,7 +56,7 @@ type Publishable interface {
 //
 //	func (PaymentReceived) PublishDurableOn() string { return "payments.received" }
 //
-// An event may also define PublishID() string, and the stream drops a
+// An event may also define MessageID() string, and the stream drops a
 // message whose ID it has seen within its duplicate window. An event can't
 // be both Publishable and DurablePublishable.
 type DurablePublishable interface {
@@ -284,22 +284,24 @@ func PublishDurable(ctx context.Context, subject string, v any, opts ...PublishO
 
 // publishEvent publishes e to the subject it names with a core publish.
 func (c *conn) publishEvent(ctx context.Context, e Publishable) error {
-	if _, ok := e.(DurablePublishable); ok {
-		return fmt.Errorf("laravelnats: the event %T has both PublishOn and PublishDurableOn, so it isn't published: keep one", e)
-	}
-
 	return c.publishEventOn(ctx, e, e.PublishOn(), false)
 }
 
 // publishDurableEvent publishes e to the stream that stores the subject it
 // names.
 func (c *conn) publishDurableEvent(ctx context.Context, e DurablePublishable) error {
-	if _, ok := e.(Publishable); ok {
-		// publishEvent fails the dispatch.
-		return nil
-	}
-
 	return c.publishEventOn(ctx, e, e.PublishDurableOn(), true)
+}
+
+// Check the event before the transaction commits, even when publication waits.
+func checkEvent[E any](_ context.Context, e E) error {
+	if _, both := any(e).(interface {
+		Publishable
+		DurablePublishable
+	}); both {
+		return fmt.Errorf("laravelnats: the event %T has both PublishOn and PublishDurableOn, so it isn't published: keep one", e)
+	}
+	return nil
 }
 
 func (c *conn) publishEventOn(ctx context.Context, e any, subject string, durable bool) error {
@@ -307,8 +309,8 @@ func (c *conn) publishEventOn(ctx context.Context, e any, subject string, durabl
 		return nil
 	}
 	var opts []PublishOption
-	if identified, ok := e.(interface{ PublishID() string }); ok {
-		if id := identified.PublishID(); id != "" {
+	if identified, ok := e.(interface{ MessageID() string }); ok {
+		if id := identified.MessageID(); id != "" {
 			opts = append(opts, WithMessageID(id))
 		}
 	}
