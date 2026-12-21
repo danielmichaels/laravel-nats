@@ -62,6 +62,7 @@ func Request[T any](ctx context.Context, subject string, req any, opts ...Reques
 
 type requestOptions struct {
 	many     bool
+	header   nats.Header
 	max      int
 	stall    time.Duration
 	sentinel func(*nats.Msg) bool
@@ -69,7 +70,24 @@ type requestOptions struct {
 
 // RequestOption configures [Request] or [RequestMany]. Only [RequestMany]
 // accepts stopping conditions: [MaxReplies], [Stall], [UntilEmpty] and [Sentinel].
-type RequestOption func(*requestOptions) error
+type RequestOption interface {
+	applyRequest(*requestOptions) error
+}
+
+type requestOption func(*requestOptions) error
+
+func (opt requestOption) applyRequest(o *requestOptions) error { return opt(o) }
+
+type replyHeadersKey struct{}
+
+// ReplyHeaders returns the headers a reply handler can set on its response.
+// In [ReplyMany], values persist across replies until changed or deleted.
+// The end marker carries no headers.
+// Outside a reply handler it returns nil.
+func ReplyHeaders(ctx context.Context) nats.Header {
+	h, _ := ctx.Value(replyHeadersKey{}).(nats.Header)
+	return h
+}
 
 // UntilEmpty stops [RequestMany] at the empty end marker sent by [ReplyMany].
 // An empty reply carrying a service error is still yielded.
@@ -85,35 +103,35 @@ func hasServiceError(h nats.Header) bool {
 
 // MaxReplies stops after n replies, including service and decoding errors.
 func MaxReplies(n int) RequestOption {
-	return func(o *requestOptions) error {
+	return requestOption(func(o *requestOptions) error {
 		if n <= 0 {
 			return fmt.Errorf("laravelnats: MaxReplies needs a positive count: %w", nats.ErrInvalidArg)
 		}
 		o.max = n
 		return nil
-	}
+	})
 }
 
 // Stall limits how long to wait for each reply after the first.
 func Stall(d time.Duration) RequestOption {
-	return func(o *requestOptions) error {
+	return requestOption(func(o *requestOptions) error {
 		if d <= 0 {
 			return fmt.Errorf("laravelnats: Stall needs a positive duration: %w", nats.ErrInvalidArg)
 		}
 		o.stall = d
 		return nil
-	}
+	})
 }
 
 // Sentinel stops before decoding or yielding the first message that matches.
 func Sentinel(match func(*nats.Msg) bool) RequestOption {
-	return func(o *requestOptions) error {
+	return requestOption(func(o *requestOptions) error {
 		if match == nil {
 			return fmt.Errorf("laravelnats: Sentinel needs a predicate: %w", nats.ErrInvalidArg)
 		}
 		o.sentinel = match
 		return nil
-	}
+	})
 }
 
 // RequestMany sends one JSON request and returns a single-use iterator over
@@ -182,8 +200,9 @@ func (o *requestOptions) prepare(ctx context.Context, subject string, req any, o
 		return nil, nil, fmt.Errorf("laravelnats: request %s: %w", subject, err)
 	}
 	msg := nats.NewMsg(subject)
+	o.header = msg.Header
 	for _, opt := range opts {
-		if err := opt(o); err != nil {
+		if err := opt.applyRequest(o); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -269,7 +288,7 @@ func reply[Req, Resp any](subject string, handle func(context.Context, Req) iter
 					return err
 				}
 				if msg.Reply != "" {
-					if err := msg.Respond(data); err != nil {
+					if err := msg.RespondMsg(&nats.Msg{Data: data, Header: ReplyHeaders(ctx)}); err != nil {
 						return err
 					}
 				}
@@ -282,6 +301,8 @@ func reply[Req, Resp any](subject string, handle func(context.Context, Req) iter
 // respond answers msg with the reply of s, or with the error it returns.
 func respond(ctx context.Context, s Subscription, msg *nats.Msg) error {
 	out := nats.NewMsg(msg.Reply)
+	ctx = context.WithValue(ctx, messageKey{}, Message{Subject: msg.Subject, Header: msg.Header})
+	ctx = context.WithValue(ctx, replyHeadersKey{}, out.Header)
 	report := func(err error) {
 		laravel.Report(ctx, fmt.Errorf("laravelnats: answer a request on %s: %w", msg.Subject, err))
 	}

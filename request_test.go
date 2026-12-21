@@ -145,6 +145,40 @@ func TestReplyManyEndsEmptySuccessfulAndFailedStreams(t *testing.T) {
 	}
 }
 
+func TestRequestHeadersRoundTrip(t *testing.T) {
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests)
+	listen(t, s, client, Reply("echo", func(ctx context.Context, fail bool) (string, error) {
+		m, _ := MessageFrom(ctx)
+		got := m.Header.Get("X-Request") + " " + m.Subject
+		ReplyHeaders(ctx).Set("X-Reply", got)
+		if fail {
+			return "", Reject(errors.New("failed"))
+		}
+		return got, nil
+	}))
+	r, err := Request[string](client.Context(), "echo", false, WithHeader("X-Request", "one"))
+	if err != nil || r.Value != "one echo" || r.Header.Get("X-Reply") != "one echo" {
+		t.Fatalf("got %+v, %v", r, err)
+	}
+	r, err = Request[string](client.Context(), "echo", true, WithHeader("X-Request", "two"))
+	if se, ok := errors.AsType[*ServiceError](err); !ok || se.Header.Get("X-Reply") != "two echo" || r.Header.Get("X-Reply") != "two echo" {
+		t.Fatalf("got %v, want a service error with headers", err)
+	}
+	if bad, err := Request[int](client.Context(), "echo", false, WithHeader("X-Request", "bad")); err == nil || bad.Header.Get("X-Reply") != "bad echo" {
+		t.Fatalf("got %+v, %v, want a decoding error with headers", bad, err)
+	}
+	replies, err := RequestMany[string](client.Context(), "echo", false, WithHeaders(nats.Header{"X-Request": {"three"}}), MaxReplies(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for r, err := range replies {
+		if err != nil || r.Value != "three echo" || r.Header.Get("X-Reply") != "three echo" {
+			t.Fatalf("got %+v, %v", r, err)
+		}
+	}
+}
+
 func TestRequestManyCollectsFanoutReplies(t *testing.T) {
 	s := runServer(t)
 	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests)

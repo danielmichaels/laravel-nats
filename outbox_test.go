@@ -210,6 +210,51 @@ func testRelaysAtOnce(t *testing.T, databaseURL string) {
 	}
 }
 
+func TestOutboxPreservesHeadersThroughCommitAndRetry(t *testing.T) {
+	s := runServer(t)
+	client := outboxApp(t, s.ClientURL(), "sqlite::memory:", laraveltest.RefreshDatabase)
+	ctx := client.Context()
+	got := subscribe(t, s, "orders.created")
+	if err := db.Transaction(ctx, func(ctx context.Context) error {
+		return Publish(ctx, "orders.created", 1, WithHeader("X-Trace", "core"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case msg := <-got:
+		if msg.Header.Get("X-Trace") != "core" || msg.Header.Get(nats.MsgIdHdr) == "" {
+			t.Fatalf("missing trace or generated ID: %v", msg.Header)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no message after commit")
+	}
+	if err := db.Transaction(ctx, func(ctx context.Context) error {
+		return PublishDurable(ctx, "orders.paid", 2, WithHeaders(nats.Header{"X-Trace": {"retry"}}), WithMessageID("paid-2"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	nc, err := Connection(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	js, _ := jetstream.New(nc)
+	stream, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "ORDERS", Subjects: []string{"orders.paid"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.Travel(outboxGrace + time.Second)
+	if err := client.Tick("laravelnats:outbox"); err != nil {
+		t.Fatal(err)
+	}
+	msg, err := stream.GetMsg(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg.Header.Get("X-Trace") != "retry" || msg.Header.Get(nats.MsgIdHdr) != "paid-2" || string(msg.Data) != "2" {
+		t.Fatalf("unexpected replay: %s, %v", msg.Data, msg.Header)
+	}
+}
+
 // A row that can never publish doesn't hold back the rows behind it.
 func TestTheRelayMovesPastARowThatCantPublish(t *testing.T) {
 	s := runServer(t)
