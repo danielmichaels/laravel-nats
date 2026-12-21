@@ -3,6 +3,7 @@ package laravelnats
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log/slog"
@@ -31,8 +32,21 @@ type order struct {
 // returned stop is called, as SIGTERM would.
 func listen(t *testing.T, _ *server.Server, client *laraveltest.Client, subs ...Subscription) (stop func() error) {
 	t.Helper()
-	l, err := newListen(laravel.ServicesOf[*conn](client.Context()), config.From(client.Context()).App.Name, subs)
+
+	return listenWith(t, client, subs, nil)
+}
+
+// listenWith runs nats:listen with args for subs and services in client's
+// application until the returned stop is called.
+func listenWith(t *testing.T, client *laraveltest.Client, subs []Subscription, services []Service, args ...string) (stop func() error) {
+	t.Helper()
+	l, err := newListen(laravel.ServicesOf[*conn](client.Context()), config.From(client.Context()).App.Name, subs, services)
 	if err != nil {
+		t.Fatal(err)
+	}
+	flags := flag.NewFlagSet("nats:listen", flag.ContinueOnError)
+	l.Flags(flags)
+	if err := flags.Parse(args); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(client.Context())
@@ -243,24 +257,92 @@ func TestAMessageBecomesAnEventUnlessItWouldLoop(t *testing.T) {
 }
 
 func TestAnEventThatPublishesToItsOwnSubscriptionIsRefused(t *testing.T) {
-	if _, err := newListen(nil, "app", []Subscription{Event[orderCreated]("orders.>")}); err == nil {
+	if _, err := newListen(nil, "app", []Subscription{Event[orderCreated]("orders.>")}, nil); err == nil {
 		t.Error("Event[orderCreated] on orders.> is allowed, want an error because orderCreated publishes to orders.created")
 	}
-	if _, err := newListen(nil, "app", []Subscription{Event[*orderCreated]("orders.>")}); err == nil {
+	if _, err := newListen(nil, "app", []Subscription{Event[*orderCreated]("orders.>")}, nil); err == nil {
 		t.Error("Event[*orderCreated] on orders.> is allowed, want an error because orderCreated publishes to orders.created")
 	}
-	if _, err := newListen(nil, "app", []Subscription{Event[orderCreated]("orders.processed")}); err != nil {
+	if _, err := newListen(nil, "app", []Subscription{Event[orderCreated]("orders.processed")}, nil); err != nil {
 		t.Error(err)
 	}
 }
 
 func TestSubscriptionsToOneSubjectNeedTheirOwnGroups(t *testing.T) {
 	h := func(context.Context, order) error { return nil }
-	if _, err := newListen(nil, "app", []Subscription{Subscribe("a", h), Subscribe("a", h)}); err == nil {
+	if _, err := newListen(nil, "app", []Subscription{Subscribe("a", h), Subscribe("a", h)}, nil); err == nil {
 		t.Error("two subscriptions to a in one group are allowed, want an error")
 	}
-	if _, err := newListen(nil, "app", []Subscription{Subscribe("a", h), Subscribe("a", h).Queue("audit"), Subscribe("a", h).Fanout()}); err != nil {
+	if _, err := newListen(nil, "app", []Subscription{Subscribe("a", h), Subscribe("a", h).Queue("audit"), Subscribe("a", h).Fanout()}, nil); err != nil {
 		t.Error(err)
+	}
+	if _, err := newListen(nil, "app", []Subscription{Subscribe("a", h)}, []Service{{Name: "billing", Subscriptions: []Subscription{Subscribe("a", h)}}}); err == nil {
+		t.Error("a subscription and a service's subscription to a in one group are allowed, want an error because nats:listen runs both")
+	}
+}
+
+// A process that runs only the billing service shares billing's messages
+// with a process that runs everything, and gets no other messages.
+func TestAServiceProcessSharesItsMessagesWithProcessesThatRunEverything(t *testing.T) {
+	s := runServer(t)
+	type counts struct{ orders, invoices, fanout atomic.Int64 }
+	process := func(c *counts) ([]Subscription, []Service) {
+		return []Subscription{
+			Subscribe("orders.created", func(context.Context, order) error { c.orders.Add(1); return nil }),
+		}, []Service{{Name: "billing", Subscriptions: []Subscription{
+			Subscribe("billing.invoice", func(context.Context, order) error { c.invoices.Add(1); return nil }).Concurrency(4),
+			Subscribe("billing.invoice", func(context.Context, order) error { c.fanout.Add(1); return nil }).Fanout(),
+		}}}
+	}
+	var everything, billing counts
+	subs, services := process(&everything)
+	listenWith(t, newApp(t, map[string]string{"NATS_URL": s.ClientURL()}), subs, services)
+	subs, services = process(&billing)
+	listenWith(t, newApp(t, map[string]string{"NATS_URL": s.ClientURL()}), subs, services, "--service=billing")
+
+	messages := make([]string, 40)
+	for i := range messages {
+		messages[i] = `{"n":1}`
+	}
+	send(t, s, "orders.created", messages...)
+	send(t, s, "billing.invoice", messages...)
+	waitFor(t, func() bool {
+		return everything.orders.Load()+billing.orders.Load() >= 40 &&
+			everything.invoices.Load()+billing.invoices.Load() >= 40 &&
+			everything.fanout.Load()+billing.fanout.Load() >= 80
+	})
+	time.Sleep(100 * time.Millisecond)
+	if everything.orders.Load() != 40 || billing.orders.Load() != 0 {
+		t.Errorf("handled %d and %d orders, want 40 in the process that runs everything and 0 in the billing process", everything.orders.Load(), billing.orders.Load())
+	}
+	if everything.invoices.Load()+billing.invoices.Load() != 40 || everything.invoices.Load() == 0 || billing.invoices.Load() == 0 {
+		t.Errorf("handled %d and %d invoices, want 40 shared by both processes", everything.invoices.Load(), billing.invoices.Load())
+	}
+	if everything.fanout.Load() != 40 || billing.fanout.Load() != 40 {
+		t.Errorf("fanned out %d and %d invoices, want 40 to each process", everything.fanout.Load(), billing.fanout.Load())
+	}
+}
+
+func TestListeningToAnUnknownServiceFails(t *testing.T) {
+	h := func(context.Context, order) error { return nil }
+	l, err := newListen(nil, "app", nil, []Service{{Name: "billing", Subscriptions: []Subscription{Subscribe("a", h)}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	flags := flag.NewFlagSet("nats:listen", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	l.Flags(flags)
+	if err := flags.Parse([]string{"--service=shipping"}); err == nil || !strings.Contains(err.Error(), "billing") {
+		t.Errorf("--service=shipping gives %v, want an error that lists billing", err)
+	}
+	for _, services := range [][]Service{
+		{{Name: "billing pay", Subscriptions: []Subscription{Subscribe("a", h)}}},
+		{{Name: "billing"}},
+		{{Name: "billing", Subscriptions: []Subscription{Subscribe("a", h)}}, {Name: "billing", Subscriptions: []Subscription{Subscribe("b", h)}}},
+	} {
+		if _, err := newListen(nil, "app", nil, services); err == nil {
+			t.Errorf("the services %+v are allowed, want an error", services)
+		}
 	}
 }
 
@@ -538,7 +620,7 @@ func TestReplayAndConfigureNeedAValidDurableSubscription(t *testing.T) {
 		Subscribe("a", h).Durable("a").Configure(func(c *jetstream.ConsumerConfig) { c.AckWait = 2 * time.Nanosecond }),
 		Subscribe("a", h).Durable("a").Configure(func(c *jetstream.ConsumerConfig) { c.BackOff = []time.Duration{time.Second, time.Nanosecond} }),
 	} {
-		if _, err := newListen(nil, "app", []Subscription{sub}); err == nil {
+		if _, err := newListen(nil, "app", []Subscription{sub}, nil); err == nil {
 			t.Errorf("%+v is allowed, want an error", sub)
 		}
 	}
@@ -618,7 +700,7 @@ func TestProcessesThatCreateAReplayingConsumerAtOnceAllStart(t *testing.T) {
 			client := newApp(t, env)
 			sub := Subscribe("payments.received", func(context.Context, order) error { return nil }).
 				Durable(fmt.Sprintf("replay-%d", round)).ReplayFrom(time.Now().Add(-time.Duration(i+1) * time.Minute))
-			l, err := newListen(laravel.ServicesOf[*conn](client.Context()), "app", []Subscription{sub})
+			l, err := newListen(laravel.ServicesOf[*conn](client.Context()), "app", []Subscription{sub}, nil)
 			if err != nil {
 				t.Fatal(err)
 			}

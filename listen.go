@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"flag"
 	"fmt"
 	"log/slog"
 	"reflect"
@@ -24,7 +25,8 @@ import (
 
 // Subscription handles the messages on a subject. Create one with
 // [Subscribe], [Event], [Reply] or [ReplyMany] and list it in
-// Config.Subscriptions. The nats:listen command runs every subscription.
+// Config.Subscriptions or a [Service]. The nats:listen command runs every
+// subscription, or with --service only those of the named services.
 //
 // Each subscription joins a queue group named after APP_NAME, so each
 // message goes to one nats:listen process of the application, however many
@@ -63,6 +65,8 @@ type Subscription struct {
 	// consumer holds the consumer settings, with the changes of configure,
 	// which newListen computes once.
 	consumer jetstream.ConsumerConfig
+	// service names the [Service] that the subscription is in, if any.
+	service string
 }
 
 // fanoutIdle is the default idle time of a durable fanout subscription's
@@ -270,19 +274,42 @@ func (s Subscription) Concurrency(n int) Subscription {
 	return s
 }
 
+// Service is a named group of subscriptions in Config.Services, so one
+// binary can run separate roles. nats:listen runs every service and every
+// subscription in Config.Subscriptions. nats:listen --service=Name runs
+// only the subscriptions of that service.
+//
+// A service doesn't change the subjects, queue groups or durable consumers
+// of its subscriptions. So the processes that run all subscriptions and
+// the processes that run one service share each message: each message
+// goes to one of them, unless the subscription fans out.
+type Service struct {
+	// Name selects the service in nats:listen --service=Name. Use letters,
+	// digits, - and _.
+	Name string
+	// Subscriptions are the subscriptions of the service.
+	Subscriptions []Subscription
+}
+
 // listenCommand is nats:listen, which runs the application's subscriptions
 // until the process is told to stop.
 type listenCommand struct {
 	conn          *conn
 	subscriptions []Subscription
+	// services are the names of the services, and selected are the names
+	// that --service gave. Without selected, nats:listen runs every
+	// subscription.
+	services []string
+	selected []string
 	// defaultName reports whether APP_NAME is Laravel's default, which
 	// other applications may also have.
 	defaultName bool
 }
 
-// newListen returns nats:listen for subscriptions, with each queue group
-// resolved, or an error that names the subscription to fix.
-func newListen(c *conn, appName string, subscriptions []Subscription) (*listenCommand, error) {
+// newListen returns nats:listen for subscriptions and the subscriptions of
+// services, with each queue group resolved, or an error that names the
+// subscription or service to fix.
+func newListen(c *conn, appName string, subscriptions []Subscription, services []Service) (*listenCommand, error) {
 	group := strings.Map(func(r rune) rune {
 		if 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9' || r == '-' || r == '_' {
 			return r
@@ -290,8 +317,27 @@ func newListen(c *conn, appName string, subscriptions []Subscription) (*listenCo
 		return '_'
 	}, appName)
 	l := &listenCommand{conn: c, defaultName: appName == "Laravel"}
+	all := slices.Clone(subscriptions)
+	for i, svc := range services {
+		switch {
+		case !bucketName.MatchString(svc.Name):
+			return nil, fmt.Errorf("laravelnats: Config.Services[%d] is named %q: use letters, digits, - and _", i, svc.Name)
+		case slices.Contains(l.services, svc.Name):
+			return nil, fmt.Errorf("laravelnats: two services are named %s: give each its own name", svc.Name)
+		case len(svc.Subscriptions) == 0:
+			return nil, fmt.Errorf("laravelnats: the service %s has no subscriptions: add them, or remove the service", svc.Name)
+		}
+		l.services = append(l.services, svc.Name)
+		for j, s := range svc.Subscriptions {
+			if (s.handle == nil && s.reply == nil) || s.subject == "" {
+				return nil, fmt.Errorf("laravelnats: Config.Services[%d].Subscriptions[%d] has no subject: make it with laravelnats.Subscribe", i, j)
+			}
+			s.service = svc.Name
+			all = append(all, s)
+		}
+	}
 	seen := map[[2]string]bool{}
-	for i, s := range subscriptions {
+	for i, s := range all {
 		switch {
 		case (s.handle == nil && s.reply == nil) || s.subject == "":
 			return nil, fmt.Errorf("laravelnats: Config.Subscriptions[%d] has no subject: make it with laravelnats.Subscribe", i)
@@ -362,12 +408,34 @@ func (*listenCommand) LongRunning() bool { return true }
 
 func (*listenCommand) WithTicks() bool { return true }
 
+// Flags adds --service, which selects the services to run and refuses a
+// name that no service has.
+func (l *listenCommand) Flags(flags *flag.FlagSet) {
+	flags.Func("service", "Run only the subscriptions of the service `name`. Repeat it to run more services", func(name string) error {
+		switch {
+		case len(l.services) == 0:
+			return errors.New("the app has no services: add them to Config.Services")
+		case !slices.Contains(l.services, name):
+			return fmt.Errorf("the app has no service named %q: use one of %s", name, strings.Join(l.services, ", "))
+		}
+		l.selected = append(l.selected, name)
+
+		return nil
+	})
+}
+
 // Run subscribes, then handles messages until ctx ends. It then drains
 // each subscription, so the messages the process already received are
 // handled, and returns once every handler finishes.
 func (l *listenCommand) Run(ctx context.Context, c *console.Console) error {
 	if len(l.subscriptions) == 0 {
-		return errors.New("laravelnats: there are no subscriptions: add them to Config.Subscriptions in laravelnats.Install")
+		return errors.New("laravelnats: there are no subscriptions: add them to Config.Subscriptions or Config.Services in laravelnats.Install")
+	}
+	subscriptions := l.subscriptions
+	if len(l.selected) > 0 {
+		subscriptions = slices.DeleteFunc(slices.Clone(subscriptions), func(s Subscription) bool {
+			return !slices.Contains(l.selected, s.service)
+		})
 	}
 	nc, err := l.conn.get()
 	if err != nil {
@@ -385,7 +453,7 @@ func (l *listenCommand) Run(ctx context.Context, c *console.Console) error {
 	// that is running when the process is told to stop can finish.
 	work := context.WithoutCancel(ctx)
 	var running sync.WaitGroup
-	stops := make([]func(), 0, len(l.subscriptions))
+	stops := make([]func(), 0, len(subscriptions))
 	var readers []*reader
 	defer func() {
 		for _, stop := range stops {
@@ -396,7 +464,7 @@ func (l *listenCommand) Run(ctx context.Context, c *console.Console) error {
 			r.remove(work)
 		}
 	}()
-	for _, s := range l.subscriptions {
+	for _, s := range subscriptions {
 		slots := make(chan struct{}, s.concurrency)
 		start := func(handle func()) {
 			slots <- struct{}{}
@@ -444,7 +512,11 @@ func (l *listenCommand) Run(ctx context.Context, c *console.Console) error {
 	if err := nc.Flush(); err != nil {
 		return fmt.Errorf("laravelnats: subscribe: %w", err)
 	}
-	c.Infof("Listening to %d NATS subscriptions.", len(stops))
+	if len(l.selected) > 0 {
+		c.Infof("Listening to %d NATS subscriptions of %s.", len(stops), strings.Join(l.selected, ", "))
+	} else {
+		c.Infof("Listening to %d NATS subscriptions.", len(stops))
+	}
 	<-ctx.Done()
 
 	return nil

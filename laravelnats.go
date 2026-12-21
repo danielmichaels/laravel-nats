@@ -79,6 +79,10 @@ type Config struct {
 
 	// Subscriptions are the subjects that the nats:listen command handles.
 	Subscriptions []Subscription
+	// Services are named groups of subscriptions. nats:listen runs them
+	// all, with Subscriptions, and nats:listen --service=Name runs only the
+	// named service. See [Service].
+	Services []Service
 	// EventsSubjects are the subjects that the package's events stream
 	// stores, for PublishDurable, DurablePublishable events, and durable
 	// subscriptions. Without subjects, the package creates no events stream.
@@ -298,7 +302,7 @@ func (p *Package) Register(app *laravel.Registrar) error {
 	} else {
 		app.Listeners(laravel.Listen(c.publishEvent), laravel.Listen(c.publishDurableEvent))
 	}
-	listen, err := newListen(c, app.Config().App.Name, cfg.Subscriptions)
+	listen, err := newListen(c, app.Config().App.Name, cfg.Subscriptions, cfg.Services)
 	if err != nil {
 		return err
 	}

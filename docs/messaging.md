@@ -143,6 +143,30 @@ laravelnats.Subscribe("orders.created", SendReceipt),
 laravelnats.Subscribe("orders.created", RecordAudit).Queue("audit"),
 ```
 
+### Run services separately
+
+One binary can run separate roles. Put subscriptions in a named service in `Config.Services`:
+
+```go
+laravelnats.Install(func(cfg *laravelnats.Config) {
+	cfg.Subscriptions = []laravelnats.Subscription{
+		laravelnats.Event[events.UserSignedUp]("users.signed_up"),
+	}
+	cfg.Services = []laravelnats.Service{
+		{Name: "billing", Subscriptions: []laravelnats.Subscription{
+			laravelnats.Reply("billing.invoice", Invoice).Concurrency(4),
+			laravelnats.Event[events.OrderPaid]("orders.paid").Durable("payments"),
+		}},
+	}
+})
+```
+
+`nats:listen` runs every subscription: those in `Config.Subscriptions` and those of every service. `nats:listen --service=billing` runs only the billing subscriptions. Repeat the option to run more services, such as `--service=billing --service=shipping`. `nats:listen` refuses a name that no service has, and lists the names.
+
+A service changes only which processes run its subscriptions. Its subscriptions keep their subjects, queue groups, durable consumers, [consumer settings](#consumer-settings) and `Concurrency`. So processes that run everything and processes that run only billing share the billing messages, and each message still goes to one process. With three `nats:listen` processes and two `nats:listen --service=billing` processes, each billing subscription has five instances and each other subscription has three. A `Fanout` subscription in a service reaches every process that runs it.
+
+Service names use letters, digits, `-` and `_`. The app refuses to start when two services have the same name, a service has no subscriptions, or a service's subscription shares a subject and queue group with another subscription.
+
 ### Strict decoding
 
 By default, a subscription ignores unknown fields and decodes missing fields as zero. So when another service renames a field, the handler gets a zero value and no error. Add `Strict()` to a subscription to reject a message with a field that the handler's type doesn't have:
