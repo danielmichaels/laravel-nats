@@ -54,6 +54,7 @@ type Subscription struct {
 	loops bool
 	// durable names the JetStream consumer of a durable subscription.
 	durable string
+	bind    *string
 	// tries is how many times a durable subscription handles a message
 	// before it gives up, and backoff is the wait before each retry.
 	tries   int
@@ -202,6 +203,14 @@ func (s Subscription) Durable(name string) Subscription {
 	s.backoff = []time.Duration{time.Second, 10 * time.Second, time.Minute, 5 * time.Minute}
 	s.ackWait = 30 * time.Second
 
+	return s
+}
+
+// Bind reads an existing durable pull consumer without managing its settings
+// or lifetime. It must use explicit acknowledgements and filter exactly the
+// subscription's subject. Use Bind instead of Durable, not together with it.
+func (s Subscription) Bind(name string) Subscription {
+	s.bind = &name
 	return s
 }
 
@@ -475,8 +484,13 @@ func newListen(c *conn, subscriptions []Subscription, services []Service) (*list
 		}
 	}
 	queues := map[[2]string]bool{}
-	consumers := map[[2]string]bool{}
 	for i, s := range all {
+		if s.bind != nil {
+			if *s.bind == "" || s.durable != "" || s.fanout || s.replay || s.configure != nil || s.queue != "" || s.reply != nil {
+				return nil, fmt.Errorf("laravelnats: Bind on %s needs an existing consumer name and a Subscribe or Event without Durable, Fanout, ReplayAll, ReplayFrom, Configure or Queue", s.subject)
+			}
+			s.durable = *s.bind
+		}
 		switch {
 		case s.patternErr != nil:
 			return nil, s.patternErr
@@ -494,7 +508,7 @@ func newListen(c *conn, subscriptions []Subscription, services []Service) (*list
 			return nil, fmt.Errorf("laravelnats: the subscription to %s replays stored messages but isn't durable: add Durable, or remove ReplayAll and ReplayFrom", s.subject)
 		case s.durable != "" && s.queue != "":
 			return nil, fmt.Errorf("laravelnats: the durable subscription to %s has a queue group: its consumer chooses the process for each message, so remove Queue", s.subject)
-		case s.durable != "":
+		case s.durable != "" && s.bind == nil:
 			if s.fanout && s.idle == 0 {
 				s.idle = fanoutIdle
 			}
@@ -502,22 +516,8 @@ func newListen(c *conn, subscriptions []Subscription, services []Service) (*list
 			if err != nil {
 				return nil, err
 			}
-			s.consumer = cfg
-			s.tries, s.ackWait = cfg.MaxDeliver, cfg.AckWait
-			if len(cfg.BackOff) > 0 {
-				// The server waits BackOff[n] for the nth delivery, so the
-				// process reports progress within the shortest one.
-				s.ackWait = slices.Min(cfg.BackOff)
-			}
-			if s.ackWait/3 <= 0 {
-				return nil, fmt.Errorf("laravelnats: the durable subscription to %s needs an AckWait or BackOff entries of at least 3 ns to report progress", s.subject)
-			}
-			if !s.fanout {
-				key := [2]string{s.subject, s.durable}
-				if consumers[key] {
-					return nil, fmt.Errorf("laravelnats: two subscriptions use the durable consumer %s: give each its own name", s.durable)
-				}
-				consumers[key] = true
+			if err := s.deliverySettings(cfg); err != nil {
+				return nil, err
 			}
 		case s.fanout && s.queue != "":
 			return nil, fmt.Errorf("laravelnats: the subscription to %s fans out and has the queue group %s: choose one", s.subject, s.queue)
@@ -594,6 +594,11 @@ func (l *listenCommand) Run(ctx context.Context, c *console.Console) error {
 	if err := l.conn.eventStream(ctx, nc); err != nil {
 		return err
 	}
+	failed := make(chan error, 1)
+	prepared, err := prepareReaders(ctx, nc, subscriptions, failed)
+	if err != nil {
+		return err
+	}
 
 	// Handlers keep the application but not the cancellation, so a handler
 	// that is running when the process is told to stop can finish.
@@ -617,7 +622,7 @@ func (l *listenCommand) Run(ctx context.Context, c *console.Console) error {
 		}
 	}
 	before := nc.LastError()
-	for _, s := range subscriptions {
+	for i, s := range subscriptions {
 		slots := make(chan struct{}, s.concurrency)
 		start := func(handle func()) {
 			slots <- struct{}{}
@@ -626,14 +631,15 @@ func (l *listenCommand) Run(ctx context.Context, c *console.Console) error {
 				handle()
 			})
 		}
-		if s.durable != "" {
-			r, err := consume(ctx, nc, s, func(msg jetstream.Msg, settled func(finished bool)) {
-				release := hold(s, msg)
-				start(func() { settled(settle(work, s, msg, release)) })
-			})
-			if err != nil {
+		if r := prepared[i]; r != nil {
+			r.handle = func(msg jetstream.Msg, settled func(finished bool)) {
+				release := hold(r.s, msg)
+				start(func() { settled(settle(work, r.s, msg, release)) })
+			}
+			if err := r.start(ctx, false); err != nil {
 				return err
 			}
+			r.watch.Go(func() { r.recreate(ctx) })
 			readers = append(readers, r)
 			stops = append(stops, r.stop)
 			continue
@@ -716,9 +722,12 @@ func (l *listenCommand) Run(ctx context.Context, c *console.Console) error {
 	} else {
 		c.Infof("Listening to %d NATS subscriptions.", len(stops))
 	}
-	<-ctx.Done()
-
-	return nil
+	select {
+	case <-ctx.Done():
+		return nil
+	case err := <-failed:
+		return err
+	}
 }
 
 // reader reads the consumer of a durable subscription. When the server
@@ -728,6 +737,8 @@ type reader struct {
 	js     jetstream.JetStream
 	stream string
 	s      Subscription
+	bound  jetstream.Consumer
+	fatal  chan<- error
 	// name is the consumer's name, which for a fanout subscription is
 	// unique to the process.
 	name   string
@@ -746,35 +757,60 @@ type reader struct {
 	unsettled map[uint64]bool
 }
 
-// consume creates or updates the durable consumer of s on the stream that
-// stores its subject, and passes each message to handle, which calls
-// settled once it acknowledges the message, terminates it, or asks for it
-// again.
-func consume(ctx context.Context, nc *nats.Conn, s Subscription, handle func(msg jetstream.Msg, settled func(finished bool))) (*reader, error) {
-	js, err := jetstream.New(nc)
-	if err != nil {
-		return nil, err
+// Resolve stream-scoped names before any handler can receive a message.
+func prepareReaders(ctx context.Context, nc *nats.Conn, subs []Subscription, fatal chan<- error) (map[int]*reader, error) {
+	readers := make(map[int]*reader)
+	seen := map[[2]string]bool{}
+	var js jetstream.JetStream
+	for i, s := range subs {
+		if s.durable == "" {
+			continue
+		}
+		if js == nil {
+			var err error
+			js, err = jetstream.New(nc)
+			if err != nil {
+				return nil, err
+			}
+		}
+		stream, err := js.StreamNameBySubject(ctx, s.subject)
+		switch {
+		case errors.Is(err, jetstream.ErrStreamNotFound):
+			return nil, fmt.Errorf("laravelnats: no stream stores %s, which the durable subscription %s reads: add the subject in Config.ConfigureEvents, or create a stream for it", s.subject, s.durable)
+		case err != nil:
+			return nil, fmt.Errorf("laravelnats: find the stream that stores %s: %w", s.subject, err)
+		}
+		r := &reader{
+			js: js, stream: stream, s: s, name: s.durable, fatal: fatal,
+			check: make(chan struct{}, 1), done: make(chan struct{}), unsettled: map[uint64]bool{},
+		}
+		if s.fanout {
+			r.name += "_" + nuid.Next()
+		}
+		key := [2]string{stream, r.name}
+		if seen[key] {
+			return nil, fmt.Errorf("laravelnats: two subscriptions use consumer %s on stream %s: give each its own name", r.name, stream)
+		}
+		seen[key] = true
+		if s.bind != nil {
+			r.bound, err = js.Consumer(ctx, stream, r.name)
+			if err != nil {
+				return nil, fmt.Errorf("laravelnats: bind to consumer %s on stream %s: %w", r.name, stream, err)
+			}
+			cfg := r.bound.CachedInfo().Config
+			if err := r.checkConsumer(cfg); err != nil {
+				return nil, err
+			}
+			if cfg.AckPolicy != jetstream.AckExplicitPolicy || cfg.HeadersOnly {
+				return nil, fmt.Errorf("laravelnats: Bind needs explicit acknowledgements and message bodies on consumer %s", r.name)
+			}
+			if err := r.s.deliverySettings(cfg); err != nil {
+				return nil, err
+			}
+		}
+		readers[i] = r
 	}
-	stream, err := js.StreamNameBySubject(ctx, s.subject)
-	switch {
-	case errors.Is(err, jetstream.ErrStreamNotFound):
-		return nil, fmt.Errorf("laravelnats: no stream stores %s, which the durable subscription %s reads: add the subject in Config.ConfigureEvents, or create a stream for it", s.subject, s.durable)
-	case err != nil:
-		return nil, fmt.Errorf("laravelnats: find the stream that stores %s: %w", s.subject, err)
-	}
-	r := &reader{
-		js: js, stream: stream, s: s, name: s.durable, handle: handle,
-		check: make(chan struct{}, 1), done: make(chan struct{}), unsettled: map[uint64]bool{},
-	}
-	if s.fanout {
-		r.name += "_" + nuid.Next()
-	}
-	if err := r.start(ctx, false); err != nil {
-		return nil, err
-	}
-	r.watch.Go(func() { r.recreate(ctx) })
-
-	return r, nil
+	return readers, nil
 }
 
 // start creates or updates the consumer and reads it. When resume is set,
@@ -793,14 +829,14 @@ func (r *reader) start(ctx context.Context, resume bool) error {
 	case r.s.replay:
 		cfg.DeliverPolicy, cfg.OptStartSeq, cfg.OptStartTime = jetstream.DeliverByStartTimePolicy, 0, &r.s.replayFrom
 	}
-	var consumer jetstream.Consumer
+	consumer := r.bound
 	var err error
 	if r.s.fanout {
 		// Each process has its own consumer, which it can create again, so
 		// one replica is enough.
 		cfg.Replicas = 1
 		consumer, err = r.js.CreateOrUpdateConsumer(ctx, r.stream, cfg)
-	} else {
+	} else if consumer == nil {
 		consumer, err = r.shared(ctx, cfg)
 	}
 	if err != nil {
@@ -811,7 +847,15 @@ func (r *reader) start(ctx context.Context, resume bool) error {
 	if !resume {
 		r.last = consumer.CachedInfo().Delivered.Stream
 	}
-	cc, err := consumer.Consume(r.receive, jetstream.PullMaxMessages(r.s.concurrency), jetstream.ConsumeErrHandler(r.failed))
+	batch := r.s.concurrency
+	if cfg.MaxRequestBatch > 0 {
+		batch = min(batch, cfg.MaxRequestBatch)
+	}
+	opts := []jetstream.PullConsumeOpt{jetstream.PullMaxMessages(batch), jetstream.ConsumeErrHandler(r.failed)}
+	if cfg.MaxRequestExpires > 0 {
+		opts = append(opts, jetstream.PullExpiry(min(cfg.MaxRequestExpires, jetstream.DefaultExpires)))
+	}
+	cc, err := consumer.Consume(r.receive, opts...)
 	if err != nil {
 		return fmt.Errorf("laravelnats: read the consumer %s: %w", r.name, err)
 	}
@@ -849,6 +893,32 @@ func (s Subscription) consumerConfig() (jetstream.ConsumerConfig, error) {
 	return cfg, nil
 }
 
+func (s *Subscription) deliverySettings(cfg jetstream.ConsumerConfig) error {
+	s.consumer = cfg
+	s.tries, s.ackWait = cfg.MaxDeliver, cfg.AckWait
+	if len(cfg.BackOff) > 0 {
+		s.ackWait = slices.Min(cfg.BackOff)
+	}
+	if s.ackWait/3 <= 0 {
+		return fmt.Errorf("laravelnats: the durable subscription to %s needs an AckWait or BackOff entries of at least 3 ns to report progress", s.subject)
+	}
+	return nil
+}
+
+func (r *reader) checkConsumer(cfg jetstream.ConsumerConfig) error {
+	if cfg.Durable != r.name {
+		return fmt.Errorf("laravelnats: consumer %s on stream %s is ephemeral: choose a durable consumer", r.name, r.stream)
+	}
+	filter := cfg.FilterSubject
+	if len(cfg.FilterSubjects) == 1 {
+		filter = cfg.FilterSubjects[0]
+	}
+	if filter != r.s.subject || len(cfg.FilterSubjects) > 1 {
+		return fmt.Errorf("laravelnats: consumer %s already uses a different subject filter: choose another durable name", r.name)
+	}
+	return nil
+}
+
 // shared creates the consumer that the application's processes share, or
 // updates it. The server refuses to change where a consumer starts, so a
 // consumer that exists keeps its start, even one that another process
@@ -859,11 +929,12 @@ func (r *reader) shared(ctx context.Context, cfg jetstream.ConsumerConfig) (jets
 		switch {
 		case err == nil:
 			info := existing.CachedInfo().Config
-			if info.FilterSubject != cfg.FilterSubject || len(info.FilterSubjects) != 0 {
-				return nil, fmt.Errorf("consumer %s already uses a different subject filter: choose another durable name", r.name)
+			if err := r.checkConsumer(info); err != nil {
+				return nil, err
 			}
+			cfg.FilterSubject, cfg.FilterSubjects = info.FilterSubject, info.FilterSubjects
 			cfg.DeliverPolicy, cfg.OptStartSeq, cfg.OptStartTime = info.DeliverPolicy, info.OptStartSeq, info.OptStartTime
-			return r.js.CreateOrUpdateConsumer(ctx, r.stream, cfg)
+			return r.js.UpdateConsumer(ctx, r.stream, cfg)
 		case !errors.Is(err, jetstream.ErrConsumerNotFound):
 			return nil, fmt.Errorf("read the consumer: %w", err)
 		}
@@ -886,6 +957,10 @@ func (r *reader) finished() uint64 {
 }
 
 func (r *reader) receive(msg jetstream.Msg) {
+	if r.bound != nil && !server.SubjectsCollide(r.s.subject, msg.Subject()) {
+		r.failBinding(fmt.Errorf("received %s outside filter %s", msg.Subject(), r.s.subject))
+		return
+	}
 	meta, err := msg.Metadata()
 	if !r.s.fanout || err != nil {
 		r.handle(msg, func(bool) {})
@@ -908,9 +983,20 @@ func (r *reader) receive(msg jetstream.Msg) {
 // failed asks recreate to check the consumer after an error that a deleted
 // consumer causes.
 func (r *reader) failed(_ jetstream.ConsumeContext, err error) {
+	if r.bound != nil && (errors.Is(err, jetstream.ErrConsumerDeleted) || errors.Is(err, jetstream.ErrBadRequest)) {
+		r.failBinding(err)
+		return
+	}
 	if errors.Is(err, nats.ErrNoResponders) || errors.Is(err, jetstream.ErrConsumerDeleted) ||
 		errors.Is(err, jetstream.ErrConsumerNotFound) || errors.Is(err, jetstream.ErrNoHeartbeat) {
 		r.recheck()
+	}
+}
+
+func (r *reader) failBinding(err error) {
+	select {
+	case r.fatal <- fmt.Errorf("laravelnats: lost bound consumer %s on stream %s: %w", r.name, r.stream, err):
+	default:
 	}
 }
 
@@ -932,6 +1018,10 @@ func (r *reader) recreate(ctx context.Context) {
 		}
 		if _, err := r.js.Consumer(ctx, r.stream, r.name); !errors.Is(err, jetstream.ErrConsumerNotFound) {
 			continue
+		}
+		if r.bound != nil {
+			r.failBinding(jetstream.ErrConsumerNotFound)
+			return
 		}
 		if err := r.start(ctx, true); err != nil {
 			slog.WarnContext(ctx, "the NATS consumer was deleted, and creating it again failed", "consumer", r.name, "stream", r.stream, "error", err)
@@ -1048,19 +1138,19 @@ func settle(ctx context.Context, s Subscription, msg jetstream.Msg, release func
 
 	span.SetStatus(codes.Error, "message failed")
 	ctx = logContext(ctx)
-	tries := s.tries
+	tries := max(1, s.tries)
 	if metaErr == nil {
 		tries = int(meta.NumDelivered)
 	}
-	if errors.As(err, new(permanent)) || tries >= s.tries {
+	if errors.As(err, new(permanent)) || s.tries > 0 && tries >= s.tries {
 		_ = msg.Term()
-		laravel.Report(ctx, fmt.Errorf("laravelnats: handle a message on %s, try %d of %d: %w", msg.Subject(), tries, s.tries, err))
+		laravel.Report(ctx, fmt.Errorf("laravelnats: handle a message on %s, try %d: %w", msg.Subject(), tries, err))
 		return true
 	}
 	slog.WarnContext(ctx, "a NATS message failed and will be tried again", "subject", msg.Subject(), "try", tries, "error", err)
 	// With a consumer BackOff, the server delivers again after BackOff[n]
 	// and adds that wait to a nak's delay, so leave the message unacknowledged.
-	if len(s.consumer.BackOff) == 0 {
+	if s.bind == nil && len(s.consumer.BackOff) == 0 {
 		_ = msg.NakWithDelay(s.backoff[min(max(tries, 1), len(s.backoff))-1])
 	}
 

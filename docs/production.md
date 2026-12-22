@@ -96,7 +96,8 @@ Grant only the permissions for the features each process uses. These examples as
 | Subscribe `laravel.queues.jobs.>` | Wake up on new jobs. Only needed with `NATS_QUEUE_BLOCK_FOR` |
 | Publish the subjects of your events, such as `orders.>` | Publish events. Only needed when you publish |
 | Publish the subjects you send requests to, such as `shipping.quote` | Send requests. Only needed with `Request` or `RequestMany` |
-| Publish `$JS.API.STREAM.NAMES` | Find the stream that stores a subject. Only needed with `Durable` |
+| Publish `$JS.API.STREAM.NAMES` | Find the stream that stores a subject for `Durable` or `Bind` |
+| Publish `$JS.API.CONSUMER.INFO.<stream>.<consumer>`, `$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>`, `$JS.ACK.<stream>.<consumer>.>` | Read and acknowledge messages with `Bind`. No consumer creation, update or deletion permission is needed |
 | Publish `$JS.API.STREAM.NAMES`, `$JS.API.STREAM.INFO.<stream>`, `$JS.API.STREAM.MSG.GET.<stream>` | Read the last sequence of a subject. Only needed with `LastSequence`. For a stream that allows direct get, publish `$JS.API.DIRECT.GET.<stream>.>` instead of the message get |
 | Subscribe the subjects of your subscriptions, such as `orders.processed` | Handle messages. Only needed for `nats:listen` |
 | Publish to the requester's inbox, or set `allow_responses` on the user | Allow one reply per advertised service for global discovery. For `ReplyMany`, allow all replies plus the final empty message |
