@@ -188,14 +188,18 @@ This example trusts the web process to identify the user. NATS checks which subj
 | May this connection speak for a user? | The NATS server | Only the web connection may publish `billing.*.credit.user.*`. |
 | May this user or service credit invoices in account 7? | Billing | A `finance` role in billing's own data. |
 
-These permissions illustrate the test setup for trusted internal clients. Narrow the billing wildcards, especially `$JS.API.>`, to the [operations the process needs](production.md#protect-request-and-reply-subjects) before deployment:
+These permissions illustrate the test setup for trusted internal clients. Narrow the wildcards, especially `$JS.API.>`, to the [operations the process needs](production.md#protect-request-and-reply-subjects) before deployment:
 
 | Connection | Publish | Subscribe |
 | --- | --- | --- |
+| Web with the local route | `tax.quote`, `billing.events.>`, `$JS.API.>` | `_INBOX.web.>` |
 | Web ingress | `billing.*.invoice`, `billing.*.credit.user.*` | `_INBOX.web.>` |
 | Finance desk for account 7 | `billing.7.credit.service.finance` | `_INBOX.finance.>` |
 | Billing | `tax.quote`, `billing.events.>`, `$JS.API.>`, responses | `billing.>`, `_INBOX.billing.>` |
 | Tax | responses | `tax.quote` |
+| Ledger | `$JS.API.>`, `$JS.ACK.LARAVEL_EVENTS.ledger_credits.>` | `_INBOX.ledger.>` |
+
+The web process needs both web rows while it moves from the local route to the ingress.
 
 Set the matching inbox prefix on each connection, such as `nats.CustomInboxPrefix("_INBOX.web")` in `cfg.NATSOptions`. Without separate prefixes, a connection that can read `_INBOX.>` can read the replies of other connections.
 
@@ -273,7 +277,7 @@ func (e InvoiceCredited) MessageID() string {
 }
 ```
 
-`CreditInvoice` checks the actor's role before it reads anything else. So a denied caller learns nothing about invoices or keys. It asks for tax only for a new credit. If the balance looks too low, it looks up the key again, because the same request may have just committed and lowered the balance. It writes the credit and the event first, then lowers the balance only if the balance still covers the credit and its tax. When the balance is too low, the transaction rolls back the credit and the event too.
+`CreditInvoice` checks the actor's role before it reads anything else. So a denied caller learns nothing about invoices or keys. It asks for tax only for a new credit. If the balance looks too low, it looks up the key again, because the same request may have just committed and lowered the balance. It does the same when the tax request fails. It writes the credit and the event first, then lowers the balance only if the balance still covers the credit and its tax. When the balance is too low, the transaction rolls back the credit and the event too.
 
 ```go
 type openInvoice struct {
@@ -282,7 +286,8 @@ type openInvoice struct {
 }
 
 func CreditInvoice(ctx context.Context, actor Actor, account int64, cmd CreditCommand) (Credit, error) {
-	if account <= 0 || cmd.InvoiceID <= 0 || cmd.Cents <= 0 || cmd.Reason == "" ||
+	if account <= 0 || cmd.InvoiceID <= 0 || cmd.Cents <= 0 ||
+		cmd.Reason == "" || len(cmd.Reason) > 255 ||
 		cmd.IdempotencyKey == "" || len(cmd.IdempotencyKey) > 100 {
 		return Credit{}, ErrInvalidCredit
 	}
@@ -314,6 +319,9 @@ func CreditInvoice(ctx context.Context, actor Actor, account int64, cmd CreditCo
 	tax, err := quoteTax(ctx, invoice.Country, cmd.Cents)
 	if err != nil {
 		laravel.Report(ctx, err)
+		if credit, err := previousCredit(ctx, account, cmd); !db.IsNotFound(err) {
+			return credit, err
+		}
 		return Credit{}, ErrTaxUnavailable
 	}
 	credit, err := db.TransactionValue(ctx, func(ctx context.Context) (Credit, error) {
@@ -382,7 +390,7 @@ func quoteTax(ctx context.Context, country string, cents int64) (int64, error) {
 }
 ```
 
-`CreditInvoice` reports the tax failure and returns `tax_unavailable`. It does not forward the tax service's code or description to its own callers. The tax service sees the account's country and an amount, never the user or the reason.
+`CreditInvoice` reports the tax failure. It returns `tax_unavailable` unless the same request has already committed. It does not forward the tax service's code or description to its own callers. The tax service sees the account's country and an amount, never the user or the reason.
 
 ### Layout 1: call the operation from a local route
 
@@ -566,13 +574,14 @@ The consumer is named `ledger_credits`. A receipts application with `APP_NAME=re
 | Invoice of another account or missing | `404` | `404` | `not_found` | No |
 | Same key with a different body | `409` | `409` | `idempotency_conflict` | No |
 | Credit and tax exceed the balance | `422` | `422` | `exceeds_balance` | No, rolled back |
-| Tax service fails, returns an invalid quote or times out | `503` | `503` | `tax_unavailable` | No |
+| Tax service fails, returns an invalid quote or times out | `503` | `503` | `tax_unavailable` | Not by this request. An earlier one with the same key may still commit. |
 | Billing offline | Not applicable | `503` | No responders | No |
 | Caller stops waiting | Not applicable | `504` | Timeout | Maybe. Retry with the same key. |
 
 ## Roll out a write
 
 1. Deploy the migration and the roles before any caller can reach the new code. Grant `finance` only to the users and services that need it.
-2. Start the billing listener while the route still calls `CreditInvoice`. Test each row of the table above with a native client, including a publish that the broker must deny.
-3. Switch the route to `RequestCredit`. Send the same key through the local route, the ingress and the native client, and check that billing returns one credit.
-4. Remove billing database access from the web process after rollback no longer needs it. Keep at least one process that runs `serve`, `queue:work` or `nats:listen` with the outbox enabled to publish committed events that missed the first publish.
+2. Start the billing listener, which creates the `LARAVEL_EVENTS` stream. Then start every consumer, such as the ledger and receipts, **before the first credit**. A new consumer skips the messages stored before it was created. To add one later, use [`ReplayAll`](messaging.md#replay), which reads only the messages that the stream still keeps.
+3. Open the route with `CreditInvoice`. Test each row of the table above with a native client, including a publish that the broker must deny.
+4. Switch the route to `RequestCredit`. Send the same key through the local route, the ingress and the native client, and check that billing returns one credit.
+5. After rollback no longer needs it, turn off the outbox in the web process, then remove its billing database access and the permissions of the local route. With the outbox on, the web process keeps trying to read `nats_outbox` and reports an error each time. Keep at least one billing process that runs `serve`, `queue:work` or `nats:listen` with the outbox enabled. It publishes the committed events that missed the first publish, including those from the web process.
