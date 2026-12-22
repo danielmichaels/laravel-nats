@@ -10,6 +10,7 @@ Register `laravelnats.Install()` in [bootstrap/app.go](../README.md#installation
 | `NATS_EMBEDDED_PORT` | The embedded server's loopback port | `4222` |
 | `NATS_EMBEDDED_DIR` | Where the embedded server keeps jobs | `storage/nats` |
 | `NATS_QUEUE` | The connection's default queue | `default` |
+| `NATS_INBOX_PREFIX` | Reply inbox prefix, such as `_INBOX.billing`, without a trailing dot or wildcard | `_INBOX` |
 | `NATS_QUEUE_BLOCK_FOR` | Seconds an idle `Reserve` waits for a push | `0` |
 | `NATS_CACHE_BUCKET` | The value bucket. Locks use `LARAVEL_LOCKS` by default and `LOCKS_<bucket>` for a custom bucket. | `LARAVEL_CACHE` |
 | `NATS_SESSION_BUCKET` | The sessions' key-value bucket | `LARAVEL_SESSIONS` |

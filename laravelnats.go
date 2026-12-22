@@ -51,6 +51,9 @@ type Config struct {
 	// Queue is the connection's default queue. NATS_QUEUE sets it, and it
 	// defaults to default.
 	Queue string
+	// InboxPrefix sets the connection's reply inbox prefix. NATS_INBOX_PREFIX
+	// sets it. An empty value keeps the NATS client's default.
+	InboxPrefix string
 
 	// Token authenticates with a token. NATS_TOKEN sets it.
 	Token string
@@ -183,6 +186,7 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		EmbeddedPort:  env.Int("NATS_EMBEDDED_PORT", nats.DefaultPort),
 		EmbeddedDir:   env.String("NATS_EMBEDDED_DIR", app.Config().App.StoragePath("nats")),
 		Queue:         env.String("NATS_QUEUE", "default"),
+		InboxPrefix:   env.String("NATS_INBOX_PREFIX", ""),
 		Token:         env.String("NATS_TOKEN", ""),
 		User:          env.String("NATS_USER", ""),
 		Password:      env.String("NATS_PASSWORD", ""),
@@ -377,6 +381,12 @@ func (cfg Config) options() ([]nats.Option, error) {
 	}
 
 	options := []nats.Option{nats.Name("laravel"), nats.ErrorHandler(warn)}
+	if cfg.InboxPrefix != "" {
+		if err := checkSubject(cfg.InboxPrefix); err != nil {
+			return nil, fmt.Errorf("laravelnats: NATS_INBOX_PREFIX: %w", err)
+		}
+		options = append(options, nats.CustomInboxPrefix(cfg.InboxPrefix))
+	}
 	if cfg.Embedded != nil {
 		options = append(options, nats.InProcessServer(cfg.Embedded))
 	}
