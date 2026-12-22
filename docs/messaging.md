@@ -126,6 +126,15 @@ Check `nats consumer info <stream> <name>` before deploying. The old prefix repl
 
 **A message that fails its last try stays in the stream.** v0.8.0 terminated it. If you collect dead letters, read the `MAX_DELIVERIES` advisory as well as `MSG_TERMINATED`.
 
+**The events stream has no age limit, and deduplicates for 2 minutes.** v0.8.0 deleted events after 7 days and dropped repeated message IDs for 5 minutes. An existing stream loses the old values when v0.9.0 first sets it up. To keep them, set both:
+
+```go
+cfg.EventsMaxAge = 7 * 24 * time.Hour
+cfg.ConfigureEvents = func(s *jetstream.StreamConfig) { s.Duplicates = 5 * time.Minute }
+```
+
+During a rolling upgrade, a v0.8.0 process that sets up the stream restores its 7-day limit and deletes older events.
+
 **The events stream keeps subjects that you no longer declare.** v0.8.0 removed them, which stopped other applications and older versions from storing their events. To stop storing a subject, delete it from your configuration, then remove it from the stream with `nats stream edit`. If a new subject partly overlaps a stored one, such as `*.paid` with `orders.*`, the server refuses both together and the listener does not start. Edit the subjects of the stream first.
 
 **Each kind of subscription has its own type, so invalid combinations no longer compile.** Most registrations stay the same. Change these:
@@ -415,7 +424,7 @@ nats stream add DEAD_LETTERS --defaults \
   --subjects '$JS.EVENT.ADVISORY.CONSUMER.MSG_TERMINATED.LARAVEL_EVENTS.>,$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.LARAVEL_EVENTS.>'
 ```
 
-Then read `DEAD_LETTERS` with a durable consumer. For each advisory, get the message at `stream_seq` from the stream that `stream` names, such as `nats stream get LARAVEL_EVENTS 1` or `GetMsg` in the `jetstream` package, and save it where you keep dead letters. Get it before the stream's age limit removes it, 7 days by default for `LARAVEL_EVENTS`.
+Then read `DEAD_LETTERS` with a durable consumer. For each advisory, get the message at `stream_seq` from the stream that `stream` names, such as `nats stream get LARAVEL_EVENTS 1` or `GetMsg` in the `jetstream` package, and save it where you keep dead letters. Get it before a stream limit removes it. `LARAVEL_EVENTS` has no limits by default.
 
 - **Capture both advisories.** `MAX_DELIVERIES` covers failed retries and a process that stops during the last try. `MSG_TERMINATED` covers rejected and undecodable messages. A durable fanout process deletes its consumer when it stops, so a message that fails during shutdown can produce neither.
 - **Consumer names end the subject.** The example uses `Durable("shop_charge")`. A fanout consumer's name ends with a random ID, so match consumers with `>`.
@@ -465,11 +474,19 @@ Stream age, size and count limits still apply to all three policies. `Queue("ima
 
 Set `s.Subjects` in `ConfigureEvents` to manage `LARAVEL_EVENTS`. Use `s.Name` for another name. The application can add subjects to an existing stream with that name and replace its limits if the retention policy and subject transform match. It keeps subjects that you did not declare, so a rolling deploy or another application does not lose events. Two processes that change the subjects at the same moment can still overwrite each other, so start one process first when you add a subject. Applications that share a stream also overwrite its limits, so use a separate name for each application. A durable publish to a managed subject fails if another stream receives it.
 
-Each process applies the configuration when `nats:listen` starts or on the first durable publish to the managed stream. Lowering `s.MaxAge` deletes older messages then. The default is 7 days. Set it to `0` for no age limit. If you set `s.MaxAge` below 5 minutes in the callback, also set `s.Duplicates` to that duration or less. Alternatively, set `cfg.EventsMaxAge` before the callback to shorten the default duplicate window automatically.
+Each process applies the configuration when `nats:listen` starts or on the first durable publish to the managed stream. Lowering `s.MaxAge` deletes older messages then.
+
+**The events stream has no age, size or count limit by default, as in JetStream.** It grows until the server or account runs out of JetStream storage, and then durable publishes fail. In production, set a limit. For example, to keep a week of events:
+
+```go
+cfg.EventsMaxAge = 7 * 24 * time.Hour
+```
+
+You can also set `s.MaxAge`, `s.MaxBytes` or `s.MaxMsgs` in `ConfigureEvents`.
 
 To read a stream that someone else owns, leave its subjects out of the managed stream. `Durable` finds it by subject, or by name with `Stream`. With no managed subjects, the package creates no events stream. The app refuses to start `nats:listen` when no stream stores a durable subscription's subject.
 
-- **`MessageID` deduplicates only within the stream's duplicate window.** The default is 5 minutes for `LARAVEL_EVENTS` and 2 minutes for streams you create yourself. A repeat after the window is stored again.
+- **`MessageID` deduplicates only within the stream's duplicate window.** The server default is 2 minutes, or the stream's age limit when that is shorter. A repeat after the window is stored again. Set `s.Duplicates` in `ConfigureEvents` for a longer window.
 - **A stream keeps messages only up to its limits.** A consumer that is down longer than the retention period misses older messages. At a size limit, the default discard policy deletes the oldest messages.
 
 [examples/events](../examples/events) runs a durable subscription, and [examples/stream](../examples/stream) demonstrates `Durable("name").Fanout()`, start positions and event retention.

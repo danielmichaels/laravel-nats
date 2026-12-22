@@ -313,13 +313,16 @@ func TestAnEventWithBothPublishMethodsFailsBeforeTheCommit(t *testing.T) {
 	}
 }
 
-func TestEventsMaxAgeSetsHowLongTheStreamKeepsMessages(t *testing.T) {
-	for name, want := range map[string]time.Duration{"default": 7 * 24 * time.Hour, "short": time.Minute, "unlimited": 0} {
+func TestEventsStreamUsesTheServerDefaultsUnlessEventsMaxAgeIsSet(t *testing.T) {
+	for name, want := range map[string]struct{ maxAge, duplicates time.Duration }{
+		"default": {0, 2 * time.Minute},
+		"short":   {time.Minute, time.Minute},
+	} {
 		t.Run(name, func(t *testing.T) {
 			s := runServer(t)
 			client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests, eventSubjects("payments.>"), func(cfg *Config) {
-				if name != "default" {
-					cfg.EventsMaxAge = want
+				if want.maxAge > 0 {
+					cfg.EventsMaxAge = want.maxAge
 				}
 			})
 			if err := PublishDurable(client.Context(), "payments.received", order{N: 1}); err != nil {
@@ -337,8 +340,9 @@ func TestEventsMaxAgeSetsHowLongTheStreamKeepsMessages(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := stream.CachedInfo().Config.MaxAge; got != want {
-				t.Errorf("the stream keeps messages for %v, want %v", got, want)
+			got := stream.CachedInfo().Config
+			if got.MaxAge != want.maxAge || got.Duplicates != want.duplicates {
+				t.Errorf("got max age %v and duplicate window %v, want %v and %v", got.MaxAge, got.Duplicates, want.maxAge, want.duplicates)
 			}
 		})
 	}

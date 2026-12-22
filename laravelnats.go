@@ -101,8 +101,8 @@ type Config struct {
 	EventsSubjects []string
 	// EventsStream defaults to LARAVEL_EVENTS.
 	EventsStream string
-	// EventsMaxAge defaults to 7 days. Zero keeps messages until the
-	// stream reaches another limit.
+	// EventsMaxAge is how long the events stream keeps messages. It defaults
+	// to zero, which sets no age limit, as in JetStream.
 	EventsMaxAge time.Duration
 
 	// CacheBucket defaults to LARAVEL_CACHE with locks in LARAVEL_LOCKS.
@@ -207,7 +207,6 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		TLSKey:        env.String("NATS_TLS_KEY", ""),
 		TLSFirst:      env.Bool("NATS_TLS_HANDSHAKE_FIRST", false),
 		EventsStream:  "LARAVEL_EVENTS",
-		EventsMaxAge:  7 * 24 * time.Hour,
 		Outbox:        env.Bool("NATS_OUTBOX", false),
 		CacheBucket:   env.String("NATS_CACHE_BUCKET", "LARAVEL_CACHE"),
 		SessionBucket: env.String("NATS_SESSION_BUCKET", "LARAVEL_SESSIONS"),
@@ -253,17 +252,12 @@ func (p *Package) Register(app *laravel.Registrar) error {
 	c.outbox = cfg.Outbox
 	c.propagateTraces = cfg.PropagateTraces
 	c.events = jetstream.StreamConfig{
-		Name:       cfg.EventsStream,
-		Subjects:   cfg.EventsSubjects,
-		Retention:  jetstream.LimitsPolicy,
-		Storage:    jetstream.FileStorage,
-		Replicas:   cfg.Driver.Replicas,
-		Duplicates: duplicateWindow,
-		MaxAge:     cfg.EventsMaxAge,
-	}
-	if cfg.EventsMaxAge > 0 {
-		// The server refuses a duplicate window longer than the max age.
-		c.events.Duplicates = min(duplicateWindow, cfg.EventsMaxAge)
+		Name:      cfg.EventsStream,
+		Subjects:  cfg.EventsSubjects,
+		Retention: jetstream.LimitsPolicy,
+		Storage:   jetstream.FileStorage,
+		Replicas:  cfg.Driver.Replicas,
+		MaxAge:    cfg.EventsMaxAge,
 	}
 	if cfg.ConfigureEvents != nil {
 		cfg.ConfigureEvents(&c.events)
