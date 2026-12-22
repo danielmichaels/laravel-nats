@@ -19,6 +19,7 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -85,7 +86,8 @@ type Config struct {
 	Services []Service
 	// EventsSubjects are the subjects that the package's events stream
 	// stores, for PublishDurable, DurablePublishable events, and durable
-	// subscriptions. Without subjects, the package creates no events stream.
+	// subscriptions. Use * for a token, not a {name}. Without subjects, the
+	// package creates no events stream.
 	EventsSubjects []string
 	// EventsStream defaults to LARAVEL_EVENTS.
 	EventsStream string
@@ -246,6 +248,11 @@ func (p *Package) Register(app *laravel.Registrar) error {
 	if cfg.ConfigureEvents != nil {
 		cfg.ConfigureEvents(&c.events)
 		requireAcknowledgements(&c.events)
+	}
+	for _, subject := range c.events.Subjects {
+		if strings.ContainsAny(subject, "{}") {
+			return fmt.Errorf("laravelnats: the events stream %s can't store %q: use * for a token, not a {name}", c.events.Name, subject)
+		}
 	}
 	d := newDriver(c, cfg.Driver)
 	cache := storeStream(cfg.CacheBucket, cfg.Driver.Replicas)
