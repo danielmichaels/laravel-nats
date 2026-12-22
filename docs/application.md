@@ -1,6 +1,6 @@
 # Call the same operation from HTTP and NATS
 
-Keep an operation local until another process needs it or you want to scale it separately. You can use the NATS drivers without any application subjects or listeners. This guide uses the named services and reply errors on the v0.8 development branch.
+Keep an operation local until another process needs it or you want to scale it separately. You can use the NATS drivers without any application subjects or listeners. This guide needs laravel-nats v0.8.0 or later.
 
 Suppose `GET /invoices/42` returns `{"id":42,"cents":1250}`. A trusted warehouse client needs the same lookup. HTTP can call Go directly while the warehouse uses NATS, or the web process can call the service and give up access to the billing database. Choose separately for each operation. These are alternatives, not required migration steps.
 
