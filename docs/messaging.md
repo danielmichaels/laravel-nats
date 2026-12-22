@@ -162,6 +162,20 @@ if err != nil {
 
 Supply one string or integer per name. Builders reject empty tokens, dots, wildcards, braces, whitespace and control characters. They cannot build a pattern containing anonymous wildcards. `Request`, `Publish`, `PublishDurable` and event publishing do not expand parameters. They refuse a subject with braces, so a pattern can't reach a handler as if it were a value. The events stream takes native subjects, such as `billing.*.paid`, and the app refuses to start when one has braces.
 
+To share one typed definition between callers and listeners, tag a struct with one exported string or integer field per name:
+
+```go
+type InvoiceSubject struct {
+	Account int64 `nats:"account"`
+}
+
+var invoices = laravelnats.MustPattern[InvoiceSubject]("billing.{account}.invoice")
+```
+
+Register `invoices.String()`, send to the result of `invoices.Build(InvoiceSubject{Account: 7})` and read `invoices.Params(ctx)` in the handler. `MustPattern` panics on an invalid declaration. `NewPattern` returns the error.
+
+Return an error from `Params` as it is. An invalid token, such as `07` or a number too large for the field, is already marked with `Reject`. A subscription to a different pattern is a mistake in the listener, so its error is not. Use string fields for identifiers that must retain their spelling.
+
 ### Run services separately
 
 One binary can run separate roles. Put subscriptions in a named service in `Config.Services`:
