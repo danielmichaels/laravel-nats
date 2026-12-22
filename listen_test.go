@@ -407,6 +407,46 @@ func TestADurableSubscriptionRetriesFailuresButNotBadMessages(t *testing.T) {
 	}
 }
 
+// One middleware guards the replies and the durable subscriptions of a
+// service, so setting a reply header must not lose a durable message, and a
+// permanent denial must keep its public code without a retry.
+func TestServiceMiddlewareWorksForRepliesAndDurableMessages(t *testing.T) {
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests, eventSubjects("jobs.>"))
+	var tries [2]atomic.Int64
+	middleware := func(ctx context.Context, next func(context.Context) error) error {
+		ReplyHeaders(ctx).Set("X-Served-By", "billing")
+		m, _ := MessageFrom(ctx)
+		switch m.Subject {
+		case "jobs.denied":
+			tries[0].Add(1)
+			fallthrough
+		case "quote.denied":
+			return Reject(&ReplyError{Code: "access_denied", Description: "Access denied"})
+		}
+		return next(ctx)
+	}
+	listenWith(t, client, nil, []Service{{Name: "billing", Middleware: []Middleware{middleware}, Subscriptions: []Subscription{
+		Reply("quote.*", func(_ context.Context, n int) (int, error) { return n, nil }),
+		Subscribe("jobs.*", func(context.Context, int) error { tries[1].Add(1); return nil }).Durable("jobs").Configure(fastRetries),
+	}}})
+	r, err := Request[int](client.Context(), "quote.allowed", 7)
+	if err != nil || r.Value != 7 || r.Header.Get("X-Served-By") != "billing" {
+		t.Errorf("got %+v, %v, want 7 with the middleware's header", r, err)
+	}
+	_, err = Request[int](client.Context(), "quote.denied", 7)
+	if se, ok := errors.AsType[*ServiceError](err); !ok || se.Code != "access_denied" || se.Description != "Access denied" {
+		t.Errorf("got %v, want access_denied", err)
+	}
+	send(t, s, "jobs.denied", "1")
+	send(t, s, "jobs.allowed", "1")
+	waitFor(t, func() bool { return tries[1].Load() >= 1 })
+	time.Sleep(300 * time.Millisecond)
+	if tries[0].Load() != 1 || tries[1].Load() != 1 {
+		t.Errorf("tried the denied message %d times and handled the allowed one %d times, want 1 and 1", tries[0].Load(), tries[1].Load())
+	}
+}
+
 // reportLog records the errors that an application reports.
 type reportLog struct {
 	mu     sync.Mutex

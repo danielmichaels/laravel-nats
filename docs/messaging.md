@@ -220,7 +220,13 @@ cfg.Services = []laravelnats.Service{
 }
 ```
 
-A middleware starts before the message is decoded, inside the listener's trace span. `ctx` carries `MessageFrom` and, in a reply, `ReplyHeaders`. Call `next` once and synchronously with `ctx` or a context derived from it, or return an error without calling it, such as a `*ReplyError` or `Reject`. Returning `nil` without calling `next` is a failure. A second call of `next` returns an error and runs nothing. A panic in a middleware is recovered, so outer middleware and the listener still finish. A deadline in a middleware only tells the handler to stop. It can't undo work the handler did.
+A middleware starts before the message is decoded, inside the listener's trace span. `ctx` carries `MessageFrom` and, in a reply, `ReplyHeaders`. Call `next` once and synchronously with `ctx` or a context derived from it, or return an error without calling it, such as `Reject` or a `*ReplyError`. Returning `nil` without calling `next` is a failure. A second call of `next` returns an error and runs nothing. A panic in a middleware is recovered, so outer middleware and the listener still finish. A deadline in a middleware only tells the handler to stop. It can't undo work the handler did.
+
+To deny a message for good, return `Reject` around a `*ReplyError`. A `Reply` caller gets the code, and a durable subscription drops the message without retries. A `*ReplyError` on its own gives the caller the same code, but a durable subscription [tries the message again](#retries):
+
+```go
+return laravelnats.Reject(&laravelnats.ReplyError{Code: "access_denied", Description: "Access denied"})
+```
 
 To only observe the work, return the error from `next`. The listener keeps the first failure, with its `*ReplyError` or `Reject` meaning, even when a middleware returns `nil` or another error. For example, if `next` fails and middleware returns `errors.Join(err, auditErr)`, the listener keeps the original outcome and reports the audit failure separately.
 
@@ -432,11 +438,11 @@ if err != nil {
 
 `Reply` and `ReplyMany` send an empty body and set `Nats-Service-Error-Code` and `Nats-Service-Error` on failure. Other reply headers remain public. Read `se.Code` on a `*laravelnats.ServiceError`, or `msg.Header.Get("Nats-Service-Error-Code")` on a raw NATS reply. In a stream, check for an error before treating an empty body as the end. The error can follow valid results.
 
-Both fields must be nonempty, single-line strings without control characters or surrounding whitespace. Codes are case-sensitive. A single `%w` wrapper preserves the public error without publishing the wrapper text. The outermost `Reject` or `*ReplyError` wins. Explicitly map joined errors and upstream `*ServiceError` values or the caller gets a generic `500`.
+Both fields must be nonempty, single-line strings without control characters or surrounding whitespace. Codes are case-sensitive. A single `%w` wrapper preserves the public error without publishing the wrapper text. The outermost `*ReplyError` wins. `Reject` keeps the code and description of a `*ReplyError` that it wraps. Explicitly map joined errors and upstream `*ServiceError` values or the caller gets a generic `500`.
 
 With `Cause`, the listener reports the typed error once through `laravel.Report`. Its text contains only the public code and description. The application's `Errors.Report` hook can inspect the cause with `errors.Is` or `errors.As`. Don't also report it manually. Laravel logs before calling the hook, so keep secrets out of public fields, headers and ordinary error messages.
 
-**Upgrading from v0.7:** `Reject(err)` now sends `400` with `request rejected`. A decoding failure sends `400` with `invalid request`. Neither is reported. The listener logs the reason as a warning with the subject. To keep a deliberate public rejection message, return a `*ReplyError` with code `"400"` and that description. Durable subscription retry rules are unchanged.
+**Upgrading from v0.7:** `Reject(err)` now sends `400` with `request rejected`, unless `err` is or wraps a `*ReplyError`. A decoding failure sends `400` with `invalid request`. Neither is reported. The listener logs the reason as a warning with the subject. To keep a deliberate public rejection message, return a `*ReplyError` with code `"400"` and that description, on its own or inside `Reject`. Durable subscription retry rules are unchanged.
 
 Ordinary errors, panics, invalid public errors, encoding failures and replies larger than the server's `max_payload` send `500` with `internal service error`. Laravel reports the failure locally. Even if a custom JSON marshaler returns a `*ReplyError`, only the local report can unwrap the encoding failure. The marshaler cannot choose the public code or description.
 
@@ -455,7 +461,7 @@ Use a Go function that checks access to the requested resource using an identity
 
 - In `Reply`, return a `*ReplyError` with a code such as `access_denied` that an HTTP controller can map to `403`.
 - In `ReplyMany`, check access inside the iterator before yielding any data. On denial, yield the error once and return. Start and finish tracing inside the iterator too. A `defer` in the function that returns the iterator runs before iteration starts.
-- In a durable `Subscribe`, use `Reject` for a permanent denial. Return a normal error if the policy service is temporarily unavailable. Let the listener handle retries and acknowledgements.
+- In a durable `Subscribe`, use `Reject` for a permanent denial. If replies share the check, wrap the `*ReplyError` in `Reject`. Return a normal error if the policy service is temporarily unavailable. Let the listener handle retries and acknowledgements.
 
 These checks run after decoding. They cannot hide a subject or prevent a client from publishing to it. Configure NATS account and subject permissions separately.
 

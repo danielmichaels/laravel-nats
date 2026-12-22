@@ -92,8 +92,9 @@ func (p permanent) Unwrap() error { return p.error }
 // Reject returns err marked as a bad message, for a handler or listener to
 // return when trying the message again can't help, such as a message that
 // fails a check. A durable subscription reports the message and drops it
-// at once, without retries. [Reply] and [ReplyMany] answer with code 400. Reject
-// returns nil when err is nil.
+// at once, without retries. [Reply] and [ReplyMany] answer with the code and
+// description of a [*ReplyError] that err is or wraps, and otherwise with
+// code 400. Reject returns nil when err is nil.
 func Reject(err error) error {
 	if err == nil {
 		return nil

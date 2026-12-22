@@ -743,19 +743,26 @@ func TestOnlyAnExplicitReplyErrorPublishesItsDescription(t *testing.T) {
 			case "invalid":
 				return 0, &ReplyError{Code: "403", Description: "private\r\nX-Extra: value", Cause: cause}
 			case "reject":
-				return 0, Reject(private)
+				return 0, Reject(errors.New("private reason"))
+			case "reject join":
+				return 0, Reject(errors.Join(private, errors.New("other failure")))
+			case "reject public":
+				return 0, Reject(fmt.Errorf("private wrapper: %w", &ReplyError{Code: "sold_out", Description: "Choose another product."}))
 			default:
 				_, err := Request[int](ctx, "upstream", 1)
 				return 0, err
 			}
 		}),
 	)
-	for _, which := range []string{"reject", "panic", "join", "invalid", "upstream"} {
+	for _, which := range []string{"reject", "reject join", "reject public", "panic", "join", "invalid", "upstream"} {
 		_, err := Request[int](client.Context(), "gateway", which)
 		code, description := "500", "internal service error"
-		if which == "reject" {
+		if strings.HasPrefix(which, "reject") {
 			client.AssertNothingReported()
 			code, description = "400", "request rejected"
+		}
+		if which == "reject public" {
+			code, description = "sold_out", "Choose another product."
 		}
 		if se, ok := errors.AsType[*ServiceError](err); !ok || se.Code != code || se.Description != description {
 			t.Errorf("%s: got %v, want %s %s", which, err, code, description)

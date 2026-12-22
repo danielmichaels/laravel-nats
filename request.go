@@ -42,6 +42,8 @@ func (e *ServiceError) Error() string {
 // Code and Description must be nonempty single lines without control characters
 // or surrounding whitespace. A non-nil Cause makes Laravel report the error.
 // The report can unwrap Cause, but neither Error nor the reply includes it.
+// A durable subscription tries a message again after a ReplyError, unless
+// [Reject] wraps it.
 type ReplyError struct {
 	Code        string
 	Description string
@@ -59,12 +61,14 @@ func internalReplyError(cause error) *ReplyError {
 }
 
 // Only follow single-error wrappers. A joined error doesn't say which
-// failure the handler intended to publish.
+// failure the handler intended to publish. [Reject] keeps the code of a
+// [ReplyError] that it wraps.
 func handlerError(err error) error {
+	rejected := false
 	for current := err; current != nil; current = errors.Unwrap(current) {
 		switch e := current.(type) {
 		case permanent:
-			return &ReplyError{Code: "400", Description: "request rejected", reason: err}
+			rejected = true
 		case *ReplyError:
 			if e == nil || !validReplyField(e.Code) || !validReplyField(e.Description) {
 				invalid := errors.New("laravelnats: invalid ReplyError code or description")
@@ -75,6 +79,9 @@ func handlerError(err error) error {
 			}
 			return e
 		}
+	}
+	if rejected {
+		return &ReplyError{Code: "400", Description: "request rejected", reason: err}
 	}
 	return err
 }
@@ -349,8 +356,8 @@ func decodeReply[T any](subject string, reply *nats.Msg) (Response[T], error) {
 // Reply returns a [Subscription] that answers each request on subject. It
 // decodes the request from JSON into a Req, calls handle, and replies with
 // the JSON encoding of its result. Return a *[ReplyError] for a public code
-// and description. A request that doesn't decode or a [Reject] gets a generic
-// 400, and its reason is logged as a warning. Other errors and panics are
+// and description. A request that doesn't decode, or a [Reject] of another
+// error, gets a generic 400, and its reason is logged as a warning. Other errors and panics are
 // reported and get a generic 500.
 // The application's nats:listen processes share requests by default.
 // Use [Subscription.Fanout] for one reply per listener. Replies can't be durable.
