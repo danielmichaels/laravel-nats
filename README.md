@@ -91,6 +91,8 @@ Live subscribers miss messages while offline. For work that needs to survive dow
 
 To ask another service for an answer, use `Request`. The [events example](examples/events) gets a shipping quote from Python.
 
+**Upgrading to v0.9.0?** `Reply` and `ReplyMany` now share requests with NATS micro responders in group `q`. `Subscribe` and `Event` still use `APP_NAME` by default. [Keep the old reply group during a rolling upgrade](docs/messaging.md#request-and-reply) to avoid handling requests twice.
+
 ```go
 reply, err := laravelnats.Request[ShippingQuote](ctx, "shipping.quote", map[string]int{"items": 3})
 if err != nil {

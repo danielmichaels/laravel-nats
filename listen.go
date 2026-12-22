@@ -34,9 +34,9 @@ import (
 // Config.Subscriptions or a [Service]. The nats:listen command runs every
 // subscription, or with --service only those of the named services.
 //
-// Each subscription joins a queue group named after APP_NAME, so each
-// message goes to one nats:listen process of the application, however many
-// run. Call [Subscription.Fanout] to give every process every message.
+// [Subscribe] and [Event] default to a queue group named after APP_NAME.
+// [Reply] and [ReplyMany] default to the NATS micro group "q". One listener
+// per group receives each message. Use [Subscription.Fanout] for every listener.
 type Subscription struct {
 	pattern     *subjectPattern
 	patternErr  error
@@ -245,8 +245,8 @@ func (s Subscription) ReplayFrom(t time.Time) Subscription {
 	return s
 }
 
-// Queue returns a copy of s that joins the queue group name instead of the
-// one named after APP_NAME. Give two subscriptions to the same subject
+// Queue returns a copy of s that joins the named queue group instead of
+// the default. Give two subscriptions to the same subject
 // different groups, so each gets every message.
 func (s Subscription) Queue(name string) Subscription {
 	s.queue = name
@@ -478,7 +478,7 @@ func newListen(c *conn, appName string, subscriptions []Subscription, services [
 			all = append(all, s)
 		}
 		if svc.Version != "" {
-			// Only explicit queues belong in endpoint names, even when they match APP_NAME.
+			// Only explicit queues belong in endpoint names, even when they match the default.
 			nameEndpoints(all[first:])
 		}
 	}
@@ -529,8 +529,10 @@ func newListen(c *conn, appName string, subscriptions []Subscription, services [
 			continue
 		case s.fanout && s.queue != "":
 			return nil, fmt.Errorf("laravelnats: the subscription to %s fans out and has the queue group %s: choose one", s.subject, s.queue)
-		case s.fanout:
-		case s.queue == "":
+		case s.fanout || s.queue != "":
+		case s.reply != nil:
+			s.queue = micro.DefaultQueueGroup
+		default:
 			s.queue = group
 		}
 		if !s.fanout {
@@ -600,8 +602,10 @@ func (l *listenCommand) Run(ctx context.Context, c *console.Console) error {
 	if err != nil {
 		return err
 	}
-	if l.defaultName {
-		c.Warn("APP_NAME is Laravel, so the queue groups and durable consumers may be shared with other apps' listeners, which would take some of the messages: set APP_NAME")
+	if l.defaultName && slices.ContainsFunc(subscriptions, func(s Subscription) bool {
+		return s.durable != "" || s.queue == "Laravel" && s.reply == nil
+	}) {
+		c.Warn("APP_NAME is Laravel, so event subscriptions may share queue groups or durable consumers with other apps: set APP_NAME")
 	}
 
 	if err := l.conn.eventStream(ctx, nc); err != nil {

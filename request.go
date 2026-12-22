@@ -359,7 +359,7 @@ func decodeReply[T any](subject string, reply *nats.Msg) (Response[T], error) {
 // and description. A request that doesn't decode, or a [Reject] of another
 // error, gets a generic 400, and its reason is logged as a warning. Other errors and panics are
 // reported and get a generic 500.
-// The application's nats:listen processes share requests by default.
+// By default, requests are shared with all responders in the NATS micro group "q".
 // Use [Subscription.Fanout] for one reply per listener. Replies can't be durable.
 func Reply[Req, Resp any](subject string, handle func(ctx context.Context, req Req) (Resp, error)) Subscription {
 	return reply(subject, func(ctx context.Context, req Req) iter.Seq2[Resp, error] {
@@ -372,6 +372,7 @@ func Reply[Req, Resp any](subject string, handle func(ctx context.Context, req R
 // ReplyMany sends each value from handle as a separate JSON reply. The first
 // error ends the stream with a service error. An empty message follows even
 // an empty or failed stream. Use [UntilEmpty] to stop reading at that marker.
+// Like [Reply], it defaults to the NATS micro group "q".
 // The caller's cancellation doesn't stop the handler.
 func ReplyMany[Req, Resp any](subject string, handle func(context.Context, Req) iter.Seq2[Resp, error]) Subscription {
 	s := reply(subject, handle)

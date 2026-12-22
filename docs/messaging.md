@@ -134,7 +134,9 @@ The `nats:listen` command runs the subscriptions. `laravel dev` doesn't start it
 go run . nats:listen
 ```
 
-Run as many `nats:listen` processes as you need. Each subscription joins a queue group named after `APP_NAME`, so each message goes to one process. `nats:listen` warns while `APP_NAME` is still `Laravel`, because other apps may have that name too and would then take some of the messages. `Fanout` gives every process every message, such as to clear a cache each process keeps. To subscribe twice to one subject, give one subscription its own group with `Queue("name")`.
+Live `Subscribe` and `Event` handlers join a queue group named after `APP_NAME`. NATS delivers each event to one listener per group. If three `billing` processes and two `shipping` processes listen on `orders.created`, one billing process and one shipping process handle each order. If both apps use `APP_NAME=Laravel`, only one of the five handles it. Give each app its own name and use the same name on all its replicas.
+
+Use `Fanout` to give every process every message, such as to clear a cache each process keeps. Use `Queue("name")` to choose a group explicitly. [Replies](#request-and-reply) default to `q` instead.
 
 **Handle one subject in two separate ways.** Without its own group, the audit handler would split the orders with the receipt handler instead of seeing all of them:
 
@@ -259,7 +261,7 @@ Each `nats:listen` process that runs the service is one instance with its own ID
 | Name | The service name as written, such as `billing`. Service names are shared by the whole NATS account, so give two apps on one account different service names |
 | Version | A semantic version without a `v` prefix, such as `1.4.0`. Read it from an environment variable to give every role the release version |
 | Description, Metadata | Returned by `nats micro info`. They need `Version` |
-| Endpoint name | The subject template with `_` between tokens, such as `billing_account_invoice` for `billing.{account}.invoice`. A `*` token becomes `any` and `>` becomes `all`. `Queue("east")` adds `_east` even when `APP_NAME=east`. `Fanout` adds `_fanout`. The default queue adds no suffix |
+| Endpoint name | The subject template with `_` between tokens, such as `billing_account_invoice` for `billing.{account}.invoice`. A `*` token becomes `any` and `>` becomes `all`. `Queue("east")` adds `_east`. An explicit `Queue("q")` adds `_q`. `Fanout` adds `_fanout`. The default queue adds no suffix |
 | Endpoint subject | The NATS subject the listener subscribes to, such as `billing.*.invoice` |
 | Endpoint metadata | `kind` is `reply` or `stream`. A `Fanout` reply has no queue group |
 
@@ -418,7 +420,9 @@ laravelnats.Reply("pricing.quote", func(ctx context.Context, req PriceRequest) (
 }),
 ```
 
-The app's `nats:listen` processes share the requests by default. A reply can use `Queue`, `Fanout`, `Concurrency`, and `Strict`, but not `Durable`.
+`Reply` and `ReplyMany` join `q` by default, the same queue group as `nats.go/micro`. One responder in that group handles each request, even across apps with different `APP_NAME` values. This applies with or without service discovery. Use different subjects for unrelated operations. A reply can use `Queue`, `Fanout`, `Concurrency`, and `Strict`, but not `Durable`.
+
+**Upgrading from v0.8.0.** The old default was the app's queue group. If you run `pizza` and `q` on the same subject, both groups handle each request even when the caller reads only one reply. For a rolling upgrade, set `.Queue("pizza")` on the new replies to keep the old group (use your actual group name). To switch to `q`, pause requests and drain all old responders before starting the new group. Check any queue-specific NATS permissions first. If separate apps each need to reply, give each a distinct explicit group.
 
 `Request` has no strict option, because the caller decodes the reply. To reject unknown fields in a reply, request a `jsontext.Value` and decode it with `json.RejectUnknownMembers(true)`:
 

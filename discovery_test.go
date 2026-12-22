@@ -172,11 +172,11 @@ func TestDiscoveryAdvertisesEachProcessThatRunsAService(t *testing.T) {
 	}
 	slices.Sort(endpoints)
 	want := []string{
-		"billing_account_invoice billing.*.invoice queue=pizza reply",
-		"billing_any_refund billing.*.refund queue=pizza reply",
-		"billing_history billing.history queue=pizza stream",
-		"billing_quote billing.quote queue=pizza reply",
-		"billing_quote_2 billing_quote queue=pizza reply",
+		"billing_account_invoice billing.*.invoice queue=q reply",
+		"billing_any_refund billing.*.refund queue=q reply",
+		"billing_history billing.history queue=q stream",
+		"billing_quote billing.quote queue=q reply",
+		"billing_quote_2 billing_quote queue=q reply",
 		"billing_quote_east billing.quote queue=east reply",
 		"billing_quote_fanout billing.quote queue= reply",
 		"billing_tax_another-app billing.tax queue=another-app reply",

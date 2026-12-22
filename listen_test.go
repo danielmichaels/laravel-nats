@@ -272,6 +272,13 @@ func TestAnEventThatPublishesToItsOwnSubscriptionIsRefused(t *testing.T) {
 
 func TestSubscriptionsToOneSubjectNeedTheirOwnGroups(t *testing.T) {
 	h := func(context.Context, order) error { return nil }
+	reply := Reply("a", func(_ context.Context, o order) (order, error) { return o, nil })
+	if _, err := newListen(nil, "app", []Subscription{reply, reply.Queue("q")}, nil); err == nil {
+		t.Error("a default reply and an explicit q reply would compete for requests")
+	}
+	if _, err := newListen(nil, "app", []Subscription{Subscribe("a", h), Subscribe("a", h).Queue("app")}, nil); err == nil {
+		t.Error("a default subscription and an explicit app subscription would compete for events")
+	}
 	if _, err := newListen(nil, "app", []Subscription{Subscribe("a", h), Subscribe("a", h)}, nil); err == nil {
 		t.Error("two subscriptions to a in one group are allowed, want an error")
 	}
