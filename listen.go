@@ -17,10 +17,14 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/nats-io/nuid"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 
 	laravel "go.laravel.com"
 	"go.laravel.com/console"
 	"go.laravel.com/event"
+	"go.laravel.com/tracing"
 )
 
 // Subscription handles the messages on a subject. Create one with
@@ -491,12 +495,17 @@ func (l *listenCommand) Run(ctx context.Context, c *console.Console) error {
 				return
 			}
 			start(func() {
+				ctx, span := startDelivery(work, s)
+				defer span.End()
 				if s.reply != nil {
-					respond(work, s, msg)
+					if err := respond(ctx, s, msg); err != nil {
+						span.SetStatus(codes.Error, "reply failed")
+					}
 					return
 				}
-				if err := handle(work, s, msg.Data, Message{Subject: msg.Subject, Header: msg.Header}); err != nil {
-					laravel.Report(work, fmt.Errorf("laravelnats: handle a message on %s: %w", msg.Subject, err))
+				if err := handle(ctx, s, msg.Data, Message{Subject: msg.Subject, Header: msg.Header}); err != nil {
+					span.SetStatus(codes.Error, "message failed")
+					laravel.Report(logContext(ctx), fmt.Errorf("laravelnats: handle a message on %s: %w", msg.Subject, err))
 				}
 			})
 		})
@@ -779,22 +788,54 @@ func hold(s Subscription, msg jetstream.Msg) (release func()) {
 	return func() { close(done) }
 }
 
+func startDelivery(ctx context.Context, s Subscription) (context.Context, tracing.Span) {
+	name := "nats.process"
+	if s.reply != nil {
+		name = "nats.reply"
+	}
+	ctx, span := tracing.Start(ctx, name)
+	if span.IsRecording() {
+		span.SetAttributes(attribute.String("messaging.system", "nats"), attribute.String("messaging.destination.template", s.subject))
+		if s.service != "" {
+			span.SetAttributes(attribute.String("nats.service", s.service))
+		}
+	}
+	return ctx, span
+}
+
+// Laravel copies error log lines into recording spans. Keep the IDs for
+// correlation without exporting the error text or the concrete subject.
+func logContext(ctx context.Context) context.Context {
+	if span := trace.SpanFromContext(ctx); span.IsRecording() {
+		return trace.ContextWithSpanContext(ctx, span.SpanContext())
+	}
+	return ctx
+}
+
 // settle handles msg of the durable subscription s, then acknowledges it,
 // tries it again later, or reports it and drops it after its last try. It
 // calls release once the handler returns, and reports whether the process
 // finished the message.
 func settle(ctx context.Context, s Subscription, msg jetstream.Msg, release func()) bool {
+	ctx, span := startDelivery(ctx, s)
+	defer span.End()
 	meta, metaErr := msg.Metadata()
+	if metaErr == nil && span.IsRecording() {
+		span.SetAttributes(attribute.Int64("nats.delivery.attempt", int64(meta.NumDelivered)))
+	}
 	err := handle(ctx, s, msg.Data(), Message{Subject: msg.Subject(), Header: msg.Headers(), Metadata: meta})
 	release()
 	if err == nil {
 		if err := msg.Ack(); err != nil {
-			laravel.Report(ctx, fmt.Errorf("laravelnats: acknowledge a message on %s: %w", msg.Subject(), err))
+			span.SetStatus(codes.Error, "acknowledgement failed")
+			laravel.Report(logContext(ctx), fmt.Errorf("laravelnats: acknowledge a message on %s: %w", msg.Subject(), err))
 			return false
 		}
 		return true
 	}
 
+	span.SetStatus(codes.Error, "message failed")
+	ctx = logContext(ctx)
 	tries := s.tries
 	if metaErr == nil {
 		tries = int(meta.NumDelivered)
