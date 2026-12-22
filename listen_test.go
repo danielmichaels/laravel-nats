@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,6 +23,7 @@ import (
 	"go.laravel.com/config"
 	"go.laravel.com/console"
 	"go.laravel.com/laraveltest"
+	"go.laravel.com/web"
 )
 
 type order struct {
@@ -361,6 +363,7 @@ func TestListeningToAnUnknownServiceFails(t *testing.T) {
 		{{Name: "billing pay", Subscriptions: []Subscription{Subscribe("a", h)}}},
 		{{Name: "billing"}},
 		{{Name: "billing", Subscriptions: []Subscription{Subscribe("a", h)}}, {Name: "billing", Subscriptions: []Subscription{Subscribe("b", h)}}},
+		{{Name: "billing", Subscriptions: []Subscription{Subscribe("a", h)}, Middleware: []Middleware{nil}}},
 	} {
 		if _, err := newListen(nil, "app", nil, services); err == nil {
 			t.Errorf("the services %+v are allowed, want an error", services)
@@ -422,6 +425,142 @@ func TestADurableSubscriptionRetriesFailuresButNotBadMessages(t *testing.T) {
 	if calls[1].Load() != 2 || calls[2].Load() != 3 || calls[3].Load() != 1 || badDecodes.Load() != 1 {
 		t.Errorf("handled the message that fails once %d times, the one that always fails %d times, the rejected one %d times, and decoded the bad one %d times, want 2, 3, 1, and 1",
 			calls[1].Load(), calls[2].Load(), calls[3].Load(), badDecodes.Load())
+	}
+}
+
+// One middleware guards the replies and the durable subscriptions of a
+// service, so setting a reply header must not lose a durable message, and a
+// permanent denial must keep its public code without a retry.
+func TestServiceMiddlewareWorksForRepliesAndDurableMessages(t *testing.T) {
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests, eventSubjects("jobs.>"))
+	var tries [2]atomic.Int64
+	middleware := func(ctx context.Context, next func(context.Context) error) error {
+		ReplyHeaders(ctx).Set("X-Served-By", "billing")
+		m, _ := MessageFrom(ctx)
+		switch m.Subject {
+		case "jobs.denied":
+			tries[0].Add(1)
+			fallthrough
+		case "quote.denied":
+			return Reject(&ReplyError{Code: "access_denied", Description: "Access denied"})
+		}
+		return next(ctx)
+	}
+	listenWith(t, client, nil, []Service{{Name: "billing", Middleware: []Middleware{middleware}, Subscriptions: []Subscription{
+		Reply("quote.*", func(_ context.Context, n int) (int, error) { return n, nil }),
+		Subscribe("jobs.*", func(context.Context, int) error { tries[1].Add(1); return nil }).Durable("jobs").Configure(fastRetries),
+	}}})
+	r, err := Request[int](client.Context(), "quote.allowed", 7)
+	if err != nil || r.Value != 7 || r.Header.Get("X-Served-By") != "billing" {
+		t.Errorf("got %+v, %v, want 7 with the middleware's header", r, err)
+	}
+	_, err = Request[int](client.Context(), "quote.denied", 7)
+	if se, ok := errors.AsType[*ServiceError](err); !ok || se.Code != "access_denied" || se.Description != "Access denied" {
+		t.Errorf("got %v, want access_denied", err)
+	}
+	send(t, s, "jobs.denied", "1")
+	send(t, s, "jobs.allowed", "1")
+	waitFor(t, func() bool { return tries[1].Load() >= 1 })
+	time.Sleep(300 * time.Millisecond)
+	if tries[0].Load() != 1 || tries[1].Load() != 1 {
+		t.Errorf("tried the denied message %d times and handled the allowed one %d times, want 1 and 1", tries[0].Load(), tries[1].Load())
+	}
+}
+
+// reportLog records the errors that an application reports.
+type reportLog struct {
+	mu     sync.Mutex
+	errors []error
+}
+
+func (r *reportLog) add(_ context.Context, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.errors = append(r.errors, err)
+}
+
+func (r *reportLog) all() []error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.errors)
+}
+
+// A middleware failure after the work succeeds must not retry the work. A
+// handler failure that a middleware hides must still retry it.
+func TestServiceMiddlewareSettlesDurableWorkOnce(t *testing.T) {
+	s := runServer(t)
+	var reports reportLog
+	client := laraveltest.New(t, laravel.Options{
+		Packages: []laravel.Package{Install(eventSubjects("jobs.>"))},
+		Errors:   web.Errors{Report: reports.add},
+	}, laraveltest.Env(map[string]string{"APP_NAME": "app", "NATS_URL": s.ClientURL()}))
+	late := errors.New("commit the audit row")
+	middleware := func(ctx context.Context, next func(context.Context) error) error {
+		m, _ := MessageFrom(ctx)
+		if m.Metadata == nil {
+			return Reject(errors.New("no metadata"))
+		}
+		if m.Subject == "jobs.denied" {
+			return Reject(errors.New("denied"))
+		}
+		err := next(ctx)
+		switch m.Subject {
+		case "jobs.late":
+			return late
+		case "jobs.panic":
+			panic("after the write")
+		case "jobs.hidden":
+			return nil
+		}
+		return err
+	}
+	var writes [4]atomic.Int64
+	sub := Subscribe("jobs.*", func(_ context.Context, n int) error {
+		if writes[n].Add(1) == 1 && n == 2 {
+			return errors.New("database unavailable")
+		}
+		return nil
+	}).Durable("ledger").Configure(fastRetries)
+	listenWith(t, client, nil, []Service{{Name: "billing", Middleware: []Middleware{middleware}, Subscriptions: []Subscription{sub}}})
+
+	send(t, s, "jobs.late", "0")
+	send(t, s, "jobs.panic", "1")
+	send(t, s, "jobs.hidden", "2")
+	send(t, s, "jobs.denied", "3")
+	nc, err := nats.Connect(s.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	js, err := jetstream.New(nc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	consumer, err := js.Consumer(t.Context(), "LARAVEL_EVENTS", "app_ledger")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool {
+		info, err := consumer.Info(t.Context())
+		return err == nil && info.NumAckPending == 0 && info.NumPending == 0 && info.AckFloor.Stream == 4 && writes[2].Load() == 2
+	})
+	time.Sleep(300 * time.Millisecond)
+	if got := [4]int64{writes[0].Load(), writes[1].Load(), writes[2].Load(), writes[3].Load()}; got != [4]int64{1, 1, 2, 0} {
+		t.Errorf("wrote %v, want the late and panic messages once, the hidden failure twice and the denied message never", got)
+	}
+	var lates, panics int
+	all := reports.all()
+	for _, err := range all {
+		if errors.Is(err, late) {
+			lates++
+		}
+		if strings.Contains(err.Error(), "after the write") {
+			panics++
+		}
+	}
+	if lates != 1 || panics != 1 || len(all) != 3 {
+		t.Errorf("got reports %v, want the late error, the panic and the denial once each", all)
 	}
 }
 
