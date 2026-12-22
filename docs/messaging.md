@@ -407,6 +407,8 @@ err = json.Unmarshal(raw.Value, &quote, json.RejectUnknownMembers(true))
 
 Pass `laravelnats.WithHeader("X-Request-ID", id)` to `Request` or `RequestMany`. Header names are case-sensitive. In the handler, read the request headers from `laravelnats.MessageFrom(ctx)` and set response metadata with `laravelnats.ReplyHeaders(ctx).Set("X-Carrier", "express")`. In `ReplyMany`, these response headers apply to subsequent replies until the handler changes or deletes them. The end marker carries no headers.
 
+Outside a NATS reply, such as when HTTP calls the same Go function or middleware runs around a `Subscribe`, `ReplyHeaders` returns empty headers that nothing sends. So you can set a header without checking for a reply.
+
 `Request` returns one `laravelnats.Response[T]`. `RequestMany` yields one per reply. Read the decoded value from `r.Value` and the headers from `r.Header`. The headers remain available when the service returns an error or the reply doesn't decode. A `*laravelnats.ServiceError` also carries the reply headers in `Header`. Treat incoming headers as untrusted input.
 
 To show a request and its reply in one trace across applications, set `NATS_PROPAGATE_TRACES=true` on trusted connections. The calls and handlers stay the same. See [Join traces across NATS](production.md#join-traces-across-nats) for what crosses the wire and the trust checks to do first.
