@@ -324,7 +324,7 @@ func (p *Package) Register(app *laravel.Registrar) error {
 	} else {
 		app.Listeners(laravel.Listen(c.publishEvent), laravel.Listen(c.publishDurableEvent))
 	}
-	listen, err := newListen(c, app.Config().App.Name, cfg.Subscriptions, cfg.Services)
+	listen, err := newListen(c, cfg.Subscriptions, cfg.Services)
 	if err != nil {
 		return err
 	}

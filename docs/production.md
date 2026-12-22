@@ -192,7 +192,7 @@ containers:
     args: ["nats:listen"]
 ```
 
-Run it in its own deployment only when message load and job load grow apart. To scale one group of subscriptions apart from the others, put them in a [service](messaging.md#run-services-separately) and run more listeners with `args: ["nats:listen", "--service=billing"]`. They share the billing messages with the listeners that run everything.
+Run it in its own deployment only when message load and job load grow apart. To scale one group of subscriptions apart from the others, put them in a [service](messaging.md#run-services-separately) and run more listeners with `args: ["nats:listen", "--service=billing"]`. Each new listener receives every plain billing event. Use a queue group or shared durable consumer to divide work among listeners.
 
 Check the listener separately from HTTP. Laravel's `/up` can return 200 even if the listener failed to start. Use a supervisor to restart `nats:listen` if it cannot connect at startup. If NATS denies a subscription, correct the subject or queue permissions before restarting.
 

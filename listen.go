@@ -34,9 +34,9 @@ import (
 // Config.Subscriptions or a [Service]. The nats:listen command runs every
 // subscription, or with --service only those of the named services.
 //
-// [Subscribe] and [Event] default to a queue group named after APP_NAME.
-// [Reply] and [ReplyMany] default to the NATS micro group "q". One listener
-// per group receives each message. Use [Subscription.Fanout] for every listener.
+// Each live [Subscribe] and [Event] receives every matching message.
+// Use [Subscription.Queue] to share work across listeners. [Reply] and
+// [ReplyMany] default to the NATS micro group "q".
 type Subscription struct {
 	pattern     *subjectPattern
 	patternErr  error
@@ -189,14 +189,12 @@ func loops(e any, subject string) bool {
 // Messages sent while no nats:listen runs wait in the stream. The
 // consumer starts with the messages stored after it is first created,
 // unless [Subscription.ReplayAll] or [Subscription.ReplayFrom] says
-// otherwise. Its name starts with APP_NAME, so another application that
-// uses the same name gets every message too.
+// otherwise. Listeners using the same name on the same stream share the
+// consumer, even across applications. Use distinct names for independent copies.
 // When the handler returns an error or panics, the message is tried again
 // after 1s, 10s, 1m, and 5m, and after the fifth try it is reported and
 // dropped. A message that doesn't decode, or whose handler returns an
 // error made with [Reject], is reported and dropped at once.
-// The application's nats:listen processes share the consumer, so each
-// message goes to one of them, unless the subscription also fans out.
 // Handlers must be idempotent, because a message can arrive twice.
 func (s Subscription) Durable(name string) Subscription {
 	s.durable = name
@@ -207,8 +205,8 @@ func (s Subscription) Durable(name string) Subscription {
 	return s
 }
 
-// Fanout returns a copy of s that gives every message to every nats:listen
-// process, such as to clear a cache that each process keeps.
+// Fanout gives every listener a copy. This is already the default for
+// live [Subscribe] and [Event] subscriptions. For replies it disables group q.
 //
 // A durable subscription that fans out gives each process its own consumer,
 // which starts with the messages stored after the process starts. The
@@ -245,9 +243,8 @@ func (s Subscription) ReplayFrom(t time.Time) Subscription {
 	return s
 }
 
-// Queue returns a copy of s that joins the named queue group instead of
-// the default. Give two subscriptions to the same subject
-// different groups, so each gets every message.
+// Queue joins a named queue group. NATS delivers each message to one
+// matching subscriber in each group, regardless of the application.
 func (s Subscription) Queue(name string) Subscription {
 	s.queue = name
 
@@ -294,9 +291,8 @@ func (s Subscription) Concurrency(n int) Subscription {
 // only the subscriptions of that service.
 //
 // A service doesn't change the subjects, queue groups or durable consumers
-// of its subscriptions. So the processes that run all subscriptions and
-// the processes that run one service share each message: each message
-// goes to one of them, unless the subscription fans out.
+// of its subscriptions. A plain subscription receives a copy in every
+// process that runs the service.
 type Service struct {
 	// Name selects the service in nats:listen --service=Name. Use letters,
 	// digits, - and _.
@@ -435,17 +431,13 @@ type listenCommand struct {
 	selected []string
 	// advertised are the services with a Version.
 	advertised []Service
-	// defaultName reports whether APP_NAME is Laravel's default, which
-	// other applications may also have.
-	defaultName bool
 }
 
 // newListen returns nats:listen for subscriptions and the subscriptions of
 // services, with each queue group resolved, or an error that names the
 // subscription or service to fix.
-func newListen(c *conn, appName string, subscriptions []Subscription, services []Service) (*listenCommand, error) {
-	group := natsName(appName)
-	l := &listenCommand{conn: c, defaultName: appName == "Laravel"}
+func newListen(c *conn, subscriptions []Subscription, services []Service) (*listenCommand, error) {
+	l := &listenCommand{conn: c}
 	all := slices.Clone(subscriptions)
 	for i, svc := range services {
 		switch {
@@ -482,7 +474,8 @@ func newListen(c *conn, appName string, subscriptions []Subscription, services [
 			nameEndpoints(all[first:])
 		}
 	}
-	seen := map[[2]string]bool{}
+	queues := map[[2]string]bool{}
+	consumers := map[[2]string]bool{}
 	for i, s := range all {
 		switch {
 		case s.patternErr != nil:
@@ -502,7 +495,6 @@ func newListen(c *conn, appName string, subscriptions []Subscription, services [
 		case s.durable != "" && s.queue != "":
 			return nil, fmt.Errorf("laravelnats: the durable subscription to %s has a queue group: its consumer chooses the process for each message, so remove Queue", s.subject)
 		case s.durable != "":
-			s.durable = group + "_" + s.durable
 			if s.fanout && s.idle == 0 {
 				s.idle = fanoutIdle
 			}
@@ -520,27 +512,24 @@ func newListen(c *conn, appName string, subscriptions []Subscription, services [
 			if s.ackWait/3 <= 0 {
 				return nil, fmt.Errorf("laravelnats: the durable subscription to %s needs an AckWait or BackOff entries of at least 3 ns to report progress", s.subject)
 			}
-			key := [2]string{"durable", s.durable}
-			if seen[key] {
-				return nil, fmt.Errorf("laravelnats: two subscriptions use the durable consumer %s: give each its own name", s.durable)
+			if !s.fanout {
+				key := [2]string{s.subject, s.durable}
+				if consumers[key] {
+					return nil, fmt.Errorf("laravelnats: two subscriptions use the durable consumer %s: give each its own name", s.durable)
+				}
+				consumers[key] = true
 			}
-			seen[key] = true
-			l.subscriptions = append(l.subscriptions, s)
-			continue
 		case s.fanout && s.queue != "":
 			return nil, fmt.Errorf("laravelnats: the subscription to %s fans out and has the queue group %s: choose one", s.subject, s.queue)
-		case s.fanout || s.queue != "":
-		case s.reply != nil:
+		case s.reply != nil && !s.fanout && s.queue == "":
 			s.queue = micro.DefaultQueueGroup
-		default:
-			s.queue = group
 		}
-		if !s.fanout {
+		if s.queue != "" {
 			key := [2]string{s.subject, s.queue}
-			if seen[key] {
+			if queues[key] {
 				return nil, fmt.Errorf("laravelnats: two subscriptions to %s share the queue group %s, so each would get only some messages: give one another group with Queue", s.subject, s.queue)
 			}
-			seen[key] = true
+			queues[key] = true
 		}
 		l.subscriptions = append(l.subscriptions, s)
 	}
@@ -548,8 +537,7 @@ func newListen(c *conn, appName string, subscriptions []Subscription, services [
 	return l, nil
 }
 
-// natsName replaces each character that a queue group or service name
-// can't have with _.
+// natsName converts a subject or queue to an endpoint name.
 func natsName(name string) string {
 	return strings.Map(func(r rune) rune {
 		if 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9' || r == '-' || r == '_' {
@@ -601,11 +589,6 @@ func (l *listenCommand) Run(ctx context.Context, c *console.Console) error {
 	nc, err := l.conn.get()
 	if err != nil {
 		return err
-	}
-	if l.defaultName && slices.ContainsFunc(subscriptions, func(s Subscription) bool {
-		return s.durable != "" || s.queue == "Laravel" && s.reply == nil
-	}) {
-		c.Warn("APP_NAME is Laravel, so event subscriptions may share queue groups or durable consumers with other apps: set APP_NAME")
 	}
 
 	if err := l.conn.eventStream(ctx, nc); err != nil {
@@ -876,6 +859,9 @@ func (r *reader) shared(ctx context.Context, cfg jetstream.ConsumerConfig) (jets
 		switch {
 		case err == nil:
 			info := existing.CachedInfo().Config
+			if info.FilterSubject != cfg.FilterSubject || len(info.FilterSubjects) != 0 {
+				return nil, fmt.Errorf("consumer %s already uses a different subject filter: choose another durable name", r.name)
+			}
 			cfg.DeliverPolicy, cfg.OptStartSeq, cfg.OptStartTime = info.DeliverPolicy, info.OptStartSeq, info.OptStartTime
 			return r.js.CreateOrUpdateConsumer(ctx, r.stream, cfg)
 		case !errors.Is(err, jetstream.ErrConsumerNotFound):

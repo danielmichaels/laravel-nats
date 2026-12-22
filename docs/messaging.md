@@ -10,10 +10,9 @@ Use Core NATS for live updates that can be missed. Use JetStream when subscriber
 | Tell other services something happened, and confirm storage | A `PublishDurableOn` event, with a stream that stores the subject | Yes |
 | Publish from a transaction, and keep the message through a crash after the commit | [Transactional outbox](outbox.md) with either publish method | Yes, in the database until it is published |
 | Send a message that isn't a Laravel event | `laravelnats.Publish`, or `laravelnats.PublishDurable` to store it | With `PublishDurable` |
-| Send each live message to one process in your app | `Subscribe` | No |
+| Send each live message to one member of a group | `Subscribe(...).Queue("workers")` | No |
 | Turn each message into a Laravel event | `Event[T]` | No |
-| Update state that every process keeps | `Subscribe(...).Fanout()` | No |
-| Handle one subject in two separate ways | `Subscribe(...).Queue("name")` | No |
+| Update state that every process keeps | `Subscribe` | No |
 | Handle slow messages in parallel | `Subscribe(...).Concurrency(n)` | No |
 | Share work across processes with retries after downtime | `Subscribe(...).Durable("name")` or `Event[T](...).Durable("name")` | Yes |
 | Update state that every process keeps, without losing messages during a network break | `Subscribe(...).Durable("name").Fanout()` | Yes |
@@ -108,6 +107,20 @@ In tests, which run with `APP_ENV=testing`, publishing does nothing, so tests ne
 
 To recover from a crash between commit and publish, enable the [transactional outbox](outbox.md).
 
+## Upgrade from v0.8.0
+
+`APP_NAME` no longer selects a queue group or prefixes a JetStream consumer name. Check the names on the server, including any queue or consumer permissions, before deploying.
+
+| Subscription | v0.9.0 default | Keep v0.8.0 delivery for `APP_NAME=shop` |
+| --- | --- | --- |
+| Live `Subscribe` or `Event` | Every matching subscriber gets a copy | Add `.Queue("shop")` to share work across replicas |
+| `Reply` or `ReplyMany` | One responder in `q` | Add `.Queue("shop")` to keep the old group |
+| `.Durable("payments")` | Consumer `payments` | Use `.Durable("shop_payments")` to resume the existing consumer |
+
+Keep the same group during a rolling upgrade. A plain subscription receives its own copy alongside a queue group, and two different groups both handle the same request. To switch groups, pause publishers and drain the old listeners before starting replacements. Explicit queue groups and `Fanout` still work.
+
+A different durable name starts a separate consumer with its own position. It can skip pending messages or replay old ones with `ReplayAll`. For durable fanout, check permissions for the new `name_<id>` prefix.
+
 ## Handle messages
 
 List the subjects to handle in `Install`. `Event` decodes each message from JSON and dispatches it as a Laravel event, so your listeners handle it. `Subscribe` calls a handler that takes a context and the decoded message, as a listener does:
@@ -116,8 +129,8 @@ List the subjects to handle in `Install`. `Event` decodes each message from JSON
 laravelnats.Install(func(cfg *laravelnats.Config) {
 	cfg.Subscriptions = []laravelnats.Subscription{
 		laravelnats.Event[events.OrderProcessed]("orders.processed"),
-		laravelnats.Subscribe("prices.updated", ForgetPrice).Fanout(),
-		laravelnats.Subscribe("images.uploaded", ResizeImage).Concurrency(8),
+		laravelnats.Subscribe("prices.updated", ForgetPrice),
+		laravelnats.Subscribe("images.uploaded", ResizeImage).Queue("images").Concurrency(8),
 	}
 })
 
@@ -134,14 +147,14 @@ The `nats:listen` command runs the subscriptions. `laravel dev` doesn't start it
 go run . nats:listen
 ```
 
-Live `Subscribe` and `Event` handlers join a queue group named after `APP_NAME`. NATS delivers each event to one listener per group. If three `billing` processes and two `shipping` processes listen on `orders.created`, one billing process and one shipping process handle each order. If both apps use `APP_NAME=Laravel`, only one of the five handles it. Give each app its own name and use the same name on all its replicas.
+Live `Subscribe` and `Event` use plain Core NATS subscriptions. Each matching subscription gets a copy, even when several run in the same process. If three billing processes listen on `orders.created`, all three receive each order. `Fanout()` is redundant here.
 
-Use `Fanout` to give every process every message, such as to clear a cache each process keeps. Use `Queue("name")` to choose a group explicitly. [Replies](#request-and-reply) default to `q` instead.
+Use `Queue("billing")` to send each order to one member of `billing`. Any NATS client on the same subject and group can share the work. [Replies](#request-and-reply) default to `q`.
 
-**Handle one subject in two separate ways.** Without its own group, the audit handler would split the orders with the receipt handler instead of seeing all of them:
+**Handle one subject in two separate ways.** Use separate groups so one process sends a receipt and one records the audit for each order:
 
 ```go
-laravelnats.Subscribe("orders.created", SendReceipt),
+laravelnats.Subscribe("orders.created", SendReceipt).Queue("receipts"),
 laravelnats.Subscribe("orders.created", RecordAudit).Queue("audit"),
 ```
 
@@ -198,7 +211,7 @@ laravelnats.Install(func(cfg *laravelnats.Config) {
 
 `nats:listen` runs every subscription: those in `Config.Subscriptions` and those of every service. `nats:listen --service=billing` runs only the billing subscriptions. Repeat the option to run more services, such as `--service=billing --service=shipping`. `nats:listen` refuses a name that no service has, and lists the names.
 
-A service changes only which processes run its subscriptions. Its subscriptions keep their subjects, queue groups, durable consumers, [consumer settings](#consumer-settings) and `Concurrency`. So processes that run everything and processes that run only billing share the billing messages, and each message still goes to one process. With three `nats:listen` processes and two `nats:listen --service=billing` processes, each billing subscription has five instances and each other subscription has three. A `Fanout` subscription in a service reaches every process that runs it.
+A service changes only which processes run its subscriptions. With three `nats:listen` processes and two `nats:listen --service=billing` processes, all five receive each plain billing event. They share `billing.invoice` requests in `q` and `orders.paid` messages through the `payments` consumer. Only the first three receive `users.signed_up`.
 
 Service names use letters, digits, `-` and `_`. The app refuses to start when two services have the same name, a service has no subscriptions, a service's subscription shares a subject and queue group with another subscription, a service has a `nil` middleware, a service has a [version](#discover-services) that is not a semantic version, or a service has a description or metadata without a version.
 
@@ -308,7 +321,9 @@ laravelnats.Install(func(cfg *laravelnats.Config) {
 })
 ```
 
-`Durable("payments")` creates a durable consumer on the stream that stores the subject. The consumer is named after `APP_NAME` and `payments`, such as `shop_payments`, so another app that also uses `Durable("payments")` gets every message too. Messages sent while no `nats:listen` runs wait in the stream. The consumer starts with the messages stored after it is first created, so adding a subscription doesn't replay old ones. The app's `nats:listen` processes share the consumer, so each message goes to one of them. A durable subscription can't use `Queue`.
+`Durable("payments")` uses the consumer `payments` on the stream that stores the subject. All readers of that consumer share work and acknowledgement state, even across apps. Use separate names for independent copies. The listener creates or updates the consumer settings and refuses to replace a different subject filter. A durable subscription can't use `Queue`.
+
+By default, a new consumer starts with messages stored after its creation. Messages sent while no listener runs wait in the stream. Restart with the same name to resume.
 
 ### Retries
 
@@ -365,7 +380,7 @@ nats stream add DEAD_LETTERS --defaults \
 Then read `DEAD_LETTERS` with a durable consumer. For each advisory, get the message at `stream_seq` from the stream that `stream` names, such as `nats stream get LARAVEL_EVENTS 1` or `GetMsg` in the `jetstream` package, and save it where you keep dead letters. Get it before the stream's age limit removes it, 7 days by default for `LARAVEL_EVENTS`.
 
 - **Capture `MAX_DELIVERIES` too.** When the process stops during the last try, nothing terminates the message. The server publishes a `MAX_DELIVERIES` advisory instead when the try times out.
-- **Consumer names end the subject.** A shared consumer is named after `APP_NAME` and the subscription, such as `shop_charge`. A fanout consumer's name ends with a random ID, so match consumers with `>`.
+- **Consumer names end the subject.** The example uses `Durable("shop_charge")`. A fanout consumer's name ends with a random ID, so match consumers with `>`.
 - **The reader needs permissions** to read `DEAD_LETTERS` and to publish `$JS.API.STREAM.MSG.GET.LARAVEL_EVENTS`.
 
 ### Replay
@@ -422,7 +437,7 @@ laravelnats.Reply("pricing.quote", func(ctx context.Context, req PriceRequest) (
 
 `Reply` and `ReplyMany` join `q` by default, the same queue group as `nats.go/micro`. One responder in that group handles each request, even across apps with different `APP_NAME` values. This applies with or without service discovery. Use different subjects for unrelated operations. A reply can use `Queue`, `Fanout`, `Concurrency`, and `Strict`, but not `Durable`.
 
-**Upgrading from v0.8.0.** The old default was the app's queue group. If you run `pizza` and `q` on the same subject, both groups handle each request even when the caller reads only one reply. For a rolling upgrade, set `.Queue("pizza")` on the new replies to keep the old group (use your actual group name). To switch to `q`, pause requests and drain all old responders before starting the new group. Check any queue-specific NATS permissions first. If separate apps each need to reply, give each a distinct explicit group.
+If separate apps each need to reply, give each a distinct explicit group. [Check the group before a rolling upgrade](#upgrade-from-v080).
 
 `Request` has no strict option, because the caller decodes the reply. To reject unknown fields in a reply, request a `jsontext.Value` and decode it with `json.RejectUnknownMembers(true)`:
 

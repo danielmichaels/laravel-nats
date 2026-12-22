@@ -163,7 +163,7 @@ Pass the incoming context through each call. The one-second budget limits the ca
 
 1. Start the listener while HTTP still uses `FindInvoice`. Compare the HTTP and native replies for an allowed invoice, a missing invoice and another account's invoice. Verify that the server denies the warehouse client permission to publish to another account's subject.
 2. Switch the route to `RequestInvoice`. Check the response with the listener offline. A wildcard observer can turn a no-responder error into a timeout. Restore the local call if necessary while the web process still has database access.
-3. Remove billing database access from the web process once rollback no longer requires it. Keep the billing listeners' `APP_NAME` and queue group stable when [scaling the service](messaging.md#run-services-separately).
+3. Remove billing database access from the web process once rollback no longer requires it. Keep the billing listeners in the same reply group when [scaling the service](messaging.md#run-services-separately).
 
 ## Protect a write
 
@@ -554,11 +554,11 @@ func RecordCredit(ctx context.Context, e InvoiceCredited) error {
 
 ```go
 cfg.Subscriptions = []laravelnats.Subscription{
-	laravelnats.Subscribe("billing.events.credited", RecordCredit).Durable("credits").ReplayAll(),
+	laravelnats.Subscribe("billing.events.credited", RecordCredit).Durable("ledger_credits").ReplayAll(),
 }
 ```
 
-The consumer is named `ledger_credits`. A receipts application with `APP_NAME=receipts` and the same subscription gets `receipts_credits` and its own copy of every message. One consumer's retries and downtime do not affect the other. JetStream delivers at least once, so a handler can see a credit again after it wrote it, such as when the acknowledgement is lost. Make each write idempotent, as `InsertOrIgnore` on a unique `credit_id` does here. See [Retries](messaging.md#retries) for the retry schedule.
+Use `Durable("receipts_credits")` in the receipts application so it gets its own copy of every message. If both apps use `ledger_credits`, they share the work. JetStream delivers at least once, so a handler can see a credit again after it wrote it, such as when the acknowledgement is lost. Make each write idempotent, as `InsertOrIgnore` on a unique `credit_id` does here. See [Retries](messaging.md#retries) for the retry schedule.
 
 **Reject redirected replies in every consumer.** The requester chooses the reply subject. Billing can publish to `billing.events.>`, so JetStream can store a reply addressed to `billing.events.credited`. The reply has no `Nats-Msg-Id`. Both ledger and receipts must reject messages without a positive credit ID and the matching outbox message ID. This check does not authenticate the publisher. Restrict publication to trusted producers and [isolate external callers](production.md#protect-request-and-reply-subjects).
 

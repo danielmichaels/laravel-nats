@@ -190,7 +190,7 @@ func TestDiscoveryAdvertisesEachProcessThatRunsAService(t *testing.T) {
 
 	reordered := slices.Clone(services[0].Subscriptions)
 	slices.Reverse(reordered)
-	l, err := newListen(nil, "another-app", nil, []Service{{Name: "billing", Version: "1.0.0", Subscriptions: reordered}})
+	l, err := newListen(nil, nil, []Service{{Name: "billing", Version: "1.0.0", Subscriptions: reordered}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,7 +208,7 @@ func TestDiscoveryAdvertisesEachProcessThatRunsAService(t *testing.T) {
 		wantNames = append(wantNames, name+" "+subject)
 	}
 	if !slices.Equal(renamed, wantNames) {
-		t.Errorf("another APP_NAME and order named the endpoints %q, want %q", renamed, wantNames)
+		t.Errorf("reordering named the endpoints %q, want %q", renamed, wantNames)
 	}
 }
 
