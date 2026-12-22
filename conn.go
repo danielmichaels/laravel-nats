@@ -36,6 +36,10 @@ type conn struct {
 	mu sync.Mutex
 	nc *nats.Conn
 
+	outboxMu     sync.Mutex
+	relaying     bool
+	relayPending func()
+
 	// eventsMu guards eventsReady. It is apart from mu, because setting up
 	// the stream waits for the server, and mu must not keep Connection
 	// waiting.

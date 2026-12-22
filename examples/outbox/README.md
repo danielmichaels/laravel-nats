@@ -18,18 +18,18 @@ curl 'localhost:8000/order?sku=mug'
 curl 'localhost:8000/outbox'
 ```
 
-The order and its `OrderPlaced` message are written in one transaction. `OrderPlaced` has `PublishDurableOn`, so its row is a durable publish. After the commit, the package publishes the message to `orders.placed`, waits until the `LARAVEL_EVENTS` stream stores it, and then deletes the row. So `nats:listen` logs `shipping the order`, and the outbox is empty. Now stop NATS and place another order:
+The app saves the order and its `OrderPlaced` message in one transaction. After commit, the web server publishes to `orders.placed` in the background. The row can still appear in `/outbox` until `LARAVEL_EVENTS` acknowledges it. The listener logs `shipping the order`. You only need the listener to see the consumer in action. The web server can deliver messages on its own. Now stop NATS and place another order:
 
 ```shell
 curl 'localhost:8000/order?sku=pen'
 curl 'localhost:8000/outbox'
 ```
 
-The order still succeeds, after about 5 seconds, while the publish waits for NATS. The web server logs that the message wasn't published, and `/outbox` shows the row that waits:
+The order succeeds without waiting for NATS. The web server reports the delivery error, and `/outbox` shows the pending message:
 
 ```text
 messages in the outbox: 1
 message 2 to orders.placed: durable publish, 0 failed attempts, next try at 12:36:13 UTC
 ```
 
-Stop the web server, as if it crashed. The outbox relay in `nats:listen` tries the row every 10 seconds and logs an error each time, but a try while NATS is down doesn't count as a failed attempt. Start NATS again. The relay publishes the row within about 10 seconds, and `nats:listen` logs `shipping the order` for the second order. The example keeps its database in `database.sqlite` and NATS in `storage/nats`.
+Stop the web server, as if it crashed. The built-in relay in `nats:listen` checks for work about every 10 seconds. A disconnected server does not count as a failed attempt. Start NATS again. The listener publishes the pending message when it is due and logs `shipping the order` for the second order. If the web server stopped mid-publish, its reservation expires after one minute. The example keeps its database in `database.sqlite` and NATS in `storage/nats`.

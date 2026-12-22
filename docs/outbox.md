@@ -1,6 +1,6 @@
 # Transactional outbox
 
-By default, a publish inside a database transaction runs after commit. If the app crashes between the two, the message is lost. The outbox saves the message alongside your database changes so another process can publish it later.
+The outbox saves outgoing messages in the same transaction as your database changes. Laravel publishes them in the background after commit. If the app crashes, it can resume delivery on restart. You don't need a separate worker or scheduler.
 
 ## Enable the outbox
 
@@ -17,10 +17,13 @@ Try the [SQLite example](../examples/outbox) to place an order while NATS is dow
 ## What happens on commit
 
 1. Inside a transaction, a publishing event, `Publish` or `PublishDurable` writes a row to `nats_outbox`. A rollback discards it. Invalid subjects, such as those containing spaces, fail immediately.
-2. After commit, the app publishes the message and deletes the row on success. A publish failure leaves the row for the relay. The transaction still succeeds.
-3. Every 10 seconds, processes running `serve`, `queue:work` or `nats:listen` look for rows older than 10 seconds. Keep at least one running to recover missed publishes.
+2. After commit, Laravel starts background delivery. The request can return before NATS receives the message. A successful commit means the database saved the message. It does not confirm delivery.
+3. The built-in relay reserves one row at a time and deletes it after a successful publish. Concurrent commits share one relay per connection. A stream rejection delays that message without blocking later messages.
+4. `serve`, `queue:work` and `nats:listen` also check for pending messages on startup and about every 10 seconds. Any one of these processes with the outbox enabled can recover messages from the same database.
 
-Outside a transaction, publishes bypass the outbox.
+Laravel waits for background work during graceful shutdown, up to `SERVER_SHUTDOWN_TIMEOUT`. A one-off command also waits on exit, but it does not run periodic retries. If no process is running, pending messages stay in the database until the next delivery pass. Custom hosts should call `app.WaitBackground(ctx)` before closing the app.
+
+Outside a transaction, publishes bypass the outbox. `Request` and `RequestMany` always send immediately.
 
 ## Delivery and retries
 
@@ -40,9 +43,8 @@ Handlers should tolerate duplicates and out-of-order delivery. A crash after pub
 
 Use the **default database connection**. On another connection, writes fail if the table is missing. Even if you create the table there, the relay won't recover its rows.
 
-The relay and the publisher that runs after commit lock the same rows so they can't publish a row concurrently, even after a long transaction.
+The relay releases the database lock before it waits for NATS, including on SQLite. It uses `available_at` to reserve a message for one minute. If the process stops during delivery, another process can retry after that minute. Keep host clocks in sync. A late acknowledgement cannot delete a newer reservation.
 
-- PostgreSQL 9.5+, MySQL 8.0+ and MariaDB 10.6+ support the required `SKIP LOCKED` clause.
-- SQLite holds the database write lock during publication, so other writes may have to wait.
+PostgreSQL 9.5+, MySQL 8.0+ and MariaDB 10.6+ support the required `SKIP LOCKED` clause. SQLite serializes writes while the relay reserves a row.
 
 [Back to laravel-nats](../README.md)
