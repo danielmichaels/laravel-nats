@@ -325,6 +325,28 @@ func TestAServiceProcessSharesItsMessagesWithProcessesThatRunEverything(t *testi
 	}
 }
 
+func TestListenerDoesNotAnnounceADeniedSubscription(t *testing.T) {
+	s := runServer(t, func(o *server.Options) {
+		o.Users = []*server.User{{Username: "warehouse", Password: "secret", Permissions: &server.Permissions{
+			Subscribe: &server.SubjectPermission{Deny: []string{"tax.quote"}},
+		}}}
+	})
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL(), "NATS_USER": "warehouse", "NATS_PASSWORD": "secret"})
+	h := func(context.Context, int) error { return nil }
+	l, err := newListen(laravel.ServicesOf[*conn](client.Context()), "tax", []Subscription{Subscribe("tax.quote", h), Subscribe("orders", h)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(client.Context(), 2*time.Second)
+	defer cancel()
+	var output strings.Builder
+	err = l.Run(ctx, console.New(nil, io.Discard, &output))
+	if !errors.Is(err, nats.ErrPermissionViolation) || !strings.Contains(err.Error(), "tax.quote") || strings.Contains(output.String(), "Listening") {
+		t.Fatalf("listener returned %v and printed %q", err, output.String())
+	}
+	listen(t, s, client, Subscribe("orders", h))
+}
+
 func TestListeningToAnUnknownServiceFails(t *testing.T) {
 	h := func(context.Context, order) error { return nil }
 	l, err := newListen(nil, "app", nil, []Service{{Name: "billing", Subscriptions: []Subscription{Subscribe("a", h)}}})
