@@ -687,9 +687,7 @@ func TestReplyReportsTheCauseWithoutForwardingPrivateDetails(t *testing.T) {
 			if e, ok := errors.AsType[*ReplyError](err); ok {
 				e.Description = "diagnostic detail"
 			}
-			if h := ReplyHeaders(ctx); h != nil {
-				h.Set("X-Diagnostic", "local only")
-			}
+			ReplyHeaders(ctx).Set("X-Diagnostic", "local only")
 		}},
 	}, laraveltest.Env(map[string]string{"NATS_URL": s.ClientURL()}))
 	cause := errors.New("private database address")

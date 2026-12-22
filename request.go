@@ -182,10 +182,12 @@ type replyHeadersKey struct{}
 // ReplyHeaders returns the headers a reply handler can set on its response.
 // In [ReplyMany], values persist across replies until changed or deleted.
 // The end marker carries no headers.
-// Outside a reply handler it returns nil.
+// Outside a reply handler it returns empty headers that nothing sends.
 func ReplyHeaders(ctx context.Context) nats.Header {
-	h, _ := ctx.Value(replyHeadersKey{}).(nats.Header)
-	return h
+	if h, ok := ctx.Value(replyHeadersKey{}).(nats.Header); ok {
+		return h
+	}
+	return nats.Header{}
 }
 
 // UntilEmpty stops [RequestMany] at the empty end marker sent by [ReplyMany].
