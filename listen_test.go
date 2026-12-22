@@ -435,7 +435,7 @@ func TestServiceMiddlewareSettlesDurableWorkOnce(t *testing.T) {
 		Errors:   web.Errors{Report: reports.add},
 	}, laraveltest.Env(map[string]string{"APP_NAME": "app", "NATS_URL": s.ClientURL()}))
 	late := errors.New("commit the audit row")
-	middleware := func(ctx context.Context, next Next) error {
+	middleware := func(ctx context.Context, next func(context.Context) error) error {
 		m, _ := MessageFrom(ctx)
 		if m.Metadata == nil {
 			return Reject(errors.New("no metadata"))

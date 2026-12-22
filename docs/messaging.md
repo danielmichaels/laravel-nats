@@ -169,10 +169,10 @@ type InvoiceSubject struct {
 	Account int64 `nats:"account"`
 }
 
-var invoices = laravelnats.MustSubject[InvoiceSubject]("billing.{account}.invoice")
+var invoices = laravelnats.MustPattern[InvoiceSubject]("billing.{account}.invoice")
 ```
 
-Register `invoices.Pattern()`, send to the result of `invoices.Build(InvoiceSubject{Account: 7})` and read `invoices.Params(ctx)` in the handler. `MustSubject` panics on an invalid declaration. `NewSubject` returns the error.
+Register `invoices.String()`, send to the result of `invoices.Build(InvoiceSubject{Account: 7})` and read `invoices.Params(ctx)` in the handler. `MustPattern` panics on an invalid declaration. `NewPattern` returns the error.
 
 Return an error from `Params` as it is. An invalid token, such as `07` or a number too large for the field, is already marked with `Reject`. A subscription to a different pattern is a mistake in the listener, so its error is not. Use string fields for identifiers that must retain their spelling. See a [typed credit contract](application.md#layout-2-let-a-native-client-call-billing) for a full example.
 
@@ -205,7 +205,7 @@ Service names use letters, digits, `-` and `_`. The app refuses to start when tw
 `Service.Middleware` runs around each message of the service's subscriptions, in every `nats:listen` process that runs them. The first entry runs outermost. Subscriptions in `Config.Subscriptions` and direct calls of a handler from HTTP or Go don't run it, so keep checks that every caller needs in the handler's Go function.
 
 ```go
-func Audit(ctx context.Context, next laravelnats.Next) error {
+func Audit(ctx context.Context, next func(context.Context) error) error {
 	msg, _ := laravelnats.MessageFrom(ctx)
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()

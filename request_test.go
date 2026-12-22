@@ -525,7 +525,7 @@ func TestNamedReplyTracesMiddlewareAndNestedRequests(t *testing.T) {
 	}
 	webApp, billing, tax := app(), app(), app()
 	stopTax := listen(t, s, tax, Reply("tax.quote", func(ctx context.Context, n int) (int, error) { return n / 10, nil }))
-	check := func(ctx context.Context, next Next) error {
+	check := func(ctx context.Context, next func(context.Context) error) error {
 		if Param(ctx, "account") != "7123" || Param(ctx, "actor") != "5342" {
 			return errors.New("missing parameters")
 		}
@@ -536,7 +536,7 @@ func TestNamedReplyTracesMiddlewareAndNestedRequests(t *testing.T) {
 		defer span.End()
 		return next(ctx)
 	}
-	sub := Reply(credit.Pattern(), func(ctx context.Context, n int) (int, error) {
+	sub := Reply(credit.String(), func(ctx context.Context, n int) (int, error) {
 		if fields, err := credit.Params(ctx); err != nil || fields != example {
 			return 0, errors.New("wrong credit parameters")
 		}
@@ -790,7 +790,7 @@ func TestAReplyThatIsTooLargeGetsAnError(t *testing.T) {
 	s := runServer(t, func(o *server.Options) { o.MaxPayload = 4096 })
 	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests)
 	large := strings.Repeat("x", 5000)
-	pass := func(ctx context.Context, next Next) error { return next(ctx) }
+	pass := func(ctx context.Context, next func(context.Context) error) error { return next(ctx) }
 	listenWith(t, client, []Subscription{
 		Reply("large.value", func(context.Context, int) (string, error) { return large, nil }),
 		Reply("large.header", func(ctx context.Context, _ int) (string, error) {
@@ -827,7 +827,7 @@ func TestServiceMiddlewareHoldsAReplyUntilItFinishes(t *testing.T) {
 			Errors:         web.Errors{Report: reports.add},
 		}, laraveltest.Env(map[string]string{"NATS_URL": s.ClientURL()}))
 		late := errors.New("private audit failure")
-		audit := func(ctx context.Context, next Next) error {
+		audit := func(ctx context.Context, next func(context.Context) error) error {
 			ReplyHeaders(ctx).Set("X-Request-Id", "r1")
 			_, span := tracing.Start(ctx, "audit")
 			defer span.End()
@@ -907,7 +907,7 @@ func TestServiceMiddlewareEndsAStreamWithOneError(t *testing.T) {
 	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests)
 	pause := make(chan struct{})
 	var closed atomic.Bool
-	flush := func(ctx context.Context, next Next) error {
+	flush := func(ctx context.Context, next func(context.Context) error) error {
 		err := next(ctx)
 		if !closed.Load() {
 			t.Error("the middleware returned before the iterator's cleanup ran")
@@ -990,7 +990,7 @@ func TestServiceMiddlewareKeepsTheFirstFailure(t *testing.T) {
 		order = append(order, s)
 	}
 	replaced := errors.New("private replacement")
-	outer := func(ctx context.Context, next Next) error {
+	outer := func(ctx context.Context, next func(context.Context) error) error {
 		step("outer")
 		err := next(ctx)
 		step("outer done")
@@ -1007,7 +1007,7 @@ func TestServiceMiddlewareKeepsTheFirstFailure(t *testing.T) {
 		}
 		return err
 	}
-	inner := func(ctx context.Context, next Next) error {
+	inner := func(ctx context.Context, next func(context.Context) error) error {
 		step("inner")
 		m, _ := MessageFrom(ctx)
 		switch m.Subject {

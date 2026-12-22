@@ -463,7 +463,7 @@ type CreditParams struct {
 	Actor   string `nats:"actor"`
 }
 
-var creditSubject = laravelnats.MustSubject[CreditParams]("billing.{account}.credit.{kind}.{actor}")
+var creditSubject = laravelnats.MustPattern[CreditParams]("billing.{account}.credit.{kind}.{actor}")
 
 func ReplyCredit(ctx context.Context, cmd CreditCommand) (Credit, error) {
 	params, err := creditSubject.Params(ctx)
@@ -496,7 +496,7 @@ cfg.Services = []laravelnats.Service{{
 	Name: "billing",
 	Subscriptions: []laravelnats.Subscription{
 		laravelnats.Reply(invoiceSubject, ReplyInvoice).Strict(),
-		laravelnats.Reply(creditSubject.Pattern(), ReplyCredit).Strict().Concurrency(4),
+		laravelnats.Reply(creditSubject.String(), ReplyCredit).Strict().Concurrency(4),
 	},
 }}
 ```

@@ -197,16 +197,16 @@ func Subject(pattern string, args ...any) (string, error) {
 	})
 }
 
-// Pattern binds named subject tokens to a struct. Construct it with [NewSubject]
-// or [MustSubject] and share it between callers and listeners.
+// Pattern binds named subject tokens to a struct. Construct it with [NewPattern]
+// or [MustPattern] and share it between callers and listeners.
 type Pattern[T any] struct {
 	p      *subjectPattern
 	fields []int
 }
 
-// NewSubject requires one exported string or integer field per named token,
+// NewPattern requires one exported string or integer field per named token,
 // tagged with its name, such as `nats:"account"`. It rejects anonymous wildcards.
-func NewSubject[T any](pattern string) (Pattern[T], error) {
+func NewPattern[T any](pattern string) (Pattern[T], error) {
 	var zero Pattern[T]
 	p, err := compilePattern(pattern)
 	if err != nil {
@@ -244,17 +244,17 @@ func NewSubject[T any](pattern string) (Pattern[T], error) {
 	return Pattern[T]{p, fields}, nil
 }
 
-// MustSubject is like [NewSubject] but panics on an invalid declaration.
-func MustSubject[T any](pattern string) Pattern[T] {
-	p, err := NewSubject[T](pattern)
+// MustPattern is like [NewPattern] but panics on an invalid declaration.
+func MustPattern[T any](pattern string) Pattern[T] {
+	p, err := NewPattern[T](pattern)
 	if err != nil {
 		panic(err)
 	}
 	return p
 }
 
-// Pattern returns the original pattern for registration with a listener.
-func (p Pattern[T]) Pattern() string { return p.p.original }
+// String returns the original pattern for registration with a listener.
+func (p Pattern[T]) String() string { return p.p.original }
 
 // Build substitutes params to form a concrete subject for a request or publish.
 func (p Pattern[T]) Build(params T) (string, error) {

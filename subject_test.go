@@ -24,7 +24,7 @@ const creditPattern = "billing.{account}.credit.{kind}.{actor}"
 const creditFilter = "billing.*.credit.*.*"
 const wire = "billing.7123.credit.user.5342"
 
-var credit = MustSubject[creditFields](creditPattern)
+var credit = MustPattern[creditFields](creditPattern)
 var example = creditFields{Account: 7123, Kind: "user", Actor: 5342}
 
 func TestSubjectContracts(t *testing.T) {
@@ -58,11 +58,11 @@ func TestSubjectContracts(t *testing.T) {
 		}
 	}
 	for _, sub := range []string{"x.{a}.{a}", "x.{bad", "x.{1}", "x.{}", "x.{actor}", "x.{account}.{kind}.{unknown}"} {
-		if _, e := NewSubject[creditFields](sub); e == nil {
+		if _, e := NewPattern[creditFields](sub); e == nil {
 			t.Error(sub)
 		}
 	}
-	if _, e := NewSubject[struct {
+	if _, e := NewPattern[struct {
 		V float32 `nats:"n"`
 	}]("n.{n}"); e == nil {
 		t.Error("float")
@@ -92,7 +92,7 @@ func TestSubjectNative(t *testing.T) {
 	app := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests, eventSubjects("seen.*"))
 	got := make(chan string, 1)
 	listenWith(t, app, nil, []Service{{Name: "billing", Subscriptions: []Subscription{
-		Reply(credit.Pattern(), func(ctx context.Context, q order) (string, error) {
+		Reply(credit.String(), func(ctx context.Context, q order) (string, error) {
 			p, e := credit.Params(ctx)
 			if e != nil {
 				return "", e
@@ -185,5 +185,5 @@ var routes = []struct {
 	{"Pairs", creditPattern, func(p creditFields) (string, error) {
 		return Subject(creditPattern, "account", p.Account, "kind", p.Kind, "actor", p.Actor)
 	}, readDynamic},
-	{"Typed", credit.Pattern(), credit.Build, credit.Params},
+	{"Typed", credit.String(), credit.Build, credit.Params},
 }

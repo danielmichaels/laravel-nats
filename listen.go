@@ -305,12 +305,9 @@ type Service struct {
 	Middleware []Middleware
 }
 
-// Next runs the rest of a [Middleware] chain and the handler with ctx. It
-// returns the first failure of the handler or of an inner middleware.
-type Next func(ctx context.Context) error
-
 // Middleware runs around one message of a [Service]. It starts before the
-// message is decoded. ctx carries [MessageFrom] and, in a reply,
+// message is decoded. next runs the inner middleware and the handler, and
+// returns their first failure. ctx carries [MessageFrom] and, in a reply,
 // [ReplyHeaders]. Call next once and synchronously with ctx or a context
 // derived from it, or return an error without calling it. A second call
 // returns an error and runs nothing. Returning nil without calling next is
@@ -322,7 +319,7 @@ type Next func(ctx context.Context) error
 // error from next. An error or panic after the work succeeds makes [Reply]
 // send an error instead of the value, ends a [ReplyMany] stream with an
 // error, and is reported without a retry of a durable message.
-type Middleware func(ctx context.Context, next Next) error
+type Middleware func(ctx context.Context, next func(ctx context.Context) error) error
 
 var (
 	errNextUsed    = errors.New("the middleware called next more than once")
