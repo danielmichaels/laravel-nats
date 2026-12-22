@@ -459,7 +459,10 @@ var creditSubject = laravelnats.MustSubject[CreditParams]("billing.{account}.cre
 
 func ReplyCredit(ctx context.Context, cmd CreditCommand) (Credit, error) {
 	params, err := creditSubject.Params(ctx)
-	if err != nil || (params.Kind != "user" && params.Kind != "service") {
+	if err != nil {
+		return Credit{}, err
+	}
+	if params.Kind != "user" && params.Kind != "service" {
 		return Credit{}, laravelnats.Reject(ErrInvalidCredit)
 	}
 	account, err := CustomerForAccount(ctx, params.Account)
