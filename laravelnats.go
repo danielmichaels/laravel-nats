@@ -137,6 +137,13 @@ type Config struct {
 	// Processes that run ticks publish the rows left by a crash.
 	// The package adds the table's migration. NATS_OUTBOX sets it.
 	Outbox bool
+	// PropagateTraces joins Laravel traces across NATS with the W3C
+	// traceparent header. Request sends the caller's trace, and Reply and
+	// ReplyMany subscriptions continue a trace that a request carries.
+	// Enable it only when every client that can publish to the
+	// application's reply subjects or read its requests is trusted.
+	// NATS_PROPAGATE_TRACES sets it.
+	PropagateTraces bool
 
 	// Driver holds the stream, subject, replicas, blocking time, and the
 	// callbacks of the stream and the lease bucket. NATS_QUEUE_BLOCK_FOR
@@ -191,6 +198,8 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		CacheBucket:   env.String("NATS_CACHE_BUCKET", "LARAVEL_CACHE"),
 		SessionBucket: env.String("NATS_SESSION_BUCKET", "LARAVEL_SESSIONS"),
 		FeatureBucket: env.String("NATS_FEATURE_BUCKET", "LARAVEL_FEATURES"),
+
+		PropagateTraces: env.Bool("NATS_PROPAGATE_TRACES", false),
 		Driver: Options{
 			Stream:   "LARAVEL_QUEUES",
 			Subject:  "laravel.queues",
@@ -220,6 +229,7 @@ func (p *Package) Register(app *laravel.Registrar) error {
 	c.shared = e
 	c.muted = app.Config().App.Env == config.Testing && !cfg.PublishInTests
 	c.outbox = cfg.Outbox
+	c.propagateTraces = cfg.PropagateTraces
 	c.events = jetstream.StreamConfig{
 		Name:       cfg.EventsStream,
 		Subjects:   cfg.EventsSubjects,

@@ -15,6 +15,7 @@ Register `laravelnats.Install()` in [bootstrap/app.go](../README.md#installation
 | `NATS_SESSION_BUCKET` | The sessions' key-value bucket | `LARAVEL_SESSIONS` |
 | `NATS_FEATURE_BUCKET` | The feature flags' key-value bucket | `LARAVEL_FEATURES` |
 | `NATS_OUTBOX` | Enable the [transactional outbox](outbox.md) | `false` |
+| `NATS_PROPAGATE_TRACES` | [Join traces across NATS](production.md#join-traces-across-nats) for `Request` and replies | `false` |
 
 Give each store its own bucket. The app rejects duplicate stream names at startup, including the queue and events streams and the `KV_` streams behind the buckets. On first use, a store refuses to change an existing stream unless its only subject is `$KV.<bucket>.>`.
 

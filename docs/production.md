@@ -2,13 +2,45 @@
 
 ## Trace listener work
 
-Use Laravel's tracing configuration (`OTEL_EXPORTER_OTLP_ENDPOINT` or `laravel.Options.TracerProvider`). Without a configured tracer, the listener records no spans. It does not install an exporter or read trace context from NATS headers.
+Use Laravel's tracing configuration (`OTEL_EXPORTER_OTLP_ENDPOINT` or `laravel.Options.TracerProvider`). Without a configured tracer, the listener records no spans. The package does not install an exporter. By default it does not send or read trace context in NATS headers, so each application starts its own traces.
+
+`Request` records a local `nats.request` span whenever Laravel tracing is active, even with propagation off. It does not record the outgoing subject. Pass the incoming context to nested requests to keep their local spans under the calling operation.
 
 `nats:listen` starts a span when a concurrency slot becomes available, before decoding. `nats.reply` covers one request, including all `ReplyMany` results and the end marker. `nats.process` covers one Core subscription or event delivery, or one durable attempt through settlement. A retry gets a new span. Pass the handler's `ctx` to Laravel queries and other instrumented work to see them as children.
 
 The listener records `messaging.system=nats`, the configured subscription pattern in `messaging.destination.template`, `nats.service` for a named service and `nats.delivery.attempt` when JetStream supplies it. Keep identifiers out of configured names. A failed attempt or error reply, including an expected rejection, sets error status with a fixed description. This does not change which errors Laravel reports.
 
 The listener keeps trace and span IDs on Laravel reports but passes a non-recording span to the report hook. This prevents Laravel from copying the listener's error logs into span events. Logs can still contain concrete subjects and internal errors. Application logs written with the handler context can become span events. Keep secrets out of them and use [typed reply errors](messaging.md#let-callers-choose-what-to-do-after-a-failure) to separate public descriptions from private causes.
+
+## Join traces across NATS
+
+Set `NATS_PROPAGATE_TRACES=true` or `cfg.PropagateTraces = true` to show a caller and the service that answers it in one trace. The setting applies to the application's NATS connection. Calls and handlers do not change. Laravel still owns tracing, sampling and export.
+
+When the setting is on:
+
+- `Request` sends the W3C `traceparent` of its local span. It adds no `tracestate`, baggage or identity headers. If the caller sets `traceparent` or `tracestate` with `WithHeader`, `Request` sends that header unchanged and adds nothing.
+- `Reply` and `ReplyMany` subscriptions continue the trace from one valid `traceparent`, in any letter case. A missing, invalid or repeated header starts a new trace. Laravel's sampler decides whether to record the span. The default sampler does not record an unsampled parent.
+- Without a configured tracer, the application sends and reads no trace context.
+- `RequestMany`, `Publish`, `PublishDurable`, `Subscribe`, `Event`, the outbox and the queue driver do not send or read trace context.
+
+If adding `traceparent` would exceed the server's `max_payload`, `Request` omits the automatic header. It keeps the caller's headers and records the local span.
+
+### Decide which connections to trust
+
+Sampling happens before middleware can authorize a request. Permission to call billing does not imply permission to choose sampling. Neither an account mapping nor a named actor parameter authenticates `traceparent`.
+
+Leave propagation off when trusted and untrusted callers reach the same subject. Separate credentials alone cannot tell a listener which requests to trust. To continue only gateway traces, give the gateway a private subject and export a different subject to customers. Run separate listeners with distinct credentials and enable propagation only on the private route. Check that imports, mappings and wildcard subscriptions keep the two routes separate.
+
+- **Enable it only when every client that can publish to the application's reply subjects is trusted.** That client chooses the parent trace and, with a parent-based sampler, whether your spans are recorded. Check direct permissions, imports, exports, subject mappings and wildcards. An account, service name or header in a message does not prove who sent it.
+- **Enable it only when every client that can read the application's requests may see its trace IDs.** A wildcard subscriber that only observes traffic also receives the header.
+- **At public HTTP ingress, ignore incoming trace headers.** Set Laravel's `Tracing.IgnoreIncomingTraces`, or remove `traceparent` and `tracestate` at a trusted proxy. Otherwise a browser can choose the trace ID and the sampling decision that NATS then carries.
+- Never use a trace ID to authorize work. In the handler, the header from `MessageFrom` is still untrusted input.
+
+### Check NATS server message tracing first
+
+nats-server 2.14 and later can trace a message that carries a sampled `traceparent` when the account sets `msg_trace` ([ADR-41](https://github.com/nats-io/nats-architecture-and-design/blob/main/adr/ADR-41.md)). The server then publishes a trace event to the account's destination. The event can include other headers of the message. If the publisher has no permission to publish to that destination, the server can refuse to deliver the request. The connection then logs a permissions error.
+
+The package never sets `Nats-Trace-Dest`, changes permissions or sends a request again. Before you enable the setting, send a sampled request with the real credentials. Make sure that it arrives and that only trusted users read the trace events. If you need application traces only, use an account without `msg_trace`. On server versions that you have tested, you can also set `Nats-Trace-Dest: trace disabled` yourself with `WithHeader`.
 
 ## Clusters
 

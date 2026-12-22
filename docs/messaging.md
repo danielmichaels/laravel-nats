@@ -335,6 +335,8 @@ Pass `laravelnats.WithHeader("X-Request-ID", id)` to `Request` or `RequestMany`.
 
 `Request` returns one `laravelnats.Response[T]`. `RequestMany` yields one per reply. Read the decoded value from `r.Value` and the headers from `r.Header`. The headers remain available when the service returns an error or the reply doesn't decode. A `*laravelnats.ServiceError` also carries the reply headers in `Header`. Treat incoming headers as untrusted input.
 
+To show a request and its reply in one trace across applications, set `NATS_PROPAGATE_TRACES=true` on trusted connections. The calls and handlers stay the same. See [Join traces across NATS](production.md#join-traces-across-nats) for what crosses the wire and the trust checks to do first.
+
 ### Let callers choose what to do after a failure
 
 An HTTP controller and a plain NATS client can call the same subject. Put checks that apply to both callers in the operation or its trusted service boundary. An HTTP middleware check alone cannot protect a direct request. A service name selects subscriptions, and a caller-supplied actor header proves no identity.
