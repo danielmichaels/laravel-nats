@@ -587,6 +587,7 @@ func (l *listenCommand) Run(ctx context.Context, c *console.Console) error {
 			r.remove(work)
 		}
 	}()
+	before := nc.LastError()
 	for _, s := range subscriptions {
 		slots := make(chan struct{}, s.concurrency)
 		start := func(handle func()) {
@@ -643,6 +644,15 @@ func (l *listenCommand) Run(ctx context.Context, c *console.Console) error {
 	}
 	if err := nc.Flush(); err != nil {
 		return fmt.Errorf("laravelnats: subscribe: %w", err)
+	}
+	// NATS sends subscription denials before the flush reply. The client
+	// records them on the shared connection, not in QueueSubscribe's error.
+	if err := nc.LastError(); errors.Is(err, nats.ErrPermissionViolation) && err != before {
+		for _, s := range subscriptions {
+			if s.durable == "" && strings.Contains(err.Error(), fmt.Sprintf("Subscription to %q", s.subject)) {
+				return fmt.Errorf("laravelnats: subscribe: %w", err)
+			}
+		}
 	}
 	if len(l.selected) > 0 {
 		c.Infof("Listening to %d NATS subscriptions of %s.", len(stops), strings.Join(l.selected, ", "))
