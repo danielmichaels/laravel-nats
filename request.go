@@ -360,13 +360,13 @@ func decodeReply[T any](subject string, reply *nats.Msg) (Response[T], error) {
 // error, gets a generic 400, and its reason is logged as a warning. Other errors and panics are
 // reported and get a generic 500.
 // By default, requests are shared with all responders in the NATS micro group "q".
-// Use [Subscription.Fanout] for one reply per listener. Replies can't be durable.
-func Reply[Req, Resp any](subject string, handle func(ctx context.Context, req Req) (Resp, error)) Subscription {
-	return reply(subject, func(ctx context.Context, req Req) iter.Seq2[Resp, error] {
+// Use [ReplySubscription.Fanout] for one reply per listener.
+func Reply[Req, Resp any](subject string, handle func(ctx context.Context, req Req) (Resp, error)) ReplySubscription {
+	return ReplySubscription{reply(subject, func(ctx context.Context, req Req) iter.Seq2[Resp, error] {
 		return func(yield func(Resp, error) bool) {
 			yield(handle(ctx, req))
 		}
-	})
+	})}
 }
 
 // ReplyMany sends each value from handle as a separate JSON reply. The first
@@ -374,13 +374,13 @@ func Reply[Req, Resp any](subject string, handle func(ctx context.Context, req R
 // an empty or failed stream. Use [UntilEmpty] to stop reading at that marker.
 // Like [Reply], it defaults to the NATS micro group "q".
 // The caller's cancellation doesn't stop the handler.
-func ReplyMany[Req, Resp any](subject string, handle func(context.Context, Req) iter.Seq2[Resp, error]) Subscription {
+func ReplyMany[Req, Resp any](subject string, handle func(context.Context, Req) iter.Seq2[Resp, error]) ReplySubscription {
 	s := reply(subject, handle)
 	s.streaming = true
-	return s
+	return ReplySubscription{s}
 }
 
-func reply[Req, Resp any](subject string, handle func(context.Context, Req) iter.Seq2[Resp, error]) Subscription {
+func reply[Req, Resp any](subject string, handle func(context.Context, Req) iter.Seq2[Resp, error]) subscription {
 	s := subscriptionFor(subject)
 	s.reply = func(ctx context.Context, msg *nats.Msg, strict bool, send func([]byte) error) error {
 		var req Req
@@ -411,7 +411,7 @@ func reply[Req, Resp any](subject string, handle func(context.Context, Req) iter
 // It sends a ReplyMany value at once, but holds a Reply value until the
 // middleware returns, so a later failure replaces it. A failure returns
 // the *ReplyError that the caller got, joined with any send error.
-func respond(ctx context.Context, s Subscription, msg *nats.Msg) error {
+func respond(ctx context.Context, s subscription, msg *nats.Msg) error {
 	out := nats.NewMsg(msg.Reply)
 	ctx = s.withMessage(ctx, Message{Subject: msg.Subject, Header: msg.Header})
 	handlerCtx := context.WithValue(ctx, replyHeadersKey{}, out.Header)

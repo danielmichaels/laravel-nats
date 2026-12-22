@@ -46,7 +46,7 @@ func newDiscovery(svc Service) *discovery {
 }
 
 // add advertises the reply s as an endpoint and returns its statistics.
-func (d *discovery) add(s Subscription) *micro.EndpointStats {
+func (d *discovery) add(s subscription) *micro.EndpointStats {
 	kind := "reply"
 	if s.streaming {
 		kind = "stream"
@@ -144,7 +144,7 @@ func (d *discovery) response(verb micro.Verb) ([]byte, error) {
 	}
 }
 
-func nameEndpoints(subs []Subscription) {
+func nameEndpoints(subs []subscription) {
 	var replies []int
 	names, templates := map[int]string{}, map[int]string{}
 	for i, s := range subs {

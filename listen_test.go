@@ -274,7 +274,7 @@ func TestOnlyPlainSubscriptionsCanRepeatWithoutAGroup(t *testing.T) {
 	if _, err := newListen(nil, []Subscription{reply, reply.Queue("q")}, nil); err == nil {
 		t.Error("a default reply and an explicit q reply would compete for requests")
 	}
-	if _, err := newListen(nil, []Subscription{Subscribe("a", h), Subscribe("a", h), Subscribe("a", h).Queue("audit"), Subscribe("a", h).Fanout()}, nil); err != nil {
+	if _, err := newListen(nil, []Subscription{Subscribe("a", h), Subscribe("a", h), Subscribe("a", h).Queue("audit")}, nil); err != nil {
 		t.Error(err)
 	}
 	grouped := Subscribe("a", h).Queue("billing")
@@ -847,7 +847,7 @@ func TestADurableFanoutGivesEachProcessEveryMessage(t *testing.T) {
 	s := runServer(t)
 	env := map[string]string{"NATS_URL": s.ClientURL()}
 	var got [2]atomic.Int64
-	sub := func(i int) Subscription {
+	sub := func(i int) DurableSubscription {
 		return Subscribe("prices.changed", func(_ context.Context, o order) error { got[i].Add(int64(o.N)); return nil }).Durable("prices").Fanout()
 	}
 	stopOther := listen(t, s, newApp(t, env, eventSubjects("prices.>")), sub(1))
@@ -858,7 +858,7 @@ func TestADurableFanoutGivesEachProcessEveryMessage(t *testing.T) {
 		cfg.NATSOptions = append(cfg.NATSOptions, nats.SetCustomDialer(dialer), nats.ReconnectWait(50*time.Millisecond))
 	})
 	away := sub(0)
-	away.idle = time.Second
+	away.s.idle = time.Second
 	listen(t, s, client, away)
 	send(t, s, "prices.changed", `{"n":10}`)
 	waitFor(t, func() bool { return got[0].Load() == 110 })
@@ -923,6 +923,12 @@ func TestAConfiguredFanoutConsumerIsCreatedAgain(t *testing.T) {
 	}
 }
 
+func startAt(t time.Time) func(*jetstream.ConsumerConfig) {
+	return func(c *jetstream.ConsumerConfig) {
+		c.DeliverPolicy, c.OptStartTime = jetstream.DeliverByStartTimePolicy, &t
+	}
+}
+
 func TestADurableSubscriptionCanReplayStoredMessages(t *testing.T) {
 	s := runServer(t)
 	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests, eventSubjects("payments.>"))
@@ -943,9 +949,9 @@ func TestADurableSubscriptionCanReplayStoredMessages(t *testing.T) {
 	}
 
 	listen(t, s, client,
-		Subscribe("payments.received", record(&existing)).Durable("existing").ReplayAll(),
-		Subscribe("payments.received", record(&all)).Durable("all").ReplayAll(),
-		Subscribe("payments.received", record(&since)).Durable("since").ReplayFrom(from))
+		Subscribe("payments.received", record(&existing)).Durable("existing"),
+		Subscribe("payments.received", record(&all)).Durable("all"),
+		Subscribe("payments.received", record(&since)).Durable("since").Configure(startAt(from)))
 	waitFor(t, func() bool { return existing.Load() >= 3 && all.Load() >= 3 && since.Load() >= 2 })
 	time.Sleep(100 * time.Millisecond)
 	if existing.Load() != 3 || all.Load() != 3 || since.Load() != 2 {
@@ -953,23 +959,17 @@ func TestADurableSubscriptionCanReplayStoredMessages(t *testing.T) {
 	}
 }
 
-func TestReplayAndConfigureNeedAValidDurableSubscription(t *testing.T) {
+func TestInvalidNamesAndConsumerSettingsAreRefused(t *testing.T) {
 	h := func(context.Context, order) error { return nil }
 	for _, sub := range []Subscription{
+		nil,
+		Subscribe("a", h).Queue(""),
+		Subscribe("a", h).Durable(""),
+		Subscribe("a", h).Durable("a").Configure(func(c *jetstream.ConsumerConfig) { c.DeliverSubject = "out" }),
 		Subscribe("a", h).Bind("PAY", ""),
 		Subscribe("a", h).Bind("", "a"),
-		Subscribe("a", h).Bind("PAY", "a").Stream("PAY"),
-		Subscribe("a", h).Stream("PAY"),
-		Subscribe("a", h).Bind("PAY", "a").Durable("a"),
-		Subscribe("a", h).Bind("PAY", "a").Queue("q"),
-		Subscribe("a", h).Bind("PAY", "a").Fanout(),
-		Subscribe("a", h).Bind("PAY", "a").ReplayAll(),
-		Subscribe("a", h).Bind("PAY", "a").Configure(fastRetries),
-		Subscribe("a", h).ReplayAll(),
-		Subscribe("a", h).Durable("a").Queue("q"),
-		Subscribe("a", h).Configure(fastRetries),
 		Subscribe("a", h).Durable("a").Configure(func(c *jetstream.ConsumerConfig) { c.FilterSubject = ">" }),
-		Subscribe("a", h).Durable("a").Configure(func(c *jetstream.ConsumerConfig) { c.MaxDeliver = -1 }),
+		Subscribe("a", h).Durable("a").Configure(func(c *jetstream.ConsumerConfig) { c.MaxDeliver = -2 }),
 		Subscribe("a", h).Durable("a").Configure(func(c *jetstream.ConsumerConfig) { c.HeadersOnly = true }),
 		Subscribe("a", h).Durable("a").Configure(func(c *jetstream.ConsumerConfig) { c.AckWait = 2 * time.Nanosecond }),
 		Subscribe("a", h).Durable("a").Configure(func(c *jetstream.ConsumerConfig) { c.BackOff = []time.Duration{time.Second, time.Nanosecond} }),
@@ -1053,7 +1053,7 @@ func TestProcessesThatCreateAReplayingConsumerAtOnceAllStart(t *testing.T) {
 		for i := range processes {
 			client := newApp(t, env)
 			sub := Subscribe("payments.received", func(context.Context, order) error { return nil }).
-				Durable(fmt.Sprintf("replay-%d", round)).ReplayFrom(time.Now().Add(-time.Duration(i+1) * time.Minute))
+				Durable(fmt.Sprintf("replay-%d", round)).Configure(startAt(time.Now().Add(-time.Duration(i+1) * time.Minute)))
 			l, err := newListen(laravel.ServicesOf[*conn](client.Context()), []Subscription{sub}, nil)
 			if err != nil {
 				t.Fatal(err)
@@ -1107,21 +1107,22 @@ func TestAMessageThatFailsItsLastTryStaysInAWorkQueue(t *testing.T) {
 				}
 				return errors.New("database unavailable")
 			})
+			var listened Subscription
 			if mode == "bind" {
 				cfg := jetstream.ConsumerConfig{Durable: "ledger", FilterSubject: "pay.received", AckPolicy: jetstream.AckExplicitPolicy}
 				limits(&cfg)
 				if _, err := stream.CreateConsumer(t.Context(), cfg); err != nil {
 					t.Fatal(err)
 				}
-				sub = sub.Bind("PAY", "ledger")
+				listened = sub.Bind("PAY", "ledger")
 			} else {
-				sub = sub.Durable("ledger").Configure(limits)
+				listened = sub.Durable("ledger").Configure(limits)
 			}
 			exhausted, err := nc.SubscribeSync("$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.PAY.ledger")
 			if err != nil {
 				t.Fatal(err)
 			}
-			listen(t, s, client, sub)
+			listen(t, s, client, listened)
 			send(t, s, "pay.received", `{"n":1}`, `{"n":2}`)
 			if _, err := exhausted.NextMsg(5 * time.Second); err != nil {
 				t.Fatalf("no MAX_DELIVERIES advisory: %v", err)

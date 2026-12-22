@@ -64,11 +64,11 @@ func compilePattern(pattern string) (*subjectPattern, error) {
 	return p, nil
 }
 
-func subscriptionFor(subject string) Subscription {
-	s := Subscription{subject: subject, concurrency: 1}
+func subscriptionFor(subject string) subscription {
+	s := subscription{subject: subject, concurrency: 1}
 	if strings.ContainsAny(subject, "{}") {
-		s.pattern, s.patternErr = compilePattern(subject)
-		if s.patternErr == nil {
+		s.pattern, s.err = compilePattern(subject)
+		if s.err == nil {
 			s.subject = s.pattern.filter
 		}
 	}
@@ -77,7 +77,7 @@ func subscriptionFor(subject string) Subscription {
 
 type patternKey struct{}
 
-func (s Subscription) withMessage(ctx context.Context, m Message) context.Context {
+func (s subscription) withMessage(ctx context.Context, m Message) context.Context {
 	if s.pattern != nil {
 		ctx = context.WithValue(ctx, patternKey{}, s.pattern)
 	}
