@@ -198,7 +198,7 @@ laravelnats.Install(func(cfg *laravelnats.Config) {
 
 A service changes only which processes run its subscriptions. Its subscriptions keep their subjects, queue groups, durable consumers, [consumer settings](#consumer-settings) and `Concurrency`. So processes that run everything and processes that run only billing share the billing messages, and each message still goes to one process. With three `nats:listen` processes and two `nats:listen --service=billing` processes, each billing subscription has five instances and each other subscription has three. A `Fanout` subscription in a service reaches every process that runs it.
 
-Service names use letters, digits, `-` and `_`. The app refuses to start when two services have the same name, a service has no subscriptions, a service's subscription shares a subject and queue group with another subscription, or a service has a `nil` middleware.
+Service names use letters, digits, `-` and `_`. The app refuses to start when two services have the same name, a service has no subscriptions, a service's subscription shares a subject and queue group with another subscription, a service has a `nil` middleware, a service has a [version](#discover-services) that is not a semantic version, or a service has a description or metadata without a version.
 
 ### Run middleware around a service
 
@@ -240,6 +240,34 @@ When a middleware fails or panics after the handler succeeds, the listener repor
 | Durable `Subscribe` or `Event` | The message is acknowledged and isn't tried again. A failure before the handler succeeds keeps the usual retry rules. |
 
 After a late failure, the caller can't tell whether the work committed. Commit writes, audit rows and outbox records inside the handler before it returns. Don't commit a transaction in a middleware after `next`: a failed commit would look like a late failure, and the durable message wouldn't be tried again. A header in a message proves no identity, so a middleware can't authenticate a caller by reading one.
+
+### Discover services
+
+Set `Version` on a service to advertise it to NATS service discovery. Then `nats micro ls`, `nats micro info`, `nats micro stats` and `nats micro ping` show it next to micro services in other languages:
+
+```go
+cfg.Services = []laravelnats.Service{
+	{Name: "billing", Version: "1.4.0", Description: "Invoices and credits",
+		Metadata: map[string]string{"team": "finance"}, Subscriptions: billing},
+}
+```
+
+Each `nats:listen` process that runs the service is one instance with its own ID. A process that runs everything and a process with `--service=billing` are two billing instances. The `Reply` and `ReplyMany` subscriptions of the service are its endpoints. Events, durable subscriptions, services without `Version` and subscriptions in `Config.Subscriptions` are not advertised.
+
+| Field | Shows |
+| --- | --- |
+| Name | The service name as written, such as `billing`. Service names are shared by the whole NATS account, so give two apps on one account different service names |
+| Version | A semantic version without a `v` prefix, such as `1.4.0`. Read it from an environment variable to give every role the release version |
+| Description, Metadata | Returned by `nats micro info`. They need `Version` |
+| Endpoint name | The subject template with `_` between tokens, such as `billing_account_invoice` for `billing.{account}.invoice`. A `*` token becomes `any` and `>` becomes `all`. `Queue("east")` adds `_east` even when `APP_NAME=east`. `Fanout` adds `_fanout`. The default queue adds no suffix |
+| Endpoint subject | The NATS subject the listener subscribes to, such as `billing.*.invoice` |
+| Endpoint metadata | `kind` is `reply` or `stream`. A `Fanout` reply has no queue group |
+
+Changing `APP_NAME` keeps the same endpoint names. Reordering subscriptions also keeps their names, except when several `Fanout` replies share the same subject template. Those replies get their numbers in declaration order. Adding a reply can rename an existing endpoint if their names collide. For example, `billing_quote` becomes `billing_quote_2` when you add `billing.quote`, because `billing.quote` sorts first.
+
+The statistics count a request when it finishes, after the middleware and the reply. The processing time starts when the request gets a [concurrency](#delivery-and-concurrency) slot, so it excludes the time it waited for one. A stream counts as one request. Each error reply counts once: a rejection, a decode error, a handler error, a late middleware failure or a failed send. The last error is the code and description that the caller got, such as `pricing_unavailable:Try again later.`, never the private cause. When only the end marker of a successful stream fails to send, the last error is the send error. A `Reply` message without a reply subject counts as a request but never as an error, because no caller gets the error. The counters are per process and reset when it restarts. Use [traces](production.md#trace-listener-work) for request metrics.
+
+A process answers discovery only after the server confirms its subscriptions, so `nats micro ping billing` finds a new instance when it can receive messages. On shutdown, the process leaves discovery first, then finishes the messages it already has. The process needs [permission](production.md#permissions) to subscribe to `$SRV.>`.
 
 ### Strict decoding
 

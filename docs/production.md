@@ -99,7 +99,8 @@ Grant only the permissions for the features each process uses. These examples as
 | Publish `$JS.API.STREAM.NAMES` | Find the stream that stores a subject. Only needed with `Durable` |
 | Publish `$JS.API.STREAM.NAMES`, `$JS.API.STREAM.INFO.<stream>`, `$JS.API.STREAM.MSG.GET.<stream>` | Read the last sequence of a subject. Only needed with `LastSequence`. For a stream that allows direct get, publish `$JS.API.DIRECT.GET.<stream>.>` instead of the message get |
 | Subscribe the subjects of your subscriptions, such as `orders.processed` | Handle messages. Only needed for `nats:listen` |
-| Publish `_INBOX.>`, or set `allow_responses` on the user | Answer requests. For `ReplyMany`, allow all replies plus the final empty message |
+| Publish to the requester's inbox, or set `allow_responses` on the user | Allow one reply per advertised service for global discovery. For `ReplyMany`, allow all replies plus the final empty message |
+| Subscribe `$SRV.>` | Answer [service discovery](messaging.md#discover-services). Only needed for a service with `Version`. A listener that can't subscribe stops at startup. Allow only operators to publish to `$SRV.>`, because the answers list every endpoint, its subject and the last error that callers got |
 | Publish `$JS.API.STREAM.*.LARAVEL_EVENTS` | Set up the events stream. Only needed when the application configures managed event subjects |
 | Publish `$JS.API.CONSUMER.*.<stream>.>`, `$JS.API.CONSUMER.MSG.NEXT.<stream>.*`, `$JS.ACK.<stream>.>` | Create, read, acknowledge, and delete the consumers of durable subscriptions, such as `$JS.API.CONSUMER.*.LARAVEL_EVENTS.>`. The create subject ends with the filter subject, and a fanout consumer's name ends with a random ID, so name the stream, not the consumer. Only needed with `Durable` |
 
@@ -113,7 +114,9 @@ The requester chooses the reply subject. With `allow_responses`, a responder can
 
 With `share: true` on a service import, `Nats-Request-Info` can include the requester's user JWT. Avoid logging raw headers or copying them into spans. Allow only the fields you need for diagnostics.
 
-For `ReplyMany` across accounts, set `response: stream` on the service export. The default export passes only the first reply. If you use `allow_responses`, its default also permits only one reply. Allow time and enough messages for the values, a possible terminal error and the empty end marker.
+Global `$SRV.PING`, `$SRV.INFO` and `$SRV.STATS` queries use one reply inbox for every service. The default `allow_responses` permits only one reply. If a listener advertises billing and pricing, set `allow_responses: { max: 2 }` or grant publish access to the operator's inbox prefix. Otherwise `nats micro ls` can omit a service even when both services answer by name. Size the limit for the most services the connection advertises and any longer reply streams.
+
+For `ReplyMany` across accounts, set `response: stream` on the service export. The default export passes only the first reply. With `allow_responses`, allow time and enough messages for the values, a possible terminal error and the empty end marker.
 
 The examples below cover the queue, cache, sessions and feature flags. Remove the lines for stores you don't use, and add the relevant messaging permissions from the table when needed.
 
@@ -193,7 +196,7 @@ Run it in its own deployment only when message load and job load grow apart. To 
 
 Check the listener separately from HTTP. Laravel's `/up` can return 200 even if the listener failed to start. Use a supervisor to restart `nats:listen` if it cannot connect at startup. If NATS denies a subscription, correct the subject or queue permissions before restarting.
 
-The listener checks the connection's last error after flushing subscriptions. `Listening to … NATS subscriptions` is a startup signal only. Another connection error can mask a denial. Check for permission errors and verify delivery to the new process before retiring old listeners. A reply from a shared queue group could come from an old process.
+The listener checks the connection's last error after flushing subscriptions. `Listening to … NATS subscriptions` is a startup signal only. Another connection error can mask a denial. Check for permission errors and verify delivery to the new process before retiring old listeners. A reply from a shared queue group could come from an old process. For a service with a [version](messaging.md#discover-services), `nats micro ping billing` lists each instance by ID once the server has its subscriptions, and `nats micro info billing` shows each instance's version.
 
 On shutdown, `nats:listen` drains messages it already received and waits for handlers to finish. `SERVER_SHUTDOWN_TIMEOUT` does not limit this wait. Set deadlines on handler work and allow enough termination grace time for queued messages and running handlers to finish.
 

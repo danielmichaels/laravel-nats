@@ -17,6 +17,7 @@ import (
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+	"github.com/nats-io/nats.go/micro"
 	"github.com/nats-io/nuid"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -77,6 +78,9 @@ type Subscription struct {
 	// middleware is that service's middleware.
 	service    string
 	middleware []Middleware
+	// endpoint names the reply in service discovery, when its service has
+	// a Version.
+	endpoint string
 }
 
 // fanoutIdle is the default idle time of a durable fanout subscription's
@@ -304,6 +308,14 @@ type Service struct {
 	// outermost. Subscriptions in Config.Subscriptions and direct calls of
 	// a handler don't run it.
 	Middleware []Middleware
+	// Version advertises the service to NATS service discovery, such as
+	// nats micro ls, when set. Use a semantic version such as 1.2.0. Each
+	// nats:listen process that runs the service is one instance, and its
+	// Reply and ReplyMany subscriptions are the endpoints.
+	Version string
+	// Description and Metadata are returned by $SRV.INFO. They need Version.
+	Description string
+	Metadata    map[string]string
 }
 
 // Middleware runs around one message of a [Service]. It starts before the
@@ -421,6 +433,8 @@ type listenCommand struct {
 	// subscription.
 	services []string
 	selected []string
+	// advertised are the services with a Version.
+	advertised []Service
 	// defaultName reports whether APP_NAME is Laravel's default, which
 	// other applications may also have.
 	defaultName bool
@@ -430,12 +444,7 @@ type listenCommand struct {
 // services, with each queue group resolved, or an error that names the
 // subscription or service to fix.
 func newListen(c *conn, appName string, subscriptions []Subscription, services []Service) (*listenCommand, error) {
-	group := strings.Map(func(r rune) rune {
-		if 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9' || r == '-' || r == '_' {
-			return r
-		}
-		return '_'
-	}, appName)
+	group := natsName(appName)
 	l := &listenCommand{conn: c, defaultName: appName == "Laravel"}
 	all := slices.Clone(subscriptions)
 	for i, svc := range services {
@@ -450,7 +459,16 @@ func newListen(c *conn, appName string, subscriptions []Subscription, services [
 		if k := slices.IndexFunc(svc.Middleware, func(m Middleware) bool { return m == nil }); k >= 0 {
 			return nil, fmt.Errorf("laravelnats: Config.Services[%d].Middleware[%d] is nil: remove it", i, k)
 		}
+		switch {
+		case svc.Version != "" && !serviceVersion.MatchString(svc.Version):
+			return nil, fmt.Errorf("laravelnats: the service %s has the version %q: use a semantic version such as 1.0.0", svc.Name, svc.Version)
+		case svc.Version == "" && (svc.Description != "" || len(svc.Metadata) > 0):
+			return nil, fmt.Errorf("laravelnats: the service %s has a description or metadata but no version: set Version to advertise it", svc.Name)
+		case svc.Version != "":
+			l.advertised = append(l.advertised, svc)
+		}
 		l.services = append(l.services, svc.Name)
+		first := len(all)
 		for j, s := range svc.Subscriptions {
 			if (s.handle == nil && s.reply == nil) || s.subject == "" {
 				return nil, fmt.Errorf("laravelnats: Config.Services[%d].Subscriptions[%d] has no subject: make it with laravelnats.Subscribe", i, j)
@@ -458,6 +476,10 @@ func newListen(c *conn, appName string, subscriptions []Subscription, services [
 			s.service = svc.Name
 			s.middleware = slices.Clone(svc.Middleware)
 			all = append(all, s)
+		}
+		if svc.Version != "" {
+			// Only explicit queues belong in endpoint names, even when they match APP_NAME.
+			nameEndpoints(all[first:])
 		}
 	}
 	seen := map[[2]string]bool{}
@@ -522,6 +544,17 @@ func newListen(c *conn, appName string, subscriptions []Subscription, services [
 	}
 
 	return l, nil
+}
+
+// natsName replaces each character that a queue group or service name
+// can't have with _.
+func natsName(name string) string {
+	return strings.Map(func(r rune) rune {
+		if 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9' || r == '-' || r == '_' {
+			return r
+		}
+		return '_'
+	}, name)
 }
 
 func (*listenCommand) Name() string { return "nats:listen" }
@@ -590,6 +623,12 @@ func (l *listenCommand) Run(ctx context.Context, c *console.Console) error {
 			r.remove(work)
 		}
 	}()
+	discoveries := map[string]*discovery{}
+	for _, svc := range l.advertised {
+		if len(l.selected) == 0 || slices.Contains(l.selected, svc.Name) {
+			discoveries[svc.Name] = newDiscovery(svc)
+		}
+	}
 	before := nc.LastError()
 	for _, s := range subscriptions {
 		slots := make(chan struct{}, s.concurrency)
@@ -612,11 +651,17 @@ func (l *listenCommand) Run(ctx context.Context, c *console.Console) error {
 			stops = append(stops, r.stop)
 			continue
 		}
+		d := discoveries[s.service]
+		var endpoint *micro.EndpointStats
+		if d != nil && s.endpoint != "" {
+			endpoint = d.add(s)
+		}
 		sub, err := nc.QueueSubscribe(s.subject, s.queue, func(msg *nats.Msg) {
 			if s.streaming && msg.Reply == "" {
 				return
 			}
 			start(func() {
+				began := time.Now()
 				var header nats.Header
 				if s.reply != nil && l.conn.propagateTraces {
 					header = msg.Header
@@ -624,8 +669,16 @@ func (l *listenCommand) Run(ctx context.Context, c *console.Console) error {
 				ctx, span := startDelivery(work, s, header)
 				defer span.End()
 				if s.reply != nil {
-					if err := respond(ctx, s, msg); err != nil {
+					err := respond(ctx, s, msg)
+					if err != nil {
 						span.SetStatus(codes.Error, "reply failed")
+					}
+					if endpoint != nil {
+						if msg.Reply == "" {
+							// No caller got the error...
+							err = nil
+						}
+						d.record(endpoint, time.Since(began), err)
 					}
 					return
 				}
@@ -655,6 +708,20 @@ func (l *listenCommand) Run(ctx context.Context, c *console.Console) error {
 			if s.durable == "" && strings.Contains(err.Error(), fmt.Sprintf("Subscription to %q", s.subject)) {
 				return fmt.Errorf("laravelnats: subscribe: %w", err)
 			}
+		}
+	}
+	if len(discoveries) > 0 {
+		before := nc.LastError()
+		stop, err := listenDiscovery(work, nc, discoveries)
+		if err != nil {
+			return err
+		}
+		defer stop()
+		if err := nc.Flush(); err != nil {
+			return fmt.Errorf("laravelnats: subscribe to service discovery: %w", err)
+		}
+		if err := nc.LastError(); errors.Is(err, nats.ErrPermissionViolation) && err != before && strings.Contains(err.Error(), "$SRV") {
+			return fmt.Errorf("laravelnats: subscribe to service discovery: allow $SRV.> or remove the service's Version: %w", err)
 		}
 	}
 	if len(l.selected) > 0 {

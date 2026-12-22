@@ -85,7 +85,7 @@ laravelnats.Install(func(cfg *laravelnats.Config) {
 })
 ```
 
-Run `go run . nats:listen` in a separate terminal. Give each app a distinct `APP_NAME` and point both apps at the same NATS server. `laravel dev` doesn't start the listener. To scale a group of subscriptions on its own, [put it in a service](docs/messaging.md#run-services-separately) and run `nats:listen --service=billing`.
+Run `go run . nats:listen` in a separate terminal. Give each app a distinct `APP_NAME` and point both apps at the same NATS server. `laravel dev` doesn't start the listener. To scale a group of subscriptions on its own, [put it in a service](docs/messaging.md#run-services-separately) and run `nats:listen --service=billing`. Give the service a `Version` to see each instance in `nats micro ls` and `nats micro stats`.
 
 Live subscribers miss messages while offline. For work that needs to survive downtime, use [durable publishing and subscriptions](docs/messaging.md#durable-subscriptions). Durable handlers can receive a message more than once. Try the [stream example](examples/stream) to replay stored price changes.
 

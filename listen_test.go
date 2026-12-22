@@ -364,6 +364,8 @@ func TestListeningToAnUnknownServiceFails(t *testing.T) {
 		{{Name: "billing"}},
 		{{Name: "billing", Subscriptions: []Subscription{Subscribe("a", h)}}, {Name: "billing", Subscriptions: []Subscription{Subscribe("b", h)}}},
 		{{Name: "billing", Subscriptions: []Subscription{Subscribe("a", h)}, Middleware: []Middleware{nil}}},
+		{{Name: "billing", Subscriptions: []Subscription{Subscribe("a", h)}, Version: "v1.0.0"}},
+		{{Name: "billing", Subscriptions: []Subscription{Subscribe("a", h)}, Description: "Invoices"}},
 	} {
 		if _, err := newListen(nil, "app", nil, services); err == nil {
 			t.Errorf("the services %+v are allowed, want an error", services)

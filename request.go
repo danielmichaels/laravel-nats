@@ -408,7 +408,8 @@ func reply[Req, Resp any](subject string, handle func(context.Context, Req) iter
 
 // respond answers msg with the reply of s, or with the error it returns.
 // It sends a ReplyMany value at once, but holds a Reply value until the
-// middleware returns, so a later failure replaces it.
+// middleware returns, so a later failure replaces it. A failure returns
+// the *ReplyError that the caller got, joined with any send error.
 func respond(ctx context.Context, s Subscription, msg *nats.Msg) error {
 	out := nats.NewMsg(msg.Reply)
 	ctx = s.withMessage(ctx, Message{Subject: msg.Subject, Header: msg.Header})
@@ -468,6 +469,7 @@ func respond(ctx context.Context, s Subscription, msg *nats.Msg) error {
 		} else if public.reason != nil {
 			slog.WarnContext(logContext(ctx), "a NATS request was rejected", "subject", msg.Subject, "error", public.reason)
 		}
+		err = public
 		if msg.Reply == "" {
 			return err
 		}
