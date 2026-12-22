@@ -259,6 +259,18 @@ func TestAnEmbeddedServerNeedsNoNetwork(t *testing.T) {
 	assertWorkerRuns(t, newApp(t, nil, func(cfg *Config) { cfg.Embedded = s }))
 }
 
+func TestReplyInboxesUseTheProcessPrefix(t *testing.T) {
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL(), "NATS_INBOX_PREFIX": "_INBOX.billing"})
+	nc, err := Connection(client.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inbox := nc.NewInbox(); !strings.HasPrefix(inbox, "_INBOX.billing.") {
+		t.Errorf("got %q, want a billing inbox", inbox)
+	}
+}
+
 func TestIncompleteOrConflictingSettingsStopTheApp(t *testing.T) {
 	seed := write(t, t.TempDir(), "user.nk", []byte("seed"))
 	for _, c := range []struct {
@@ -270,6 +282,7 @@ func TestIncompleteOrConflictingSettingsStopTheApp(t *testing.T) {
 		{Config{UserJWT: "jwt"}, "both NATS_USER_JWT and NATS_USER_SEED"},
 		{Config{TLSCert: seed}, "both NATS_TLS_CERT and NATS_TLS_KEY"},
 		{Config{Credentials: "/missing.creds"}, "NATS_CREDS"},
+		{Config{InboxPrefix: "_INBOX.>"}, "NATS_INBOX_PREFIX"},
 	} {
 		if _, err := c.cfg.options(); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("options() for %+v returned %v, want an error about %s", c.cfg, err, c.want)

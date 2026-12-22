@@ -107,7 +107,7 @@ Grant only the permissions for the features each process uses. These examples as
 
 ### Protect request and reply subjects
 
-Use separate credentials for each process role. `--service` selects subscriptions on the process's existing connection. It does not change the NATS user. Limit each caller to its own inbox prefix with `nats.CustomInboxPrefix` in `Config.NATSOptions` and matching subscribe permissions. A client with `_INBOX.>` subscribe access can read other clients' replies in the same NATS account.
+Use separate credentials for each process role. `--service` selects subscriptions on the process's existing connection. It does not change the NATS user. Set `NATS_INBOX_PREFIX=_INBOX.billing` for billing and grant it subscribe access to `_INBOX.billing.>` for replies. A client with `_INBOX.>` subscribe access can read other clients' replies in the same NATS account.
 
 The requester chooses the reply subject. With `allow_responses`, a responder can send a reply even to a subject its normal publish permissions deny. Put untrusted clients in a separate NATS account and import only the services they need. A publisher in the same account can forge `Nats-Request-Info`. Do not use it as proof of identity on a subject that accepts direct requests from untrusted publishers.
 
@@ -191,7 +191,9 @@ containers:
 
 Run it in its own deployment only when message load and job load grow apart. To scale one group of subscriptions apart from the others, put them in a [service](messaging.md#run-services-separately) and run more listeners with `args: ["nats:listen", "--service=billing"]`. They share the billing messages with the listeners that run everything.
 
-Check the listener separately from HTTP. Laravel's `/up` can return 200 even if the listener failed to start. The listener logs `Listening to … NATS subscriptions` after it flushes the connection. This is a startup signal only. Check for permission errors and verify delivery to the new process before retiring old listeners. A reply from a shared queue group could come from an old process.
+Check the listener separately from HTTP. Laravel's `/up` can return 200 even if the listener failed to start. Use a supervisor to restart `nats:listen` if it cannot connect at startup. If NATS denies a subscription, correct the subject or queue permissions before restarting.
+
+The listener checks the connection's last error after flushing subscriptions. `Listening to … NATS subscriptions` is a startup signal only. Another connection error can mask a denial. Check for permission errors and verify delivery to the new process before retiring old listeners. A reply from a shared queue group could come from an old process.
 
 On shutdown, `nats:listen` drains messages it already received and waits for handlers to finish. `SERVER_SHUTDOWN_TIMEOUT` does not limit this wait. Set deadlines on handler work and allow enough termination grace time for queued messages and running handlers to finish.
 
