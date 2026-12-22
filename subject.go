@@ -263,7 +263,9 @@ func (p Pattern[T]) Build(params T) (string, error) {
 }
 
 // Params reads a delivery registered with this pattern. Integer tokens must
-// fit the field and match its canonical decimal representation.
+// fit the field and match its canonical decimal representation. Return the
+// error from the handler: an invalid token is already marked with [Reject], but
+// a subscription to a different pattern is not.
 func (p Pattern[T]) Params(ctx context.Context) (T, error) {
 	var dst, zero T
 	actual, _ := ctx.Value(patternKey{}).(*subjectPattern)
@@ -289,7 +291,7 @@ func (p Pattern[T]) Params(ctx context.Context) (T, error) {
 			f.SetUint(n)
 		}
 		if !valid {
-			return zero, fmt.Errorf("laravelnats: invalid %s", c.name)
+			return zero, Reject(fmt.Errorf("laravelnats: invalid %s", c.name))
 		}
 	}
 	return dst, nil

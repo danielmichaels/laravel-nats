@@ -2,6 +2,7 @@ package laravelnats
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"strconv"
@@ -68,12 +69,12 @@ func TestSubjectContracts(t *testing.T) {
 	}
 	for _, bad := range []string{"billing.1.credit.user.4294967296", "billing.1.credit.user.00", "billing.7.credit.user.-1", "billing.+7.credit.user.5", "billing.abc.credit.user.5"} {
 		ctx := subscriptionFor(creditPattern).withMessage(t.Context(), Message{Subject: bad})
-		if _, e := credit.Params(ctx); e == nil {
+		if _, e := credit.Params(ctx); !errors.As(e, new(permanent)) {
 			t.Error(bad)
 		}
 	}
-	if _, e := credit.Params(subscriptionFor("billing.{actor}.credit.{kind}.{account}").withMessage(t.Context(), Message{Subject: wire})); e == nil {
-		t.Fatal("different binding accepted")
+	if _, e := credit.Params(subscriptionFor("billing.{actor}.credit.{kind}.{account}").withMessage(t.Context(), Message{Subject: wire})); e == nil || errors.As(e, new(permanent)) {
+		t.Fatal("different binding accepted or rejected as a bad message", e)
 	}
 	if _, e := credit.Params(t.Context()); e == nil || Param(t.Context(), "actor") != "" {
 		t.Fatal("outside listener")
@@ -94,7 +95,7 @@ func TestSubjectNative(t *testing.T) {
 		Reply(credit.Pattern(), func(ctx context.Context, q order) (string, error) {
 			p, e := credit.Params(ctx)
 			if e != nil {
-				return "", Reject(e)
+				return "", e
 			}
 			m, _ := MessageFrom(ctx)
 			return fmt.Sprintf("%s:%d:%s:%d:%d", m.Subject, p.Actor, Param(ctx, "kind"), p.Account, q.N), nil

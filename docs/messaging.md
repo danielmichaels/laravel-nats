@@ -162,7 +162,19 @@ if err != nil {
 
 Supply one string or integer per name. Builders reject empty tokens, dots, wildcards, braces, whitespace and control characters. They cannot build a pattern containing anonymous wildcards. Passing a string directly to `Request` or `Publish` does not expand parameters.
 
-For a shared typed credit contract, declare `NewSubject[T]` with one exported string or integer field per name, tagged `nats:"account"` and so on. `MustSubject[T]` panics on an invalid declaration. Register `Pattern()`, send to the result of `Build(params)` and read `Params(ctx)` on the receiving side. The delivery must match the original pattern including its names. Integer fields reject overflow and alternate spellings such as `07`. Use strings for identifiers that must retain their spelling.
+To share one typed definition between callers and listeners, tag a struct with one exported string or integer field per name:
+
+```go
+type InvoiceSubject struct {
+	Account int64 `nats:"account"`
+}
+
+var invoices = laravelnats.MustSubject[InvoiceSubject]("billing.{account}.invoice")
+```
+
+Register `invoices.Pattern()`, send to the result of `invoices.Build(InvoiceSubject{Account: 7})` and read `invoices.Params(ctx)` in the handler. `MustSubject` panics on an invalid declaration. `NewSubject` returns the error.
+
+Return an error from `Params` as it is. An invalid token, such as `07` or a number too large for the field, is already marked with `Reject`. A subscription to a different pattern is a mistake in the listener, so its error is not. Use string fields for identifiers that must retain their spelling.
 
 ### Run services separately
 
