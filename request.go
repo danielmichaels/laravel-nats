@@ -363,7 +363,7 @@ func respond(ctx context.Context, s Subscription, msg *nats.Msg) error {
 	ctx = context.WithValue(ctx, messageKey{}, Message{Subject: msg.Subject, Header: msg.Header})
 	handlerCtx := context.WithValue(ctx, replyHeadersKey{}, out.Header)
 	report := func(err error) {
-		laravel.Report(ctx, fmt.Errorf("laravelnats: answer a request on %s: %w", msg.Subject, err))
+		laravel.Report(logContext(ctx), fmt.Errorf("laravelnats: answer a request on %s: %w", msg.Subject, err))
 	}
 	err := recovered(func() error { return s.reply(handlerCtx, msg, s.strict) })
 	if err != nil {
@@ -376,7 +376,7 @@ func respond(ctx context.Context, s Subscription, msg *nats.Msg) error {
 		if public.Cause != nil {
 			report(err)
 		} else if public.reason != nil {
-			slog.WarnContext(ctx, "a NATS request was rejected", "subject", msg.Subject, "error", public.reason)
+			slog.WarnContext(logContext(ctx), "a NATS request was rejected", "subject", msg.Subject, "error", public.reason)
 		}
 		if msg.Reply == "" {
 			return err
