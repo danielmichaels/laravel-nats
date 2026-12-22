@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nats-io/nats-server/v2/server"
@@ -42,8 +43,9 @@ type Subscription struct {
 	concurrency int
 	strict      bool
 	handle      func(ctx context.Context, data []byte, strict bool) error
-	reply       func(ctx context.Context, msg *nats.Msg, strict bool) error
-	streaming   bool
+	// reply passes each encoded value to send.
+	reply     func(ctx context.Context, msg *nats.Msg, strict bool, send func([]byte) error) error
+	streaming bool
 	// loops reports whether the event that the subscription dispatches
 	// publishes to its own subject.
 	loops bool
@@ -69,8 +71,10 @@ type Subscription struct {
 	// consumer holds the consumer settings, with the changes of configure,
 	// which newListen computes once.
 	consumer jetstream.ConsumerConfig
-	// service names the [Service] that the subscription is in, if any.
-	service string
+	// service names the [Service] that the subscription is in, if any, and
+	// middleware is that service's middleware.
+	service    string
+	middleware []Middleware
 }
 
 // fanoutIdle is the default idle time of a durable fanout subscription's
@@ -294,6 +298,116 @@ type Service struct {
 	Name string
 	// Subscriptions are the subscriptions of the service.
 	Subscriptions []Subscription
+	// Middleware runs around each message of the service's subscriptions,
+	// in nats:listen with or without --service. The first entry runs
+	// outermost. Subscriptions in Config.Subscriptions and direct calls of
+	// a handler don't run it.
+	Middleware []Middleware
+}
+
+// Middleware runs around one message of a [Service]. It starts before the
+// message is decoded. next runs the inner middleware and the handler, and
+// returns their first failure. ctx carries [MessageFrom] and, in a reply,
+// [ReplyHeaders]. Call next once and synchronously with ctx or a context
+// derived from it, or return an error without calling it. A second call
+// returns an error and runs nothing. Returning nil without calling next is
+// a failure.
+//
+// The listener keeps the first failure, with its [ReplyError] or [Reject]
+// classification, even when a middleware returns nil or another error. It
+// reports another error separately. To only observe the work, return the
+// error from next. An error or panic after the work succeeds makes [Reply]
+// send an error instead of the value, ends a [ReplyMany] stream with an
+// error, and is reported without a retry of a durable message.
+type Middleware func(ctx context.Context, next func(ctx context.Context) error) error
+
+var (
+	errNextUsed    = errors.New("the middleware called next more than once")
+	errNextSkipped = errors.New("the middleware returned nil without calling next")
+)
+
+// cleanupError is the error of a middleware after the handler succeeded.
+type cleanupError struct{ err error }
+
+func (e *cleanupError) Error() string {
+	return "a middleware failed after the handler: " + e.err.Error()
+}
+func (e *cleanupError) Unwrap() error { return e.err }
+
+// run calls work inside middleware, the first entry outermost, and
+// returns the first failure. A failure after work succeeds is a
+// *cleanupError. report gets each later error that differs from it.
+func run(ctx context.Context, middleware []Middleware, work func(context.Context) error, report func(error)) error {
+	var failure error
+	var layer func(ctx context.Context, i int) error
+	layer = func(ctx context.Context, i int) error {
+		if i == len(middleware) {
+			failure = recovered("handler", func() error { return work(ctx) })
+			return failure
+		}
+		var used atomic.Bool
+		done := make(chan struct{})
+		next := func(ctx context.Context) error {
+			if !used.CompareAndSwap(false, true) {
+				return errNextUsed
+			}
+			defer close(done)
+			return layer(ctx, i+1)
+		}
+		err := recovered("middleware", func() error { return middleware[i](ctx, next) })
+		called := !used.CompareAndSwap(false, true)
+		if called {
+			// A middleware that left next running in a goroutine still
+			// holds the delivery until the work ends.
+			<-done
+		}
+		switch {
+		case !called && err == nil:
+			failure = errNextSkipped
+		case !called:
+			failure = err
+		case err == nil:
+		case failure == nil:
+			failure = &cleanupError{err}
+		default:
+			if extra, _ := withoutFailure(err, failure); extra != nil {
+				report(&cleanupError{extra})
+			}
+		}
+		return failure
+	}
+	return layer(ctx, 0)
+}
+
+// A middleware can wrap next's failure or join it with cleanup errors.
+// Only the other branches of a join need a separate report.
+func withoutFailure(err, failure error) (error, bool) {
+	for current := err; current != nil; current = errors.Unwrap(current) {
+		// Comparing two errors of a slice type panics, so compare their
+		// contents instead.
+		same := false
+		if reflect.ValueOf(current).Comparable() {
+			same = current == failure
+		} else {
+			same = reflect.DeepEqual(current, failure)
+		}
+		if same {
+			return nil, true
+		}
+		if joined, ok := current.(interface{ Unwrap() []error }); ok {
+			var extra []error
+			var removed bool
+			for _, child := range joined.Unwrap() {
+				other, found := withoutFailure(child, failure)
+				removed = removed || found
+				extra = append(extra, other)
+			}
+			if removed {
+				return errors.Join(extra...), true
+			}
+		}
+	}
+	return err, false
 }
 
 // listenCommand is nats:listen, which runs the application's subscriptions
@@ -332,12 +446,16 @@ func newListen(c *conn, appName string, subscriptions []Subscription, services [
 		case len(svc.Subscriptions) == 0:
 			return nil, fmt.Errorf("laravelnats: the service %s has no subscriptions: add them, or remove the service", svc.Name)
 		}
+		if k := slices.IndexFunc(svc.Middleware, func(m Middleware) bool { return m == nil }); k >= 0 {
+			return nil, fmt.Errorf("laravelnats: Config.Services[%d].Middleware[%d] is nil: remove it", i, k)
+		}
 		l.services = append(l.services, svc.Name)
 		for j, s := range svc.Subscriptions {
 			if (s.handle == nil && s.reply == nil) || s.subject == "" {
 				return nil, fmt.Errorf("laravelnats: Config.Services[%d].Subscriptions[%d] has no subject: make it with laravelnats.Subscribe", i, j)
 			}
 			s.service = svc.Name
+			s.middleware = slices.Clone(svc.Middleware)
 			all = append(all, s)
 		}
 	}
@@ -508,7 +626,7 @@ func (l *listenCommand) Run(ctx context.Context, c *console.Console) error {
 					return
 				}
 				if err := handle(ctx, s, msg.Data, Message{Subject: msg.Subject, Header: msg.Header}); err != nil {
-					span.SetStatus(codes.Error, "message failed")
+					span.SetStatus(codes.Error, failedStatus(err))
 					laravel.Report(logContext(ctx), fmt.Errorf("laravelnats: handle a message on %s: %w", msg.Subject, err))
 				}
 			})
@@ -840,7 +958,12 @@ func settle(ctx context.Context, s Subscription, msg jetstream.Msg, release func
 	}
 	err := handle(ctx, s, msg.Data(), Message{Subject: msg.Subject(), Header: msg.Headers(), Metadata: meta})
 	release()
-	if err == nil {
+	if _, late := err.(*cleanupError); err == nil || late {
+		// The work succeeded, so trying it again could repeat it.
+		if late {
+			span.SetStatus(codes.Error, failedStatus(err))
+			laravel.Report(logContext(ctx), fmt.Errorf("laravelnats: handle a message on %s: %w", msg.Subject(), err))
+		}
 		if err := msg.Ack(); err != nil {
 			span.SetStatus(codes.Error, "acknowledgement failed")
 			laravel.Report(logContext(ctx), fmt.Errorf("laravelnats: acknowledge a message on %s: %w", msg.Subject(), err))
@@ -870,20 +993,30 @@ func settle(ctx context.Context, s Subscription, msg jetstream.Msg, release func
 	return false
 }
 
-// handle runs s's handler for data, and returns a panic as an error so
-// one message can't stop the process.
+// handle runs s's middleware and handler for data, and returns a panic as
+// an error so one message can't stop the process.
 func handle(ctx context.Context, s Subscription, data []byte, m Message) error {
 	ctx = context.WithValue(ctx, messageKey{}, m)
-	return recovered(func() error { return s.handle(ctx, data, s.strict) })
+	return run(ctx, s.middleware, func(ctx context.Context) error { return s.handle(ctx, data, s.strict) }, func(err error) {
+		laravel.Report(logContext(ctx), fmt.Errorf("laravelnats: handle a message on %s: %w", m.Subject, err))
+	})
 }
 
-// recovered runs run and returns a panic as an error.
-func recovered(run func() error) (err error) {
+// failedStatus is the span status of a failed delivery.
+func failedStatus(err error) string {
+	if _, late := err.(*cleanupError); late {
+		return "cleanup failed"
+	}
+	return "message failed"
+}
+
+// recovered runs fn and returns a panic in what as an error.
+func recovered(what string, fn func() error) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			err = fmt.Errorf("the handler panicked: %v", r)
+			err = fmt.Errorf("the %s panicked: %v", what, r)
 		}
 	}()
 
-	return run()
+	return fn()
 }

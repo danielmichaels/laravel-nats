@@ -6,7 +6,7 @@ Use Laravel's tracing configuration (`OTEL_EXPORTER_OTLP_ENDPOINT` or `laravel.O
 
 `Request` records a local `nats.request` span whenever Laravel tracing is active, even with propagation off. It does not record the outgoing subject. Pass the incoming context to nested requests to keep their local spans under the calling operation.
 
-`nats:listen` starts a span when a concurrency slot becomes available, before decoding. `nats.reply` covers one request, including all `ReplyMany` results and the end marker. `nats.process` covers one Core subscription or event delivery, or one durable attempt through settlement. A retry gets a new span. Pass the handler's `ctx` to Laravel queries and other instrumented work to see them as children.
+`nats:listen` starts a span when a concurrency slot becomes available, before decoding and before [service middleware](messaging.md#run-middleware-around-a-service). `nats.reply` covers one request, including all `ReplyMany` results and the end marker. `nats.process` covers one Core subscription or event delivery, or one durable attempt through settlement. A retry gets a new span. Pass the handler's `ctx` to Laravel queries and other instrumented work to see them as children.
 
 The listener records `messaging.system=nats`, the configured subscription pattern in `messaging.destination.template`, `nats.service` for a named service and `nats.delivery.attempt` when JetStream supplies it. Keep identifiers out of configured names. A failed attempt or error reply, including an expected rejection, sets error status with a fixed description. This does not change which errors Laravel reports.
 

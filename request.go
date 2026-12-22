@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"iter"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -188,10 +189,12 @@ type replyHeadersKey struct{}
 // ReplyHeaders returns the headers a reply handler can set on its response.
 // In [ReplyMany], values persist across replies until changed or deleted.
 // The end marker carries no headers.
-// Outside a reply handler it returns nil.
+// Outside a reply handler it returns empty headers that nothing sends.
 func ReplyHeaders(ctx context.Context) nats.Header {
-	h, _ := ctx.Value(replyHeadersKey{}).(nats.Header)
-	return h
+	if h, ok := ctx.Value(replyHeadersKey{}).(nats.Header); ok {
+		return h
+	}
+	return nats.Header{}
 }
 
 // UntilEmpty stops [RequestMany] at the empty end marker sent by [ReplyMany].
@@ -380,7 +383,7 @@ func reply[Req, Resp any](subject string, handle func(context.Context, Req) iter
 	return Subscription{
 		subject:     subject,
 		concurrency: 1,
-		reply: func(ctx context.Context, msg *nats.Msg, strict bool) error {
+		reply: func(ctx context.Context, msg *nats.Msg, strict bool, send func([]byte) error) error {
 			var req Req
 			if err := json.Unmarshal(msg.Data, &req, json.RejectUnknownMembers(strict)); err != nil {
 				return &ReplyError{Code: "400", Description: "invalid request", reason: fmt.Errorf("decode it into %T: %w", req, err)}
@@ -395,19 +398,19 @@ func reply[Req, Resp any](subject string, handle func(context.Context, Req) iter
 				if err != nil {
 					return internalReplyError(fmt.Errorf("encode the reply: %w", err))
 				}
-				if msg.Reply != "" {
-					if err := msg.RespondMsg(&nats.Msg{Data: data, Header: ReplyHeaders(ctx)}); err != nil {
-						return err
-					}
+				if err := send(data); err != nil {
+					return err
 				}
 			}
-			// Validate the final error after the iterator's deferred work runs.
-			return handlerError(failure)
+			// The iterator's deferred work has run.
+			return failure
 		},
 	}
 }
 
 // respond answers msg with the reply of s, or with the error it returns.
+// It sends a ReplyMany value at once, but holds a Reply value until the
+// middleware returns, so a later failure replaces it.
 func respond(ctx context.Context, s Subscription, msg *nats.Msg) error {
 	out := nats.NewMsg(msg.Reply)
 	ctx = context.WithValue(ctx, messageKey{}, Message{Subject: msg.Subject, Header: msg.Header})
@@ -415,15 +418,54 @@ func respond(ctx context.Context, s Subscription, msg *nats.Msg) error {
 	report := func(err error) {
 		laravel.Report(logContext(ctx), fmt.Errorf("laravelnats: answer a request on %s: %w", msg.Subject, err))
 	}
-	err := recovered(func() error { return s.reply(handlerCtx, msg, s.strict) })
+	// before and staged hold the headers when the handler starts and when
+	// it returns a Reply value.
+	var pending []byte
+	var before, staged nats.Header
+	send := func(data []byte) error {
+		if !s.streaming {
+			pending = data
+			if len(s.middleware) > 0 {
+				staged = cloneHeader(out.Header)
+			}
+			return nil
+		}
+		if msg.Reply == "" {
+			return nil
+		}
+		return msg.RespondMsg(&nats.Msg{Data: data, Header: out.Header})
+	}
+	err := run(handlerCtx, s.middleware, func(ctx context.Context) error {
+		if !s.streaming && len(s.middleware) > 0 {
+			before = cloneHeader(out.Header)
+		}
+		return s.reply(ctx, msg, s.strict, send)
+	}, report)
+	// Validate the public error after the middleware returns.
+	cleanup, _ := err.(*cleanupError)
+	err = handlerError(err)
+	if err == nil && pending != nil && msg.Reply != "" {
+		if err = msg.RespondMsg(&nats.Msg{Data: pending, Header: out.Header}); err != nil {
+			// The value or its headers may exceed max_payload, so answer
+			// with an error that has neither.
+			pending = nil
+			clear(out.Header)
+		}
+	}
 	if err != nil {
+		if pending != nil {
+			// A middleware failed after the handler succeeded.
+			withoutStaged(out.Header, before, staged)
+		}
 		public, ok := err.(*ReplyError)
 		if !ok {
 			public = internalReplyError(err)
 		}
 		out.Header.Set(micro.ErrorHeader, public.Description)
 		out.Header.Set(micro.ErrorCodeHeader, public.Code)
-		if public.Cause != nil {
+		if cleanup != nil {
+			report(cleanup)
+		} else if public.Cause != nil {
 			report(err)
 		} else if public.reason != nil {
 			slog.WarnContext(logContext(ctx), "a NATS request was rejected", "subject", msg.Subject, "error", public.reason)
@@ -445,4 +487,34 @@ func respond(ctx context.Context, s Subscription, msg *nats.Msg) error {
 		}
 	}
 	return err
+}
+
+func cloneHeader(h nats.Header) nats.Header {
+	c := make(nats.Header, len(h))
+	for key, values := range h {
+		c[key] = slices.Clone(values)
+	}
+	return c
+}
+
+// withoutStaged undoes in h each change that the handler made from before
+// to staged, unless a middleware changed that header again later.
+func withoutStaged(h, before, staged nats.Header) {
+	for key, values := range before {
+		if _, ok := staged[key]; !ok {
+			if _, ok := h[key]; !ok {
+				h[key] = values
+			}
+		}
+	}
+	for key, values := range staged {
+		if slices.Equal(values, before[key]) || !slices.Equal(h[key], values) {
+			continue
+		}
+		if old, ok := before[key]; ok {
+			h[key] = old
+		} else {
+			delete(h, key)
+		}
+	}
 }
