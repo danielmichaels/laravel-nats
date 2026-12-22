@@ -554,7 +554,7 @@ func RecordCredit(ctx context.Context, e InvoiceCredited) error {
 
 ```go
 cfg.Subscriptions = []laravelnats.Subscription{
-	laravelnats.Subscribe("billing.events.credited", RecordCredit).Durable("ledger_credits").ReplayAll(),
+	laravelnats.Subscribe("billing.events.credited", RecordCredit).Durable("ledger_credits"),
 }
 ```
 
@@ -583,7 +583,7 @@ Use `Durable("receipts_credits")` in the receipts application so it gets its own
 ## Roll out a write
 
 1. Deploy the migration and the roles before any caller can reach the new code. Grant `finance` only to the users and services that need it.
-2. Start billing first. Ledger and receipts need the `LARAVEL_EVENTS` stream that billing creates. With [`ReplayAll`](messaging.md#replay), each new consumer reads credits the stream still retains, including those published before its first start. An existing consumer resumes from its saved position.
+2. Start billing first. Ledger and receipts need the `LARAVEL_EVENTS` stream that billing creates. Each new consumer [starts with the credits the stream still retains](messaging.md#start-position), including those published before its first start. An existing consumer resumes from its saved position.
 3. Open the route with `CreditInvoice`. Test each row of the table above with a native client, including a publish that the broker must deny.
 4. Switch the route to `RequestCredit`. Send the same key through the local route, the ingress and the native client, and check that billing returns one credit.
 5. After rollback no longer needs it, turn off the outbox in the web process, then remove its billing database access and the permissions of the local route. With the outbox on, the web process keeps trying to read `nats_outbox` and reports an error each time. Keep at least one billing process that runs `serve`, `queue:work` or `nats:listen` with the outbox enabled. It publishes the committed events that missed the first publish, including those from the web process.

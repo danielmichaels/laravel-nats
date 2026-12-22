@@ -453,3 +453,31 @@ func TestTheEventsStreamTakesNewSubjects(t *testing.T) {
 		t.Errorf("the events stream has %d messages, want 1", got)
 	}
 }
+
+// An older version of the application restarts during a rolling deploy, or
+// another application uses the same stream.
+func TestTheEventsStreamKeepsSubjectsThatTheAppDoesntDeclare(t *testing.T) {
+	s := runServer(t)
+	env := map[string]string{"NATS_URL": s.ClientURL()}
+	shop := newApp(t, env, publishInTests, eventSubjects("orders.>"))
+	billing := newApp(t, env, publishInTests, eventSubjects("invoices.>"))
+	if err := PublishDurable(shop.Context(), "orders.new", order{N: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := PublishDurable(billing.Context(), "invoices.new", order{N: 1}); err != nil {
+		t.Fatal(err)
+	}
+	narrow := newApp(t, env, publishInTests, eventSubjects("orders.new"))
+	if err := PublishDurable(narrow.Context(), "orders.new", order{N: 1}); err != nil {
+		t.Fatal(err)
+	}
+	js, err := jetstream.New(mustConnect(t, s.ClientURL()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, subject := range []string{"orders.old", "invoices.new"} {
+		if _, err := js.Publish(t.Context(), subject, []byte(`{"n":2}`)); err != nil {
+			t.Errorf("the stream stopped storing %s: %v", subject, err)
+		}
+	}
+}

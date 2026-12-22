@@ -1,6 +1,7 @@
 package laravelnats
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -32,6 +33,9 @@ type conn struct {
 	propagateTraces bool
 	// events is the managed stream after Config.ConfigureEvents.
 	events jetstream.StreamConfig
+	// apiPrefix replaces $JS.API for a JetStream domain or an imported API.
+	// It has no trailing dot, and is empty for the default.
+	apiPrefix string
 
 	mu sync.Mutex
 	nc *nats.Conn
@@ -62,6 +66,31 @@ func (c *conn) get() (*nats.Conn, error) {
 	return c.nc, nil
 }
 
+// jetStream returns the JetStream API that the settings select.
+func (c *conn) jetStream(nc *nats.Conn) (jetstream.JetStream, error) {
+	if c.apiPrefix == "" {
+		return jetstream.New(nc)
+	}
+
+	return jetstream.NewWithAPIPrefix(nc, c.apiPrefix)
+}
+
+// api returns the subject of a JetStream API endpoint.
+func (c *conn) api(endpoint string) string {
+	return cmp.Or(c.apiPrefix, "$JS.API") + "." + endpoint
+}
+
+// kvSubject returns the subject that writes a key. Leaf nodes and other
+// accounts don't pass $KV, so the write goes through the API prefix, as
+// jetstream.KeyValue sends it.
+func (c *conn) kvSubject(subject string) string {
+	if c.apiPrefix == "" {
+		return subject
+	}
+
+	return c.api(subject)
+}
+
 // eventStream creates or updates the events stream, when the application
 // lists subjects for it. It does nothing after it succeeds, until
 // publishDurable finds the stream gone.
@@ -74,12 +103,12 @@ func (c *conn) eventStream(ctx context.Context, nc *nats.Conn) error {
 	if c.eventsReady {
 		return nil
 	}
-	js, err := jetstream.New(nc)
+	js, err := c.jetStream(nc)
 	if err != nil {
 		return err
 	}
-	// The application owns the events stream's subjects and may change
-	// them, so only its retention and transform must match.
+	// The application may add subjects to the events stream, so only its
+	// retention and transform must match.
 	if _, err := provision(ctx, js, c.events, false); err != nil {
 		return fmt.Errorf("laravelnats: set up the events stream %s: %w", c.events.Name, err)
 	}

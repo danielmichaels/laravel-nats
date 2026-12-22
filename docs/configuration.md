@@ -11,6 +11,8 @@ Register `laravelnats.Install()` in [bootstrap/app.go](../README.md#installation
 | `NATS_EMBEDDED_DIR` | Where the embedded server keeps jobs | `storage/nats` |
 | `NATS_QUEUE` | The connection's default queue | `default` |
 | `NATS_INBOX_PREFIX` | Reply inbox prefix, such as `_INBOX.billing`, without a trailing dot or wildcard | `_INBOX` |
+| `NATS_JETSTREAM_DOMAIN` | The [JetStream domain](#jetstream-domains) for every feature, such as `hub` | None |
+| `NATS_JETSTREAM_API_PREFIX` | The JetStream API prefix, instead of a domain | `$JS.API` |
 | `NATS_QUEUE_BLOCK_FOR` | Seconds an idle `Reserve` waits for a push | `0` |
 | `NATS_CACHE_BUCKET` | The value bucket. Locks use `LARAVEL_LOCKS` by default and `LOCKS_<bucket>` for a custom bucket. | `LARAVEL_CACHE` |
 | `NATS_SESSION_BUCKET` | The sessions' key-value bucket | `LARAVEL_SESSIONS` |
@@ -21,6 +23,22 @@ Register `laravelnats.Install()` in [bootstrap/app.go](../README.md#installation
 Give each store its own bucket. The app rejects duplicate stream names at startup, including the queue and events streams and the `KV_` streams behind the buckets. On first use, a store refuses to change an existing stream unless its only subject is `$KV.<bucket>.>`.
 
 For external servers, use **nats-server 2.14 or later**. The package does not check the version. Older servers may leave expired cache keys in storage. See [Authentication and TLS](production.md#authentication) for credentials.
+
+## JetStream domains
+
+Set `NATS_JETSTREAM_DOMAIN=hub` when the application connects to a leaf node and its streams live in the `hub` domain. Queues, events, durable subscriptions, the cache, sessions and feature flags all use it. For a JetStream API imported from another account, set `NATS_JETSTREAM_API_PREFIX` to the imported prefix instead. Import the subjects that you publish and the acknowledgement subjects too. The stores and the queue leases write keys under the prefix, so also map the exported `$KV.>` to `<prefix>.$KV.>` in the import.
+
+**Set `response: stream` on the export of the JetStream API.** The default allows one response for each request, so a listener that pulls several messages at once loses the others:
+
+```text
+exports: [
+  { service: "$JS.API.>", response: stream, accounts: [APP] }
+]
+```
+
+On a leaf node or with an imported prefix, replace `$JS.API` with the new prefix in the [permissions](production.md#permissions), such as `$JS.hub.API`. The stores write keys through that prefix too, so allow `$JS.hub.API.$KV.<bucket>.>` instead of `$KV.<bucket>.>`. A connection made directly to a server in the domain keeps the original permissions.
+
+**Use different subjects in each domain.** Jobs and events are published to plain subjects, which cross a leaf node connection. If streams in both domains store `laravel.queues.>`, each stores the job and it runs twice. Set another `Driver.Subject` and other event subjects for the applications in one domain.
 
 ## Configure the streams
 
@@ -76,7 +94,7 @@ The package warns and ignores changes to required settings. Other callback setti
 
 The driver chooses the lease bucket after `ConfigureStream` runs. `LARAVEL_QUEUES` uses `LARAVEL_LEASES` and custom streams use `LEASES_<stream>`. Two streams can assign the same sequence number to different jobs, so sharing reservation records could cause a worker to skip a job. The driver keeps each record for 5 times `queue.Lease` to cover redelivery. If `ConfigureLeases` changes `Bucket` or `TTL`, the driver logs a warning for each changed field at construction and ignores only those changes.
 
-The queue stream, lease bucket and store buckets keep their subjects. The package refuses to change an existing stream of the same name with other subjects, retention or subject transform. **The application owns the events stream by name** and can replace its subjects and limits. Use a distinct name for each application sharing an account unless they deliberately manage the same stream.
+The queue stream, lease bucket and store buckets keep their subjects. The package refuses to change an existing stream of the same name with other subjects, retention or subject transform. **The application owns the events stream by name** and can add subjects and replace its limits. It keeps subjects that you no longer declare. Use a distinct name for each application sharing an account unless they deliberately manage the same stream.
 
 Removing a limit requests the default on the next start. If the server refuses an update, such as a storage type change, the package returns the error without deleting the stream. **Renaming a stream doesn't move its data**, and the server refuses a new name for subjects that the old stream still stores.
 

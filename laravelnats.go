@@ -54,6 +54,13 @@ type Config struct {
 	// InboxPrefix sets the connection's reply inbox prefix. NATS_INBOX_PREFIX
 	// sets it. An empty value keeps the NATS client's default.
 	InboxPrefix string
+	// JetStreamDomain selects the JetStream domain that every feature uses,
+	// such as hub from a leaf node. NATS_JETSTREAM_DOMAIN sets it.
+	JetStreamDomain string
+	// JetStreamAPIPrefix replaces $JS.API, for a JetStream API imported from
+	// another account. NATS_JETSTREAM_API_PREFIX sets it. Set it or
+	// JetStreamDomain, not both.
+	JetStreamAPIPrefix string
 
 	// Token authenticates with a token. NATS_TOKEN sets it.
 	Token string
@@ -206,6 +213,9 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		SessionBucket: env.String("NATS_SESSION_BUCKET", "LARAVEL_SESSIONS"),
 		FeatureBucket: env.String("NATS_FEATURE_BUCKET", "LARAVEL_FEATURES"),
 
+		JetStreamDomain:    env.String("NATS_JETSTREAM_DOMAIN", ""),
+		JetStreamAPIPrefix: env.String("NATS_JETSTREAM_API_PREFIX", ""),
+
 		PropagateTraces: env.Bool("NATS_PROPAGATE_TRACES", false),
 		Driver: Options{
 			Stream:   "LARAVEL_QUEUES",
@@ -218,6 +228,10 @@ func (p *Package) Register(app *laravel.Registrar) error {
 	}
 
 	options, err := cfg.options()
+	if err != nil {
+		return err
+	}
+	apiPrefix, err := cfg.apiPrefix()
 	if err != nil {
 		return err
 	}
@@ -234,6 +248,7 @@ func (p *Package) Register(app *laravel.Registrar) error {
 	}
 	c := dial(url, options...)
 	c.shared = e
+	c.apiPrefix = apiPrefix
 	c.muted = app.Config().App.Env == config.Testing && !cfg.PublishInTests
 	c.outbox = cfg.Outbox
 	c.propagateTraces = cfg.PropagateTraces
@@ -331,6 +346,30 @@ func (p *Package) Register(app *laravel.Registrar) error {
 	app.Commands(listen)
 
 	return nil
+}
+
+// apiPrefix returns the prefix of the JetStream API without a trailing dot,
+// or "" for the default.
+func (cfg Config) apiPrefix() (string, error) {
+	prefix := strings.TrimSuffix(cfg.JetStreamAPIPrefix, ".")
+	if prefix == "$JS.API" {
+		prefix = ""
+	}
+	switch {
+	case cfg.JetStreamDomain != "" && prefix != "":
+		return "", errors.New("laravelnats: set NATS_JETSTREAM_DOMAIN or NATS_JETSTREAM_API_PREFIX, not both")
+	case cfg.JetStreamDomain != "":
+		if !validToken(cfg.JetStreamDomain) {
+			return "", fmt.Errorf("laravelnats: NATS_JETSTREAM_DOMAIN is %q: use one subject token", cfg.JetStreamDomain)
+		}
+		return "$JS." + cfg.JetStreamDomain + ".API", nil
+	case prefix != "":
+		if err := checkSubject(prefix); err != nil {
+			return "", fmt.Errorf("laravelnats: NATS_JETSTREAM_API_PREFIX: %w", err)
+		}
+	}
+
+	return prefix, nil
 }
 
 // authenticates reports whether cfg sets credentials or TLS.

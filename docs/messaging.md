@@ -15,9 +15,9 @@ Use Core NATS for live updates that can be missed. Use JetStream when subscriber
 | Update state that every process keeps | `Subscribe` | No |
 | Handle slow messages in parallel | `Subscribe(...).Concurrency(n)` | No |
 | Share work across processes with retries after downtime | `Subscribe(...).Durable("name")` or `Event[T](...).Durable("name")` | Yes |
-| Read a consumer managed by another team | `Subscribe(...).Bind("name")` or `Event[T](...).Bind("name")` | Yes |
+| Read a consumer managed by another team | `Subscribe(...).Bind("STREAM", "name")` or `Event[T](...).Bind("STREAM", "name")` | Yes |
 | Update state that every process keeps, without losing messages during a network break | `Subscribe(...).Durable("name").Fanout()` | Yes |
-| Handle messages the stream stored before the subscription existed | `.Durable("name").ReplayAll()` or `.ReplayFrom(t)` | Yes |
+| Skip messages the stream stored before the subscription existed | `.Durable("name")` with `DeliverNewPolicy` in [`Configure`](#start-position), or `.ReplayFrom(t)` | Yes |
 | Reject messages with fields that the handler's type doesn't have | `Subscribe(...).Strict()`, `Event[T](...).Strict()`, or `Reply(...).Strict()` | No |
 | Ask another service and wait for the answer | `Request[T]` | No |
 | Collect several answers to one request | `RequestMany[T]` | No |
@@ -120,7 +120,13 @@ To recover from a crash between commit and publish, enable the [transactional ou
 
 Keep the same group during a rolling upgrade. A plain subscription receives its own copy alongside a queue group, and two different groups both handle the same request. To switch groups, pause publishers and drain the old listeners before starting replacements. Explicit queue groups and `Fanout` still work.
 
-Check `nats consumer info <stream> <name>` before deploying. The old prefix replaced every character outside `[A-Za-z0-9_-]` in `APP_NAME` with `_`. Use the full existing name to resume. An unused name starts a separate consumer that can skip pending messages or replay old ones with `ReplayAll`. For durable fanout, check permissions for the new `name_<id>` prefix.
+Check `nats consumer info <stream> <name>` before deploying. The old prefix replaced every character outside `[A-Za-z0-9_-]` in `APP_NAME` with `_`. Use the full existing name to resume. An unused name starts a separate consumer that handles every message the stream still keeps again. For durable fanout, check permissions for the new `name_<id>` prefix.
+
+**A new durable consumer now starts with the first stored message.** v0.8.0 started with new messages. An existing consumer keeps its position. Durable fanout creates a consumer each time a process starts, so it now replays the stream on every restart. To keep the old behavior, set [`DeliverNewPolicy`](#start-position).
+
+**A message that fails its last try stays in the stream.** v0.8.0 terminated it. If you collect dead letters, read the `MAX_DELIVERIES` advisory as well as `MSG_TERMINATED`.
+
+**The events stream keeps subjects that you no longer declare.** v0.8.0 removed them, which stopped other applications and older versions from storing their events. To stop storing a subject, delete it from your configuration, then remove it from the stream with `nats stream edit`. If a new subject partly overlaps a stored one, such as `*.paid` with `orders.*`, the server refuses both together and the listener does not start. Edit the subjects of the stream first.
 
 **`Durable` manages settings for every reader.** If the new name already exists, check its filter, retry policy, limits and metadata. `Durable` can overwrite those settings or remove metadata. Use [Bind](#bind-to-an-existing-consumer) to share work without changing the configuration, or choose an unused name for independent delivery.
 
@@ -326,25 +332,32 @@ laravelnats.Install(func(cfg *laravelnats.Config) {
 
 `Durable("payments")` uses the consumer `payments` on the stream that stores the subject. All readers of that consumer share work and acknowledgement state, even across apps. Use separate names for independent copies. The listener creates or updates the consumer settings and refuses to replace a different subject filter. A durable subscription can't use `Queue`.
 
-By default, a new consumer starts with messages stored after its creation. Messages sent while no listener runs wait in the stream. Restart with the same name to resume.
+A new consumer starts with the first message that the stream keeps, as in JetStream. Messages sent while no listener runs wait in the stream. Restart with the same name to resume.
+
+The listener finds the stream by subject. If several streams store matching messages, it refuses to start and names them. Choose one with `Stream`, and add a subscription for each other stream:
+
+```go
+laravelnats.Subscribe("orders.>", AuditOrder).Durable("audit").Stream("ORDERS_EU"),
+laravelnats.Subscribe("orders.>", AuditOrder).Durable("audit").Stream("ORDERS_US"),
+```
 
 ### Bind to an existing consumer
 
 Use `Bind` when another team owns the consumer. Leave the stream's subjects out of `ConfigureEvents` and `EventsSubjects` if that team also manages the stream.
 
 ```go
-laravelnats.Subscribe("payments.received", RecordPayment).Bind("ledger").Concurrency(4),
+laravelnats.Subscribe("payments.received", RecordPayment).Bind("PAYMENTS", "ledger").Concurrency(4),
 ```
 
-The listener finds the stream by subject and reads the existing durable pull consumer `ledger`. It acknowledges messages, so it advances the same position as other readers. It never creates, updates, deletes or recreates that consumer. A missing consumer fails startup. If the server reports its deletion, the listener exits with an error. Restart the listener after the owner restores or reconfigures it.
+The listener reads the existing durable pull consumer `ledger` on the stream `PAYMENTS`, which can be a mirror. It acknowledges messages, so it advances the same position as other readers. It never creates, updates, deletes or recreates that consumer. A missing consumer fails startup. If the server reports its deletion, the listener exits with an error. Restart the listener after the owner restores or reconfigures it.
 
-The consumer must use explicit acknowledgements, deliver message bodies and have exactly one matching filter, in either `FilterSubject` or `FilterSubjects`. If the owner changes the filter and a delivery falls outside the subscription, the listener exits without acknowledging that message. Use a consumer without priority groups. If it sets `MaxRequestExpires`, allow at least one second. The listener requests batches by message count, without a byte limit.
+The consumer must use explicit acknowledgements and deliver message bodies. It can have no filter, one or several, but the subscription's subject must cover everything it delivers. For example, use `payments.*` for a consumer that filters `payments.received` and `payments.refunded`. If the owner changes the filter and a delivery falls outside the subscription, the listener exits without acknowledging that message. Use a consumer without priority groups. If it sets `MaxRequestExpires`, allow at least one second. The listener requests batches by message count, without a byte limit.
 
-`Bind` takes its retry limits and timing from JetStream, including unlimited deliveries. A rejected or undecodable message still terminates immediately. Use `Strict` and `Concurrency` as usual. `Durable`, `Queue`, `Fanout`, replay and `Configure` cannot be combined with `Bind`.
+`Bind` takes its retry limits and timing from JetStream, including unlimited deliveries. After the last try, the message stays in the stream and the server publishes a `MAX_DELIVERIES` advisory. A rejected or undecodable message still terminates immediately. Use `Strict` and `Concurrency` as usual. `Durable`, `Stream`, `Queue`, `Fanout`, replay and `Configure` cannot be combined with `Bind`.
 
 ### Retries
 
-By default, `Durable` retries a handler error or panic after 1 second, 10 seconds, 1 minute, and 5 minutes. After the fifth try, it is reported and dropped. A message that doesn't decode is reported and dropped at once. To keep the messages that are dropped, see [Dead letters](#dead-letters). A message can arrive more than once, such as after a crash, so make the handlers idempotent. From the moment a message arrives until its handler returns, `nats:listen` tells the server it still has the message, so a slow handler, or a message that waits for one, keeps its lease.
+By default, `Durable` retries a handler error or panic after 1 second, 10 seconds, 1 minute, and 5 minutes. After the fifth try, it is reported and not delivered to that consumer again. It stays in the stream until the stream's retention removes it. On a work queue, it stays until a stream limit or you remove it. A message that doesn't decode is reported and terminated at once, which deletes it from a work queue. To collect both, see [Dead letters](#dead-letters). A message can arrive more than once, such as after a crash, so make the handlers idempotent. From the moment a message arrives until its handler returns, `nats:listen` tells the server it still has the message, so a slow handler, or a message that waits for one, keeps its lease.
 
 A retry can't fix a bad message, such as one with a missing ID. To drop it at once, return the error through `laravelnats.Reject`. The message is reported and dropped without retries:
 
@@ -381,13 +394,15 @@ The package still sets where the consumer starts for `ReplayAll`, `ReplayFrom` a
 
 ### Dead letters
 
-When `nats:listen` drops a message, after its last try, because it doesn't decode, or because the handler returned `Reject`, it reports the error and terminates the message. The server stops delivering the message to that consumer and publishes an advisory with its stream sequence:
+When a message doesn't decode, or the handler returns `Reject`, `nats:listen` reports the error and terminates the message. The server stops delivering it to that consumer and publishes a `MSG_TERMINATED` advisory with its stream sequence:
 
 ```json
 {"type":"io.nats.jetstream.advisory.v1.terminated","stream":"LARAVEL_EVENTS","consumer":"shop_charge","consumer_seq":3,"stream_seq":1,"deliveries":3}
 ```
 
-This recovery method requires `LimitsPolicy`. With `WorkQueuePolicy` or `InterestPolicy`, termination can remove the original message immediately. Keep a separate copy if you need to recover it. The server publishes advisories with Core NATS, and a process that isn't connected misses them. To keep them, store them in a stream:
+When a message fails its last try, the server stops delivering it to that consumer and publishes a `MAX_DELIVERIES` advisory with the same `stream_seq` field.
+
+A message that failed its last try stays in the stream with every retention policy. A terminated message stays only with `LimitsPolicy`. `WorkQueuePolicy` and `InterestPolicy` can remove it immediately, so keep a separate copy if you need to recover it. The server publishes advisories with Core NATS, and a process that isn't connected misses them. To keep them, store them in a stream:
 
 ```sh
 nats stream add DEAD_LETTERS --defaults \
@@ -396,21 +411,29 @@ nats stream add DEAD_LETTERS --defaults \
 
 Then read `DEAD_LETTERS` with a durable consumer. For each advisory, get the message at `stream_seq` from the stream that `stream` names, such as `nats stream get LARAVEL_EVENTS 1` or `GetMsg` in the `jetstream` package, and save it where you keep dead letters. Get it before the stream's age limit removes it, 7 days by default for `LARAVEL_EVENTS`.
 
-- **Capture `MAX_DELIVERIES` too.** When the process stops during the last try, nothing terminates the message. The server publishes a `MAX_DELIVERIES` advisory instead when the try times out.
+- **Capture both advisories.** `MAX_DELIVERIES` covers failed retries and a process that stops during the last try. `MSG_TERMINATED` covers rejected and undecodable messages. A durable fanout process deletes its consumer when it stops, so a message that fails during shutdown can produce neither.
 - **Consumer names end the subject.** The example uses `Durable("shop_charge")`. A fanout consumer's name ends with a random ID, so match consumers with `>`.
 - **The reader needs permissions** to read `DEAD_LETTERS` and to publish `$JS.API.STREAM.MSG.GET.LARAVEL_EVENTS`.
 
-### Replay
+### Start position
 
-To start a new consumer with older messages, add `ReplayAll()` for everything the stream keeps, or `ReplayFrom(t)` for the messages stored at or after `t`. Replay applies only when the consumer is created. A consumer that exists keeps its place, so adding `ReplayAll` to a subscription that already runs changes nothing. To replay again, give the subscription a new name:
+A new consumer starts with everything the stream keeps. Add `ReplayFrom(t)` to start with the messages stored at or after `t`. To start with new messages only, set the native policy:
 
 ```go
-laravelnats.Event[events.PaymentReceived]("payments.received").Durable("payments-backfill").ReplayAll(),
+laravelnats.Subscribe("payments.received", NotifyPayment).
+	Durable("notify").
+	Configure(func(c *jetstream.ConsumerConfig) { c.DeliverPolicy = jetstream.DeliverNewPolicy }),
+```
+
+A work queue stream accepts only the default. The start applies when the consumer is created, and a consumer that exists keeps its place. If someone deletes a shared consumer while listeners run, a listener creates it again from the same start, so handlers can see old messages again. To replay on purpose, give the subscription a new name:
+
+```go
+laravelnats.Event[events.PaymentReceived]("payments.received").Durable("payments-backfill"),
 ```
 
 ### Fanout
 
-`Durable("name").Fanout()` gives every `nats:listen` process every stored message, for state that each process keeps. Each process creates its own consumer when it starts and deletes it when it stops. The consumer keeps messages for its process through a network break or a server restart, and retries failures as a shared consumer does. When a process crashes, the server deletes its consumer after 5 minutes without a reader. A process that is cut off longer than that creates its consumer again after the last message it finished. A process that restarts gets a new consumer, which starts with new messages, unless the subscription also uses `ReplayAll` or `ReplayFrom`.
+`Durable("name").Fanout()` gives every `nats:listen` process every stored message, for state that each process keeps. Each process creates its own consumer when it starts and deletes it when it stops. The consumer keeps messages for its process through a network break or a server restart, and retries failures as a shared consumer does. When a process crashes, the server deletes its consumer after 5 minutes without a reader. A process that is cut off longer than that creates its consumer again after the last message it finished. A process that restarts gets a new consumer, which replays everything the stream keeps. For new messages only, set [`DeliverNewPolicy`](#start-position). For recent ones, use `ReplayFrom`. A work queue stream gives each message to one consumer, so it refuses `Fanout`.
 
 ### Streams and retention
 
@@ -422,7 +445,7 @@ cfg.ConfigureEvents = func(s *jetstream.StreamConfig) {
 	s.Retention = jetstream.WorkQueuePolicy
 }
 cfg.Subscriptions = []laravelnats.Subscription{
-	laravelnats.Subscribe("images.uploaded", ResizeImage).Durable("images").ReplayAll(),
+	laravelnats.Subscribe("images.uploaded", ResizeImage).Durable("images"),
 }
 ```
 
@@ -430,15 +453,15 @@ cfg.Subscriptions = []laravelnats.Subscription{
 | --- | --- |
 | `jetstream.LimitsPolicy` (default) | A stream limit expires or evicts it, independent of acknowledgements |
 | `jetstream.InterestPolicy` | All interested consumers acknowledge it. With no matching consumer, the stream does not retain it |
-| `jetstream.WorkQueuePolicy` | The worker acknowledges it. Consumer filters cannot overlap. Use `ReplayAll()` for a new managed consumer and share that consumer across workers |
+| `jetstream.WorkQueuePolicy` | The worker acknowledges it. Consumer filters cannot overlap, so share one consumer across workers |
 
 Stream age, size and count limits still apply to all three policies. `Queue("images")` only distributes live Core NATS messages. It does not store work.
 
-Set `s.Subjects` in `ConfigureEvents` to manage `LARAVEL_EVENTS`. Use `s.Name` for another name. The application can replace the subjects and limits of an existing stream with that name if its retention policy and subject transform match. Use a separate name for each application. A durable publish to a managed subject fails if another stream receives it.
+Set `s.Subjects` in `ConfigureEvents` to manage `LARAVEL_EVENTS`. Use `s.Name` for another name. The application can add subjects to an existing stream with that name and replace its limits if the retention policy and subject transform match. It keeps subjects that you did not declare, so a rolling deploy or another application does not lose events. Two processes that change the subjects at the same moment can still overwrite each other, so start one process first when you add a subject. Applications that share a stream also overwrite its limits, so use a separate name for each application. A durable publish to a managed subject fails if another stream receives it.
 
 Each process applies the configuration when `nats:listen` starts or on the first durable publish to the managed stream. Lowering `s.MaxAge` deletes older messages then. The default is 7 days. Set it to `0` for no age limit. If you set `s.MaxAge` below 5 minutes in the callback, also set `s.Duplicates` to that duration or less. Alternatively, set `cfg.EventsMaxAge` before the callback to shorten the default duplicate window automatically.
 
-To read a stream that someone else owns, leave its subjects out of the managed stream. `Durable` finds it by subject. With no managed subjects, the package creates no events stream. The app refuses to start `nats:listen` when no stream stores a durable subscription's subject.
+To read a stream that someone else owns, leave its subjects out of the managed stream. `Durable` finds it by subject, or by name with `Stream`. With no managed subjects, the package creates no events stream. The app refuses to start `nats:listen` when no stream stores a durable subscription's subject.
 
 - **`MessageID` deduplicates only within the stream's duplicate window.** The default is 5 minutes for `LARAVEL_EVENTS` and 2 minutes for streams you create yourself. A repeat after the window is stored again.
 - **A stream keeps messages only up to its limits.** A consumer that is down longer than the retention period misses older messages. At a size limit, the default discard policy deletes the oldest messages.
