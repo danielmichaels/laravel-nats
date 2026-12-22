@@ -238,7 +238,7 @@ func checkExpectations(h nats.Header, durable, outbox bool) error {
 				return fmt.Errorf("laravelnats: invalid %s: %w", name, nats.ErrInvalidArg)
 			}
 		case jetstream.ExpectedLastSubjSeqSubjHeader:
-			if !server.IsValidSubject(values[0]) || h.Get(jetstream.ExpectedLastSubjSeqHeader) == "" {
+			if !server.IsValidSubject(values[0]) || strings.ContainsAny(values[0], "{}") || h.Get(jetstream.ExpectedLastSubjSeqHeader) == "" {
 				return fmt.Errorf("laravelnats: expected subject requires a valid subject and sequence: %w", nats.ErrInvalidArg)
 			}
 		}
@@ -431,8 +431,12 @@ func (c *conn) publishDurable(ctx context.Context, nc *nats.Conn, msg *nats.Msg)
 }
 
 // checkSubject returns an error that wraps nats.ErrBadSubject when no
-// message can be published to subject.
+// message can be published to subject. A wildcard subscription would
+// receive an unexpanded {name} as if it were a value.
 func checkSubject(subject string) error {
+	if strings.ContainsAny(subject, "{}") {
+		return fmt.Errorf("laravelnats: %q has braces: build a concrete subject with Subject or Pattern.Build: %w", subject, nats.ErrBadSubject)
+	}
 	if !server.IsValidPublishSubject(subject) {
 		return fmt.Errorf("laravelnats: publish to %q: %w", subject, nats.ErrBadSubject)
 	}

@@ -37,6 +37,8 @@ import (
 // message goes to one nats:listen process of the application, however many
 // run. Call [Subscription.Fanout] to give every process every message.
 type Subscription struct {
+	pattern     *subjectPattern
+	patternErr  error
 	subject     string
 	queue       string
 	fanout      bool
@@ -125,17 +127,15 @@ func MessageFrom(ctx context.Context) (Message, bool) {
 // listener's does. A message that doesn't decode, and an error that handle
 // returns, are reported, and the message isn't delivered again.
 func Subscribe[T any](subject string, handle func(ctx context.Context, msg T) error) Subscription {
-	return Subscription{
-		subject:     subject,
-		concurrency: 1,
-		handle: func(ctx context.Context, data []byte, strict bool) error {
-			var msg T
-			if err := json.Unmarshal(data, &msg, json.RejectUnknownMembers(strict)); err != nil {
-				return permanent{fmt.Errorf("decode it into %T: %w", msg, err)}
-			}
-			return handle(ctx, msg)
-		},
+	s := subscriptionFor(subject)
+	s.handle = func(ctx context.Context, data []byte, strict bool) error {
+		var msg T
+		if err := json.Unmarshal(data, &msg, json.RejectUnknownMembers(strict)); err != nil {
+			return permanent{fmt.Errorf("decode it into %T: %w", msg, err)}
+		}
+		return handle(ctx, msg)
 	}
+	return s
 }
 
 // Event returns a [Subscription] that decodes each message on subject from
@@ -155,6 +155,7 @@ func Event[T any](subject string) Subscription {
 		}
 		return event.Dispatch(ctx, e)
 	})
+	subject = s.subject
 	var zero T
 	if t := reflect.TypeFor[T](); t.Kind() == reflect.Pointer {
 		// A nil pointer can't call a PublishOn or PublishDurableOn with a
@@ -462,6 +463,8 @@ func newListen(c *conn, appName string, subscriptions []Subscription, services [
 	seen := map[[2]string]bool{}
 	for i, s := range all {
 		switch {
+		case s.patternErr != nil:
+			return nil, s.patternErr
 		case (s.handle == nil && s.reply == nil) || s.subject == "":
 			return nil, fmt.Errorf("laravelnats: Config.Subscriptions[%d] has no subject: make it with laravelnats.Subscribe", i)
 		case s.loops:
@@ -938,7 +941,11 @@ func startDelivery(ctx context.Context, s Subscription, header nats.Header) (con
 	}
 	ctx = traced
 	if span.IsRecording() {
-		span.SetAttributes(attribute.String("messaging.system", "nats"), attribute.String("messaging.destination.template", s.subject))
+		template := s.subject
+		if s.pattern != nil {
+			template = s.pattern.original
+		}
+		span.SetAttributes(attribute.String("messaging.system", "nats"), attribute.String("messaging.destination.template", template))
 		if s.service != "" {
 			span.SetAttributes(attribute.String("nats.service", s.service))
 		}
@@ -1006,7 +1013,7 @@ func settle(ctx context.Context, s Subscription, msg jetstream.Msg, release func
 // handle runs s's middleware and handler for data, and returns a panic as
 // an error so one message can't stop the process.
 func handle(ctx context.Context, s Subscription, data []byte, m Message) error {
-	ctx = context.WithValue(ctx, messageKey{}, m)
+	ctx = s.withMessage(ctx, m)
 	return run(ctx, s.middleware, func(ctx context.Context) error { return s.handle(ctx, data, s.strict) }, func(err error) {
 		laravel.Report(logContext(ctx), fmt.Errorf("laravelnats: handle a message on %s: %w", m.Subject, err))
 	})
