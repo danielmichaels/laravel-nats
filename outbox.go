@@ -5,7 +5,6 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
-	"log/slog"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -21,11 +20,10 @@ import (
 // transactions until they are published.
 const outboxTable = "nats_outbox"
 
-// outboxGrace is how old a row must be before the relay publishes it, so
-// the relay doesn't race the publish that follows the commit.
-const outboxGrace = 10 * time.Second
+const outboxInterval = 10 * time.Second
+const outboxLease = time.Minute
 
-// outboxBatch is how many rows the relay publishes in each run.
+// Bound the errors retained while draining a large backlog.
 const outboxBatch = 100
 
 // outboxAttempts is how many times the relay tries a row before it reports
@@ -37,7 +35,7 @@ const outboxAttempts = 20
 // after its attempts failed. The wait doubles from 20 seconds up to an
 // hour.
 func outboxDelay(attempts int) time.Duration {
-	return min(outboxGrace<<attempts, time.Hour)
+	return min(outboxInterval<<attempts, time.Hour)
 }
 
 // outboxMigration creates the outbox table.
@@ -69,13 +67,14 @@ var outboxHeadersMigration = db.Migration{
 
 // outboxRow is a message that waits in the outbox.
 type outboxRow struct {
-	ID       int64   `db:"id"`
-	Subject  string  `db:"subject"`
-	MsgID    string  `db:"msg_id"`
-	Headers  *string `db:"headers"`
-	Data     string  `db:"data"`
-	Durable  bool    `db:"durable"`
-	Attempts int     `db:"attempts"`
+	ID            int64   `db:"id"`
+	Subject       string  `db:"subject"`
+	MsgID         string  `db:"msg_id"`
+	Headers       *string `db:"headers"`
+	Data          string  `db:"data"`
+	Durable       bool    `db:"durable"`
+	Attempts      int     `db:"attempts"`
+	reservedUntil time.Time
 }
 
 // store writes the message to the outbox in ctx's transaction, and
@@ -92,24 +91,23 @@ func (c *conn) store(ctx context.Context, msg *nats.Msg, durable bool) error {
 	if id == "" {
 		id = nuid.Next()
 	}
-	row := outboxRow{Subject: subject, MsgID: id, Data: string(msg.Data), Durable: durable}
+	var headers *string
 	msg.Header.Del(nats.MsgIdHdr)
 	if len(msg.Header) > 0 {
-		headers, err := json.Marshal(msg.Header)
+		encoded, err := json.Marshal(msg.Header)
 		if err != nil {
 			return fmt.Errorf("laravelnats: encode headers for %s: %w", subject, err)
 		}
-		row.Headers = new(string(headers))
+		headers = new(string(encoded))
 	}
 	now := date.Now(ctx)
-	var err error
-	row.ID, err = db.Table(outboxTable).InsertGetID(ctx, db.Values{
+	err := db.Table(outboxTable).Insert(ctx, db.Values{
 		"subject":      subject,
 		"msg_id":       id,
-		"headers":      row.Headers,
-		"data":         row.Data,
+		"headers":      headers,
+		"data":         string(msg.Data),
 		"durable":      durable,
-		"available_at": now.Add(outboxGrace),
+		"available_at": now.Truncate(time.Second),
 		"created_at":   now,
 	})
 	if err != nil {
@@ -117,120 +115,149 @@ func (c *conn) store(ctx context.Context, msg *nats.Msg, durable bool) error {
 	}
 
 	return db.AfterCommit(ctx, func(ctx context.Context) error {
-		if err := c.claim(ctx, row); err != nil {
-			slog.WarnContext(ctx, "a committed NATS message wasn't published, so the outbox will try again", "subject", subject, "error", err)
+		wake := func() { laravel.Background(db.Concurrent(ctx), c.relay) }
+		if c.startRelay(wake) {
+			wake()
 		}
 		return nil
 	})
 }
 
-// claim locks row and publishes it, unless a relay has taken it or already
-// published it, such as when the transaction took longer than outboxGrace.
-func (c *conn) claim(ctx context.Context, row outboxRow) error {
-	return db.Transaction(ctx, func(ctx context.Context) error {
-		rows, err := db.Table(outboxTable).Select("id").Where("id", "=", row.ID).SkipLocked().Get[outboxRow](ctx)
+// A commit can arrive after the running relay's last query but before it exits.
+func (c *conn) startRelay(wake func()) bool {
+	c.outboxMu.Lock()
+	defer c.outboxMu.Unlock()
+	if c.relaying {
+		if wake != nil {
+			c.relayPending = wake
+		}
+		return false
+	}
+	c.relaying = true
+	return true
+}
+
+// Reserve only the next message. The transaction releases its locks before
+// the network call, and a crash leaves the row eligible after the lease.
+func reserveOutboxRow(ctx context.Context, due time.Time) (*outboxRow, error) {
+	var row *outboxRow
+	err := db.Transaction(ctx, func(ctx context.Context) error {
+		rows, err := db.Table(outboxTable).
+			Select("id", "subject", "msg_id", "headers", "data", "durable", "attempts").
+			Where("available_at", "<=", due).OrderBy("id").Limit(1).
+			SkipLocked().Get[outboxRow](ctx)
 		if err != nil || len(rows) == 0 {
 			return err
 		}
-		return c.flush(ctx, row)
+		row = &rows[0]
+		row.reservedUntil = date.Now(ctx).Add(outboxLease).Truncate(time.Second)
+		_, err = db.Table(outboxTable).Where("id", "=", row.ID).Update(ctx, db.Values{"available_at": row.reservedUntil})
+		return err
 	})
+	return row, err
 }
 
-// flush publishes row and deletes it. A row that is larger than the
-// server allows, has a subject that no message can have, or has headers
-// that don't decode can never publish, and neither can a row that a
-// stream rejects with [ErrConflict], so flush reports it and deletes it.
+// A late publisher must not delete or reschedule a newer reservation.
+func (row outboxRow) reservation() *db.Query {
+	return db.Table(outboxTable).Where("id", "=", row.ID).Where("available_at", "=", row.reservedUntil)
+}
+
+// Only retryable publish failures count against the message's retry budget.
+// Report permanent rejections and let the caller remove the row.
 func (c *conn) flush(ctx context.Context, row outboxRow) error {
 	msg := nats.NewMsg(row.Subject)
 	msg.Data = []byte(row.Data)
 	if row.Headers != nil {
 		if err := json.Unmarshal([]byte(*row.Headers), &msg.Header); err != nil {
 			laravel.Report(ctx, fmt.Errorf("laravelnats: drop the outbox message %d to %s, whose headers don't decode: %w", row.ID, row.Subject, err))
-			return deleteOutboxRow(ctx, row.ID)
+			return nil
 		}
 	}
 	msg.Header.Set(nats.MsgIdHdr, row.MsgID)
-	_, err := c.send(ctx, msg, row.Durable)
+	publish, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
+	_, err := c.send(publish, msg, row.Durable)
 	if err == nil && !row.Durable {
 		// A core publish only buffers the message, so the row stays until
 		// the server has read it.
 		nc, _ := c.get()
-		err = nc.Flush()
+		err = nc.FlushWithContext(publish)
 	}
 	if errors.Is(err, nats.ErrMaxPayload) || errors.Is(err, nats.ErrBadSubject) || errors.Is(err, ErrConflict) {
 		laravel.Report(ctx, fmt.Errorf("laravelnats: drop the outbox message %d to %s, which can never publish: %w", row.ID, row.Subject, err))
-	} else if err != nil {
-		return err
+		return nil
 	}
-	return deleteOutboxRow(ctx, row.ID)
+	return err
 }
 
-func deleteOutboxRow(ctx context.Context, id int64) error {
-	if _, err := db.Table(outboxTable).Where("id", "=", id).Delete(ctx); err != nil {
-		return fmt.Errorf("laravelnats: delete the outbox message %d: %w", id, err)
+func (row outboxRow) remove(ctx context.Context) error {
+	if _, err := row.reservation().Delete(ctx); err != nil {
+		return fmt.Errorf("laravelnats: delete the outbox message %d: %w", row.ID, err)
 	}
 
 	return nil
 }
 
-// relay publishes the rows that are due, such as the rows of a process
-// that crashed between the commit and the publish. It locks the rows it
-// takes, so processes that relay at once take different rows. A row that
-// fails waits longer before each next attempt, and the relay goes on to
-// the rows behind it. It stops early only when NATS itself is unreachable.
-// It keeps the deletes of the rows it published.
+// Commits and ticks share one drain. Combine overlapping wakeups into one
+// more pass, even if the last query just found the table empty.
 func (c *conn) relay(ctx context.Context) error {
+	defer func() {
+		c.outboxMu.Lock()
+		wake := c.relayPending
+		c.relaying = wake != nil
+		c.relayPending = nil
+		c.outboxMu.Unlock()
+		if wake != nil {
+			wake()
+		}
+	}()
 	nc, err := c.get()
 	if err != nil {
 		return err
 	}
+	// A one-off command has no next tick. Drain all due rows, including
+	// those behind failed publishes, without chasing new arrivals.
+	due := date.Now(ctx)
 	var failed []error
-	err = db.Transaction(ctx, func(ctx context.Context) error {
-		rows, err := db.Table(outboxTable).
-			Select("id", "subject", "msg_id", "headers", "data", "durable", "attempts").
-			Where("available_at", "<=", date.Now(ctx)).
-			OrderBy("id").
-			Limit(outboxBatch).
-			SkipLocked().
-			Get[outboxRow](ctx)
-		if err != nil {
-			return fmt.Errorf("laravelnats: read the outbox: %w", err)
+	for {
+		if !nc.IsConnected() {
+			return errors.Join(append(failed, nats.ErrDisconnected)...)
 		}
-		for _, row := range rows {
-			err := c.flush(ctx, row)
-			if err == nil {
-				continue
+		row, err := reserveOutboxRow(ctx, due)
+		if err != nil {
+			return errors.Join(append(failed, fmt.Errorf("laravelnats: reserve outbox message: %w", err))...)
+		}
+		if row == nil {
+			return errors.Join(failed...)
+		}
+		if err := c.flush(ctx, *row); err != nil {
+			if len(failed) == outboxBatch {
+				laravel.Report(ctx, errors.Join(failed...))
+				failed = failed[:0]
 			}
 			failed = append(failed, fmt.Errorf("laravelnats: publish the outbox message %d to %s: %w", row.ID, row.Subject, err))
-			// The rows behind would fail the same way, and this row isn't
-			// at fault, so it keeps its attempts.
-			if !nc.IsConnected() {
-				break
+			if !nc.IsConnected() || ctx.Err() != nil {
+				return errors.Join(failed...)
 			}
-			if err := c.retryLater(ctx, row, err); err != nil {
-				return err
+			if err := c.retryLater(ctx, *row, err); err != nil {
+				return errors.Join(append(failed, err)...)
 			}
+		} else if err := row.remove(ctx); err != nil {
+			return errors.Join(append(failed, err)...)
 		}
-		return nil
-	})
-
-	return errors.Join(append(failed, err)...)
+	}
 }
 
 // retryLater counts the failed attempt of row, which failed with cause, and
 // delays its next attempt. After outboxAttempts, it reports the row and
 // deletes it.
 func (c *conn) retryLater(ctx context.Context, row outboxRow, cause error) error {
-	query := db.Table(outboxTable).Where("id", "=", row.ID)
 	attempts := row.Attempts + 1
 	if attempts >= outboxAttempts {
 		laravel.Report(ctx, fmt.Errorf("laravelnats: drop the outbox message %d to %s after %d attempts: %w", row.ID, row.Subject, attempts, cause))
-		if _, err := query.Delete(ctx); err != nil {
-			return fmt.Errorf("laravelnats: delete the outbox message %d: %w", row.ID, err)
-		}
-		return nil
+		return row.remove(ctx)
 	}
-	_, err := query.Update(ctx, db.Values{
+	_, err := row.reservation().Update(ctx, db.Values{
 		"attempts":     attempts,
 		"available_at": date.Now(ctx).Add(outboxDelay(attempts)),
 	})
@@ -245,9 +272,14 @@ func (c *conn) retryLater(ctx context.Context, row outboxRow, cause error) error
 func (c *conn) outboxTick() laravel.Tick {
 	return laravel.Tick{
 		Name:        "laravelnats:outbox",
-		Every:       outboxGrace,
-		Jitter:      outboxGrace / 5,
+		Every:       outboxInterval,
+		Jitter:      outboxInterval / 5,
 		Immediately: true,
-		Run:         c.relay,
+		Run: func(ctx context.Context) error {
+			if c.startRelay(nil) {
+				return c.relay(ctx)
+			}
+			return nil
+		},
 	}
 }

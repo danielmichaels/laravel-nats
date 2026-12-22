@@ -48,7 +48,8 @@ type Publishable interface {
 // stream when the application dispatches it, as jetstream.JetStream.Publish
 // does. PublishDurableOn returns the subject, and returning "" skips the
 // publish. The dispatch waits for the stream to acknowledge the message,
-// and fails when no stream stores the subject.
+// and fails when no stream stores the subject. In an outbox transaction,
+// the background publisher waits for the acknowledgement instead.
 //
 //	type PaymentReceived struct {
 //		PaymentID string `json:"payment_id"`
@@ -261,7 +262,7 @@ func addHeader(h nats.Header, name, value string) error {
 // on the connection of the application carried by ctx. It doesn't wait for
 // an acknowledgement, and subscribers that aren't connected miss the
 // message. With Config.Outbox, Publish in a database transaction writes
-// the message to the outbox and publishes it after the commit. When the
+// the message to the outbox for background delivery after commit. When the
 // application runs its tests, Publish does nothing, unless
 // Config.PublishInTests is set.
 func Publish(ctx context.Context, subject string, v any, opts ...PublishOption) error {
@@ -273,7 +274,7 @@ func Publish(ctx context.Context, subject string, v any, opts ...PublishOption) 
 // when no stream stores subject. For a managed event subject, it
 // creates the events stream first, and again when the stream is gone. With
 // Config.Outbox, PublishDurable in a database transaction writes the
-// message to the outbox and publishes it after the commit. Only
+// message to the outbox for background delivery after commit. Only
 // [WithExpectStream] can be checked through the outbox. Sequence and
 // last message ID checks require a direct publish and return [ErrConflict]
 // on a mismatch. In tests, PublishDurable does nothing unless

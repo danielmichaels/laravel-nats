@@ -59,6 +59,16 @@ func outboxApp(t *testing.T, natsURL, databaseURL string, options ...laraveltest
 	})}, options...)...)
 }
 
+func waitForRelay(t *testing.T, ctx context.Context) {
+	t.Helper()
+	c := laravel.ServicesOf[*conn](ctx)
+	waitFor(t, func() bool {
+		c.outboxMu.Lock()
+		defer c.outboxMu.Unlock()
+		return !c.relaying
+	})
+}
+
 // A committed event reaches NATS even when NATS is down at the commit, and
 // a rolled back one never does.
 func TestTheOutboxPublishesCommittedEventsOnly(t *testing.T) {
@@ -100,6 +110,7 @@ func testCommittedEventsOnly(t *testing.T, databaseURL string) {
 	}
 
 	order(1, true)
+	waitForRelay(t, ctx)
 	order(2, false)
 	if n := rows(); n != 1 {
 		t.Fatalf("the outbox has %d rows while NATS is down, want only the committed order", n)
@@ -110,14 +121,8 @@ func testCommittedEventsOnly(t *testing.T, databaseURL string) {
 	if err := client.Tick("laravelnats:outbox"); err != nil {
 		t.Fatal(err)
 	}
-	if n := rows(); n != 1 {
-		t.Errorf("the relay published a row that is newer than %v, want it left for the publish after the commit", outboxGrace)
-	}
-	client.Travel(outboxGrace + time.Second)
-	if err := client.Tick("laravelnats:outbox"); err != nil {
-		t.Fatal(err)
-	}
 	order(3, true)
+	waitForRelay(t, ctx)
 
 	for _, want := range []string{"order-created-1", "order-created-3"} {
 		select {
@@ -139,9 +144,65 @@ func testCommittedEventsOnly(t *testing.T, databaseURL string) {
 	}
 }
 
-// Two processes that relay at once publish each row once, because each
-// locks the rows it takes.
+func TestOutboxReleasesTheDatabaseBeforeWaitingForAnAck(t *testing.T) {
+	s := runServer(t)
+	url := "sqlite://" + filepath.Join(t.TempDir(), "app.sqlite")
+	app := outboxApp(t, s.ClientURL(), url)
+	app.Command("migrate").AssertSuccessful()
+	other := outboxApp(t, s.ClientURL(), url)
+	ctx := app.Context()
+	got := subscribe(t, s, "orders.paid")
+	if err := db.Transaction(ctx, func(ctx context.Context) error {
+		return PublishDurable(ctx, "orders.paid", 42, WithMessageID("paid-42"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// No stream answers. Hold the acknowledgement while another writer
+	// commits and a second process looks for abandoned messages.
+	var first *nats.Msg
+	select {
+	case first = <-got:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no publish after commit")
+	}
+	if err := db.Table(outboxTable).Insert(other.Context(), outboxRowValues("audit.login", "audit", "{}", false)); err != nil {
+		t.Fatal(err)
+	}
+	if err := other.Tick("laravelnats:outbox"); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := db.Table(outboxTable).Where("attempts", "=", 0).Count(ctx); err != nil || n != 1 {
+		t.Fatalf("want just the in-flight message, got %d rows: %v", n, err)
+	}
+	other.Travel(outboxLease + time.Second)
+	retried := make(chan error, 1)
+	go func() { retried <- other.Tick("laravelnats:outbox") }()
+	select {
+	case retry := <-got:
+		if err := retry.Respond([]byte(`{"error":{"code":503,"description":"unavailable"}}`)); err != nil {
+			t.Fatal(err)
+		}
+	case err := <-retried:
+		t.Fatalf("expired reservation not retried: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("no retry after reservation expired")
+	}
+	if err := <-retried; err == nil {
+		t.Fatal("expected a failed retry")
+	}
+	if err := first.Respond([]byte(`{"stream":"ORDERS","seq":1}`)); err != nil {
+		t.Fatal(err)
+	}
+	waitForRelay(t, ctx)
+	if n, err := db.Table(outboxTable).Where("attempts", "=", 1).Count(ctx); err != nil || n != 1 {
+		t.Fatalf("late ack changed the new reservation: %d rows, %v", n, err)
+	}
+}
+
+// Two processes that relay at once reserve different rows.
 func TestRelaysAtOncePublishEachRowOnce(t *testing.T) {
+	t.Run("sqlite", func(t *testing.T) { testRelaysAtOnce(t, "sqlite://"+filepath.Join(t.TempDir(), "app.sqlite")) })
 	eachServer(t, testRelaysAtOnce)
 }
 
@@ -154,7 +215,7 @@ func testRelaysAtOnce(t *testing.T, databaseURL string) {
 	if _, err := db.Table(outboxTable).Delete(ctx); err != nil {
 		t.Fatal(err)
 	}
-	const total = 2 * outboxBatch
+	const total = 2*outboxBatch + 1
 	rows := make([]db.Values, total)
 	for i := range rows {
 		rows[i] = db.Values{
@@ -228,6 +289,7 @@ func TestOutboxPreservesHeadersThroughCommitAndRetry(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("no message after commit")
 	}
+	waitForRelay(t, ctx)
 	if err := db.Transaction(ctx, func(ctx context.Context) error {
 		for _, opt := range []PublishOption{
 			WithExpectLastSequence(0), WithExpectLastSequencePerSubject(0),
@@ -243,6 +305,7 @@ func TestOutboxPreservesHeadersThroughCommitAndRetry(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	waitForRelay(t, ctx)
 	nc, err := Connection(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -252,7 +315,7 @@ func TestOutboxPreservesHeadersThroughCommitAndRetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	client.Travel(outboxGrace + time.Second)
+	client.Travel(outboxDelay(1) + time.Second)
 	if err := client.Tick("laravelnats:outbox"); err != nil {
 		t.Fatal(err)
 	}
@@ -274,7 +337,6 @@ func TestTheRelayMovesPastARowThatCantPublish(t *testing.T) {
 	if err := db.Table(outboxTable).Insert(ctx, outboxRowValues("orders bad", "bad", "{}", false), outboxRowValues("orders.created", "good", "{}", false)); err != nil {
 		t.Fatal(err)
 	}
-	client.Travel(outboxGrace + time.Second)
 
 	_ = client.Tick("laravelnats:outbox")
 	select {
@@ -294,9 +356,7 @@ func TestTheRelayMovesPastARowThatCantPublish(t *testing.T) {
 	}
 }
 
-// A relay that takes a row after its transaction commits, but before the
-// publish that follows the commit, publishes it once between them. This
-// happens when a transaction takes longer than the grace period.
+// Another process can publish the row before the commit callback runs.
 func TestARowIsPublishedOnceWhenARelayTakesItAfterTheCommit(t *testing.T) {
 	t.Run("sqlite", func(t *testing.T) {
 		testRelayAfterCommit(t, "sqlite://"+filepath.Join(t.TempDir(), "app.sqlite"))
@@ -313,7 +373,6 @@ func testRelayAfterCommit(t *testing.T, databaseURL string) {
 	if _, err := db.Table(outboxTable).Delete(ctx); err != nil {
 		t.Fatal(err)
 	}
-	relay.Travel(outboxGrace + time.Second)
 	nc, err := nats.Connect(s.ClientURL())
 	if err != nil {
 		t.Fatal(err)
@@ -337,7 +396,10 @@ func testRelayAfterCommit(t *testing.T, databaseURL string) {
 		t.Fatal(err)
 	}
 
-	time.Sleep(300 * time.Millisecond)
+	waitForRelay(t, ctx)
+	if err := nc.Flush(); err != nil {
+		t.Fatal(err)
+	}
 	if n := len(got); n != 1 {
 		t.Errorf("the message was published %d times, want once", n)
 	}
@@ -359,6 +421,7 @@ func TestTheOutboxTakesALongMessageID(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		waitForRelay(t, client.Context())
 		select {
 		case <-got:
 		case <-time.After(5 * time.Second):
@@ -418,12 +481,12 @@ func testRowsThatFail(t *testing.T, databaseURL string) {
 		return n
 	}
 
-	for range 2 {
-		_ = client.Tick("laravelnats:outbox")
+	if err := client.Tick("laravelnats:outbox"); !errors.Is(err, jetstream.ErrStreamMessageExceedsMaximum) {
+		t.Fatalf("want the stream rejection, got %v", err)
 	}
 	select {
 	case <-got:
-	case <-time.After(5 * time.Second):
+	case <-time.After(time.Second):
 		t.Fatalf("the row behind %d rows that fail wasn't published", outboxBatch)
 	}
 	for range outboxAttempts - 2 {
@@ -452,10 +515,11 @@ func TestAStreamThatDoesntAnswerDoesntEndTheRelayRun(t *testing.T) {
 	if err := db.Transaction(ctx, func(ctx context.Context) error { return event.Dispatch(ctx, orderPaid{OrderID: 1}) }); err != nil {
 		t.Fatal(err)
 	}
+	waitForRelay(t, ctx)
 	if err := db.Table(outboxTable).Insert(ctx, outboxRowValues("audit.login", "healthy", "{}", false)); err != nil {
 		t.Fatal(err)
 	}
-	client.Travel(outboxGrace + time.Second)
+	client.Travel(outboxDelay(1) + time.Second)
 
 	if err := client.Tick("laravelnats:outbox"); !errors.Is(err, jetstream.ErrNoStreamResponse) {
 		t.Errorf("the relay returned %v, want jetstream.ErrNoStreamResponse", err)

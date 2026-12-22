@@ -538,7 +538,7 @@ func RequestCredit(ctx context.Context, actor Actor, account int64, cmd CreditCo
 
 ### Consume the event in other services
 
-The outbox stores `InvoiceCredited` with the credit. After the commit, billing publishes it to `LARAVEL_EVENTS` with the message ID `invoice-credit-<id>`. Each service that must see every credit uses its own durable consumer. For example, a ledger application named `ledger` records each credit once:
+The outbox stores `InvoiceCredited` with the credit. After commit, billing publishes it to `LARAVEL_EVENTS` in the background with the message ID `invoice-credit-<id>`. A successful reply confirms the credit, but the ledger may not have received the event yet. Each service that must see every credit uses its own durable consumer. For example, a ledger application named `ledger` records each credit once:
 
 ```go
 func RecordCredit(ctx context.Context, e InvoiceCredited) error {

@@ -134,7 +134,8 @@ type Config struct {
 	// Otherwise publishing does nothing and Request and RequestMany return errors.
 	PublishInTests bool
 	// Outbox stores events and messages from Publish and PublishDurable in
-	// nats_outbox during a database transaction and publishes them after commit.
+	// nats_outbox during a database transaction. Laravel publishes them in
+	// the background after commit, without a separate worker.
 	// Request and RequestMany send immediately, even inside a transaction.
 	// Processes that run ticks publish the rows left by a crash.
 	// The package adds the table's migration. NATS_OUTBOX sets it.
