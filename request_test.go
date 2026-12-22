@@ -520,6 +520,85 @@ func TestTraceContextStaysInTheApplicationByDefault(t *testing.T) {
 	}
 }
 
+func TestNamedReplyTracesMiddlewareAndNestedRequests(t *testing.T) {
+	s := runServer(t)
+	recorder := tracetest.NewSpanRecorder()
+	app := func() *laraveltest.Client {
+		return laraveltest.New(t, laravel.Options{
+			Packages:       []laravel.Package{Install(publishInTests)},
+			TracerProvider: sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder)),
+		}, laraveltest.Env(map[string]string{"NATS_URL": s.ClientURL(), "NATS_PROPAGATE_TRACES": "true"}))
+	}
+	webApp, billing, tax := app(), app(), app()
+	stopTax := listen(t, s, tax, Reply("tax.quote", func(ctx context.Context, n int) (int, error) { return n / 10, nil }))
+	check := func(ctx context.Context, next func(context.Context) error) error {
+		if Param(ctx, "account") != "7123" || Param(ctx, "actor") != "5342" {
+			return errors.New("missing parameters")
+		}
+		if Param(ctx, "kind") != "user" {
+			return &ReplyError{Code: "denied", Description: "Access denied"}
+		}
+		ctx, span := tracing.Start(ctx, "check")
+		defer span.End()
+		return next(ctx)
+	}
+	sub := Reply(credit.String(), func(ctx context.Context, n int) (int, error) {
+		if fields, err := credit.Params(ctx); err != nil || fields != example {
+			return 0, errors.New("wrong credit parameters")
+		}
+		reply, err := Request[int](ctx, "tax.quote", n)
+		return reply.Value, err
+	})
+	stopBilling := listenWith(t, billing, nil, []Service{{Name: "billing", Middleware: []Middleware{check}, Subscriptions: []Subscription{sub}}})
+	ctx, root := tracing.Start(webApp.Context(), "http")
+	got, err := Request[int](ctx, wire, 70)
+	if err != nil || got.Value != 7 {
+		t.Fatalf("tax: %v, %v", got, err)
+	}
+	_, err = Request[int](ctx, "billing.7123.credit.service.5342", "wrong type")
+	if failure, ok := errors.AsType[*ServiceError](err); !ok || failure.Code != "denied" {
+		t.Fatalf("expected denial before decoding, got %v", err)
+	}
+	root.End()
+	if err := errors.Join(stopBilling(), stopTax()); err != nil {
+		t.Fatal(err)
+	}
+	spans := recorder.Ended()
+	if len(spans) != 8 {
+		t.Fatalf("got %d spans, want 8", len(spans))
+	}
+	byID := make(map[trace.SpanID]sdktrace.ReadOnlySpan)
+	var quote, denial sdktrace.ReadOnlySpan
+	for _, span := range spans {
+		byID[span.SpanContext().SpanID()] = span
+		data := fmt.Sprint(span.Name(), span.Attributes(), span.Events(), span.Status())
+		if strings.Contains(data, "7123") || strings.Contains(data, "5342") || span.SpanContext().TraceID() != root.SpanContext().TraceID() {
+			t.Fatalf("private token or unrelated trace: %s", data)
+		}
+		if span.Name() != "nats.reply" {
+			continue
+		}
+		if strings.Contains(data, "tax.quote") {
+			quote = span
+		} else if !strings.Contains(data, creditPattern) {
+			t.Fatalf("missing named template: %s", data)
+		} else if span.Status().Code == codes.Error {
+			denial = span
+		}
+	}
+	checkParents := func(span sdktrace.ReadOnlySpan, names ...string) {
+		t.Helper()
+		for _, name := range names {
+			if span == nil || span.Name() != name {
+				t.Fatalf("expected %s in %v", name, names)
+			}
+			span = byID[span.Parent().SpanID()]
+		}
+	}
+	checkParents(quote, "nats.reply", "nats.request", "check", "nats.reply", "nats.request", "http")
+	checkParents(denial, "nats.reply", "nats.request", "http")
+}
+
 func TestTraceParentDoesNotPushARequestOverMaxPayload(t *testing.T) {
 	s := runServer(t, func(o *server.Options) { o.MaxPayload = 4096 })
 	caller, _, _, observed, _ := traceApps(t, s, map[string]string{"NATS_PROPAGATE_TRACES": "true"})
