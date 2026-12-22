@@ -196,7 +196,9 @@ Run it in its own deployment only when message load and job load grow apart. To 
 
 Check the listener separately from HTTP. Laravel's `/up` can return 200 even if the listener failed to start. Use a supervisor to restart `nats:listen` if it cannot connect at startup. If NATS denies a subscription, correct the subject or queue permissions before restarting.
 
-The listener checks the connection's last error after flushing subscriptions. `Listening to … NATS subscriptions` is a startup signal only. Another connection error can mask a denial. Check for permission errors and verify delivery to the new process before retiring old listeners. A reply from a shared queue group could come from an old process. For a service with a [version](messaging.md#discover-services), `nats micro ping billing` lists each instance by ID once the server has its subscriptions, and `nats micro info billing` shows each instance's version.
+The listener checks the connection's last error after flushing subscriptions. `Listening to … NATS subscriptions` is a startup signal only. Another connection error can mask a denial. Check for permission errors and verify delivery to the new process before retiring old listeners. A reply from a shared queue group could come from an old process.
+
+For a service with a [version](messaging.md#discover-services), use `nats micro info billing` to find the new instance ID and version. Compare `nats micro stats billing` before and after normal traffic. Check that the request count for the expected endpoint increases on that ID and that the error count stays flat. `nats micro ping billing` alone only confirms that the instance answers discovery queries.
 
 On shutdown, `nats:listen` drains messages it already received and waits for handlers to finish. `SERVER_SHUTDOWN_TIMEOUT` does not limit this wait. Set deadlines on handler work and allow enough termination grace time for queued messages and running handlers to finish.
 
