@@ -44,6 +44,12 @@ func TestRequestsRejectInvalidSubjectsAndOptionsBeforeConnecting(t *testing.T) {
 	if _, err := RequestMany[int](ctx, "prices.*", 1); !errors.Is(err, nats.ErrBadSubject) {
 		t.Errorf("RequestMany: got %v, want bad subject", err)
 	}
+	if _, err := Request[int](ctx, "prices.{sku}", 1); !errors.Is(err, nats.ErrBadSubject) {
+		t.Errorf("Request: got %v, want an unexpanded pattern refused", err)
+	}
+	if err := Publish(ctx, "prices.{sku}", 1); !errors.Is(err, nats.ErrBadSubject) {
+		t.Errorf("Publish: got %v, want an unexpanded pattern refused", err)
+	}
 	for _, opt := range []RequestOption{MaxReplies(2), Sentinel(nil)} {
 		if _, err := Request[int](ctx, "prices", 1, opt); !errors.Is(err, nats.ErrInvalidArg) {
 			t.Errorf("got %v, want invalid argument", err)

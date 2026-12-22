@@ -160,7 +160,7 @@ if err != nil {
 }
 ```
 
-Supply one string or integer per name. Builders reject empty tokens, dots, wildcards, braces, whitespace and control characters. They cannot build a pattern containing anonymous wildcards. Passing a string directly to `Request` or `Publish` does not expand parameters.
+Supply one string or integer per name. Builders reject empty tokens, dots, wildcards, braces, whitespace and control characters. They cannot build a pattern containing anonymous wildcards. `Request`, `Publish`, `PublishDurable` and event publishing do not expand parameters. They refuse a subject with braces, so a pattern can't reach a handler as if it were a value. The events stream takes native subjects, such as `billing.*.paid`, and the app refuses to start when one has braces.
 
 To share one typed definition between callers and listeners, tag a struct with one exported string or integer field per name:
 

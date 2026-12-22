@@ -11,6 +11,10 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go"
+
+	laravel "go.laravel.com"
+	"go.laravel.com/config"
+	"go.laravel.com/laraveltest"
 )
 
 type actorID uint32
@@ -83,6 +87,18 @@ func TestSubjectContracts(t *testing.T) {
 	for _, subs := range [][]Subscription{{Subscribe("orders.{id}", f), Subscribe("orders.*", f)}, {Subscribe("orders.{bad", f)}, {Event[orderCreated]("orders.{id}")}} {
 		if _, e := newListen(nil, "example", subs, nil); e == nil {
 			t.Error("registration accepted")
+		}
+	}
+}
+
+func TestTheEventsStreamRefusesANamedToken(t *testing.T) {
+	for _, configure := range []func(*Config){
+		func(cfg *Config) { cfg.EventsSubjects = []string{"orders.{id}.paid"} },
+		eventSubjects("orders.{id}.paid"),
+	} {
+		_, err := laravel.New(laravel.Options{Config: laraveltest.Config(), Env: config.NewEnv(nil), Packages: []laravel.Package{Install(configure)}})
+		if err == nil || !strings.Contains(err.Error(), "orders.{id}.paid") {
+			t.Errorf("laravel.New returned %v, want an error that names the subject", err)
 		}
 	}
 }
