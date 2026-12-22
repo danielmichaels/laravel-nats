@@ -61,6 +61,8 @@ Set `SESSION_DRIVER=nats` and `FEATURE_STORE=nats` to [share sessions and featur
 
 ## Events and messaging
 
+To expose one operation to another process, see [Call the same operation from HTTP and NATS](docs/application.md). The invoice example starts with a local Laravel call and moves the lookup behind a named service without changing the HTTP route.
+
 Add `PublishOn` to a Laravel event to send its JSON to other services.
 
 ```go
