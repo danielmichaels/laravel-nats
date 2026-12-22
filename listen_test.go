@@ -361,7 +361,8 @@ func TestADurableSubscriptionGetsMessagesSentWhileItWasStopped(t *testing.T) {
 	if err := PublishDurable(client.Context(), "payments.received", order{N: 5}); err != nil {
 		t.Fatal(err)
 	}
-	listen(t, s, client, sub)
+	services := []Service{{Name: "billing", Subscriptions: []Subscription{sub}}}
+	listenWith(t, client, nil, services, "--service=billing")
 	waitFor(t, func() bool { return got.Load() == 5 })
 }
 
