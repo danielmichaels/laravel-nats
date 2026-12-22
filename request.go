@@ -14,8 +14,12 @@ import (
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/micro"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 
 	laravel "go.laravel.com"
+	"go.laravel.com/tracing"
 )
 
 // ServiceError carries the description from Nats-Service-Error and the code
@@ -99,7 +103,8 @@ type Response[T any] struct {
 // fails at once with an error that wraps nats.ErrNoResponders. When the
 // service answers with an error, Request returns a [*ServiceError]. When
 // the application runs its tests, Request returns an error, unless
-// Config.PublishInTests is set.
+// Config.PublishInTests is set. Laravel tracing records a nats.request span.
+// Config.PropagateTraces also sends its W3C traceparent header.
 func Request[T any](ctx context.Context, subject string, req any, opts ...RequestOption) (Response[T], error) {
 	var resp Response[T]
 	var o requestOptions
@@ -107,21 +112,65 @@ func Request[T any](ctx context.Context, subject string, req any, opts ...Reques
 	if err != nil {
 		return resp, err
 	}
+	ctx, span := tracing.Start(ctx, "nats.request", "messaging.system", "nats")
+	defer span.End()
+	if o.propagateTraces {
+		sendTrace(span.SpanContext(), msg, nc.MaxPayload())
+	}
 	ctx, cancel := requestContext(ctx)
 	defer cancel()
 	reply, err := nc.RequestMsgWithContext(ctx, msg)
 	if err != nil {
+		span.SetStatus(codes.Error, "request failed")
 		return resp, fmt.Errorf("laravelnats: request %s: %w", subject, err)
 	}
-	return decodeReply[T](subject, reply)
+	resp, err = decodeReply[T](subject, reply)
+	if err != nil {
+		span.SetStatus(codes.Error, "request failed")
+	}
+	return resp, err
+}
+
+// sendTrace adds the traceparent of sc to msg. It sends no tracestate or
+// baggage, and keeps trace context headers that the caller set.
+func sendTrace(sc trace.SpanContext, msg *nats.Msg, maxPayload int64) {
+	for key := range msg.Header {
+		if strings.EqualFold(key, "traceparent") || strings.EqualFold(key, "tracestate") {
+			return
+		}
+	}
+	carrier := propagation.MapCarrier{}
+	propagation.TraceContext{}.Inject(trace.ContextWithSpanContext(context.Background(), sc), carrier)
+	if v := carrier.Get("traceparent"); v != "" {
+		msg.Header["traceparent"] = []string{v}
+		if int64(msg.Size()-len(msg.Subject)-len(msg.Reply)) > maxPayload {
+			delete(msg.Header, "traceparent")
+		}
+	}
+}
+
+// continueTrace returns ctx with the remote parent from h. It ignores a
+// missing, invalid or repeated traceparent, in any letter case.
+func continueTrace(ctx context.Context, h nats.Header) context.Context {
+	var parents []string
+	for key, values := range h {
+		if strings.EqualFold(key, "traceparent") {
+			parents = append(parents, values...)
+		}
+	}
+	if len(parents) != 1 {
+		return ctx
+	}
+	return propagation.TraceContext{}.Extract(ctx, propagation.MapCarrier{"traceparent": parents[0]})
 }
 
 type requestOptions struct {
-	many     bool
-	header   nats.Header
-	max      int
-	stall    time.Duration
-	sentinel func(*nats.Msg) bool
+	many            bool
+	propagateTraces bool
+	header          nats.Header
+	max             int
+	stall           time.Duration
+	sentinel        func(*nats.Msg) bool
 }
 
 // RequestOption configures [Request] or [RequestMany]. Only [RequestMany]
@@ -276,6 +325,7 @@ func (o *requestOptions) prepare(ctx context.Context, subject string, req any, o
 	if err != nil {
 		return nil, nil, fmt.Errorf("laravelnats: encode the request to %s: %w", subject, err)
 	}
+	o.propagateTraces = c.propagateTraces
 	nc, err := c.get()
 	msg.Data = data
 	return nc, msg, err
