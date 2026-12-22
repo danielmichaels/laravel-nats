@@ -203,7 +203,7 @@ The web process needs both web rows while it moves from the local route to the i
 
 Billing sets up the stream, so leave `ConfigureEvents` out of the web process. If you run only the local route, without a billing listener, set `ConfigureEvents` in the web process and give it billing's three `$JS.API.STREAM` permissions.
 
-Set the matching inbox prefix on each connection, such as `nats.CustomInboxPrefix("_INBOX.web")` in `cfg.NATSOptions`. Without separate prefixes, a connection that can read `_INBOX.>` can read the replies of other connections.
+Set `NATS_INBOX_PREFIX` for each process, such as `_INBOX.web` for the gateway and `_INBOX.billing` for billing. Restrict each connection to its own prefix. A connection that can read `_INBOX.>` can read the replies of other connections.
 
 A broker permission is necessary but not sufficient. A connection that may publish `billing.7.credit.service.warehouse` still gets `access_denied` until billing grants `service:warehouse` a role.
 
@@ -490,7 +490,6 @@ func ReplyCredit(ctx context.Context, cmd CreditCommand) (Credit, error) {
 
 ```go
 cfg.Outbox = true
-cfg.NATSOptions = append(cfg.NATSOptions, nats.CustomInboxPrefix("_INBOX.billing"))
 cfg.ConfigureEvents = func(s *jetstream.StreamConfig) {
 	s.Subjects = []string{"billing.events.>"}
 }
