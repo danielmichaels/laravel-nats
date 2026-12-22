@@ -137,6 +137,6 @@ containers:
     args: ["nats:listen"]
 ```
 
-Run it in its own deployment only when message load and job load grow apart.
+Run it in its own deployment only when message load and job load grow apart. To scale one group of subscriptions apart from the others, put them in a [service](messaging.md#run-services-separately) and run more listeners with `args: ["nats:listen", "--service=billing"]`. They share the billing messages with the listeners that run everything.
 
 [Back to laravel-nats](../README.md)
