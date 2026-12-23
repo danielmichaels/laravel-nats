@@ -19,17 +19,13 @@ The store uses the same connection as the queue and the events, and connects the
 
 The default buckets are `LARAVEL_CACHE` for values and `LARAVEL_LOCKS` for locks. A custom `NATS_CACHE_BUCKET` gets its own lock bucket. For example, `NATS_CACHE_BUCKET=PIZZA` uses `PIZZA` and `LOCKS_PIZZA`. Each bucket is created on first use. A full cache does not prevent new locks unless the account or server also runs out of space.
 
-Set limits independently with [ConfigureCache and ConfigureLocks](configuration.md#configure-the-streams). For example, to evict old values but keep live locks:
+Set limits independently with [`CacheStream` and `LocksStream`](configuration.md#configure-the-streams). For example, to evict old values but keep live locks:
 
 ```go
 laravelnats.Install(func(cfg *laravelnats.Config) {
-	cfg.ConfigureCache = func(s *jetstream.StreamConfig) {
-		s.MaxBytes = 512 << 20
-		s.Discard = jetstream.DiscardOld
-	}
-	cfg.ConfigureLocks = func(s *jetstream.StreamConfig) {
-		s.MaxBytes = 16 << 20
-	}
+	cfg.CacheStream.MaxBytes = 512 << 20
+	cfg.CacheStream.Discard = jetstream.DiscardOld
+	cfg.LocksStream.MaxBytes = 16 << 20
 })
 ```
 
@@ -63,9 +59,9 @@ These rules also apply to application keys with the same prefixes. The leading `
 - `Forget` purges all revisions of one value, even when the bucket is full. A lock with the same name stays in place.
 - `ReleaseLock` purges only up to the revision it read, so it works even when the bucket is full. If JetStream removed nothing, the store checks ownership again. Only the caller that removed the lock reports success.
 - `Flush` and `cache:clear` purge only the value bucket.
-- Reads go to each stream's leader by default. Each bucket keeps its existing replica count unless `cfg.Replicas` or its callback sets one.
+- Reads go to each stream's leader by default. Each bucket keeps its existing replica count unless `cfg.Replicas` or its own configuration sets one.
 - Both buckets keep one revision per key. This prevents expired values from exposing older revisions and stops a stale release from counting an older lock revision as a success. Do not recreate the lock bucket while clients use it. A new stream can reuse old sequence numbers.
-- Both buckets refuse new keys at capacity by default. Only `ConfigureCache` can opt into `DiscardOld`. The lock bucket always uses `DiscardNew`.
+- Both buckets refuse new keys at capacity by default. Only `CacheStream` can opt into `DiscardOld`. The lock bucket needs `DiscardNew`.
 - **A full replicated lock bucket can refuse renewals.** It can also reject a new owner after a lock expires until JetStream removes the expired message. Leave room in `MaxMsgs` and `MaxBytes` above peak concurrent lock usage for renewals and expired keys awaiting removal. Releasing a lock still works at capacity.
 - **Each waiting or running unique job holds a lock.** Count them in peak lock usage. A job with `Unique` and no `UniqueFor` holds its lock until it finishes, so a job that `queue:clear` deletes keeps its lock. Laravel then ignores dispatches with the same unique ID for 100 years, unless you release the lock. Prefer `UniqueFor`. When the lock bucket is full, `Dispatch` of a unique job returns the server's error and does not queue the job.
 

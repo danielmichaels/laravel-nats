@@ -205,7 +205,7 @@ These permissions illustrate the test setup for trusted internal clients. Narrow
 
 The web process needs both web rows while it moves from the local route to the ingress. Any other consumer, such as receipts, needs the ledger's permissions with its own consumer name.
 
-Billing sets up the stream, so leave `ConfigureEvents` out of the web process. If you run only the local route, without a billing listener, set `ConfigureEvents` in the web process and give it billing's three `$JS.API.STREAM` permissions.
+Billing sets up the stream, so leave `EventsStream` unset in the web process. If you run only the local route, without a billing listener, set `EventsStream` in the web process and give it billing's three `$JS.API.STREAM` permissions.
 
 Set `NATS_INBOX_PREFIX` for each process, such as `_INBOX.web` for the gateway and `_INBOX.billing` for billing. Restrict each connection to its own prefix. A connection that can read `_INBOX.>` can read the replies of other connections.
 
@@ -494,9 +494,7 @@ func ReplyCredit(ctx context.Context, cmd CreditCommand) (Credit, error) {
 
 ```go
 cfg.Outbox = true
-cfg.ConfigureEvents = func(s *jetstream.StreamConfig) {
-	s.Subjects = []string{"billing.events.>"}
-}
+cfg.EventsStream.Subjects = []string{"billing.events.>"}
 cfg.Services = []laravelnats.Service{{
 	Name: "billing",
 	Subscriptions: []laravelnats.Subscription{

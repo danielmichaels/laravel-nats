@@ -45,13 +45,26 @@ Each test gets its own empty server, and the queue, cache and session stores use
 - **A request is recorded when it ends.** One that still waits for a reply isn't there yet. `Published` gives the order in which calls finished, so check order only for messages that one goroutine sends.
 - **A filtered `AssertNotPublished` fails for a message that doesn't decode**, because it can't tell whether the message matches. Use `laravelnats.Raw` when a subject carries several formats.
 - **Call `Serve` before `Listen`.** When the test ends, running handlers finish before the services they call stop.
-- **A published message isn't always a stored one.** A stream drops a repeated message ID, and `AssertPublished` still sees the publish. To check, pass `WithAck(&ack)` and read `ack.Duplicate`, or read the stream with `laravelnats.JetStream(client.Context())`.
+- **A published message isn't always a stored one.** A stream drops a repeated message ID, and `AssertPublished` still sees the publish. To check, read the stream with `laravelnats.JetStream(client.Context())`.
 - **A handled request isn't always an answered one.** A reply larger than the server's limit fails after the handler succeeds. Send the request with `laravelnats.Request` and check its result.
 - **Retries take real time.** `client.Travel` doesn't move the server's clock, so the default first retry comes after 1 second and the second after 10. A `Reject` and the last try aren't retried.
 - `Listen` doesn't run ticks. An outbox message that failed to publish waits until you call `client.Tick("laravelnats:outbox")`.
 - Assertions see what the application sends through this package, not calls on `Connection` or `JetStream`. `AssertPublished` matches the exact subject.
-- The server has no authentication, so it doesn't test [permissions](production.md#permissions). To test those, start a server with your permissions, and set `cfg.PublishInTests = true` with its address in `NATS_URL`. The application refuses to start its tests when `PublishInTests` is set without `NATS_URL`, `cfg.URL` or `cfg.Embedded`, or when an address has no host, such as `nats://:4222`, so they can't publish to a development server on port 4222 by accident.
+- The server has no authentication, so it doesn't [test permissions](#test-permissions).
 
 To test a handler's logic alone, call its Go function with `client.Context()`.
+
+## Test permissions
+
+With `APP_ENV=testing`, which tests use, the package publishes nothing outside `natstest`. To test your server's permissions, start a server with them, and give that test another environment and the server's address:
+
+```go
+client := laraveltest.New(t, bootstrap.Options(), laraveltest.Env(map[string]string{
+	"APP_ENV":  "local",
+	"NATS_URL": server.ClientURL(),
+}))
+```
+
+**Always set `NATS_URL` with it**, or the test publishes to your development server. `APP_ENV=local` also changes whatever else your application reads from it.
 
 [Back to laravel-nats](../README.md)
