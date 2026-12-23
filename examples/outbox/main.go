@@ -14,8 +14,8 @@
 // Place an order. Then stop NATS, place another, look at the outbox, stop
 // the web server, and start NATS again:
 //
-//	curl 'localhost:8000/order?sku=mug'
-//	curl 'localhost:8000/order?sku=pen'
+//	curl 'localhost:8000/order?ref=A1&sku=mug'
+//	curl 'localhost:8000/order?ref=A2&sku=pen'
 //	curl 'localhost:8000/outbox'
 package main
 
@@ -39,21 +39,24 @@ import (
 
 // OrderPlaced is a durable publish to orders.placed, so its outbox row is
 // deleted only after the LARAVEL_EVENTS stream stores it. Its MessageID
-// lets the stream drop a copy that the outbox sends again.
+// lets the stream drop a copy that the outbox sends again. It uses Ref
+// because OrderID changes when a client places the order again.
 type OrderPlaced struct {
 	OrderID int64  `json:"order_id"`
+	Ref     string `json:"ref"`
 	SKU     string `json:"sku"`
 }
 
 func (OrderPlaced) PublishDurableOn() string { return "orders.placed" }
 
-func (e OrderPlaced) MessageID() string { return fmt.Sprintf("order-placed-%d", e.OrderID) }
+func (e OrderPlaced) MessageID() string { return "order-placed-" + e.Ref }
 
 var createOrders = db.Migration{
 	Name: "2026_12_15_000001_create_orders_table",
 	Run: func(ctx context.Context) error {
 		return schema.Create(ctx, "orders", func(table *schema.Blueprint) {
 			table.ID()
+			table.String("ref").Unique()
 			table.String("sku")
 		})
 	},
@@ -83,24 +86,45 @@ func main() {
 }
 
 // placeOrder writes the order and its OrderPlaced message in one
-// transaction, so the message exists exactly when the order does.
+// transaction, so the message exists exactly when the order does. An error
+// can hide a commit whose reply was lost, so a client tries again with the
+// same ref and gets the order that the first attempt saved.
 func placeOrder(r *web.Request) *web.Response {
-	sku := r.URL.Query().Get("sku")
-	if sku == "" {
-		return web.Text("sku is required, such as ?sku=mug\n").WithStatus(400)
+	ref, sku := r.URL.Query().Get("ref"), r.URL.Query().Get("sku")
+	if ref == "" || sku == "" {
+		return web.Text("ref and sku are required, such as ?ref=A1&sku=mug\n").WithStatus(400)
 	}
 	id, err := db.TransactionValue(r, func(ctx context.Context) (int64, error) {
-		id, err := db.Table("orders").InsertGetID(ctx, db.Values{"sku": sku})
+		id, err := db.Table("orders").InsertGetID(ctx, db.Values{"ref": ref, "sku": sku})
 		if err != nil {
 			return 0, err
 		}
-		return id, event.Dispatch(ctx, OrderPlaced{OrderID: id, SKU: sku})
+		return id, event.Dispatch(ctx, OrderPlaced{OrderID: id, Ref: ref, SKU: sku})
 	})
+	if db.IsUniqueViolation(err) {
+		return existingOrder(r, ref, sku)
+	}
 	if err != nil {
 		return web.Text(err.Error() + "\n").WithStatus(500)
 	}
 
 	return web.Text(fmt.Sprintf("placed order %d\n", id))
+}
+
+func existingOrder(r *web.Request, ref, sku string) *web.Response {
+	type order struct {
+		ID  int64  `db:"id"`
+		SKU string `db:"sku"`
+	}
+	saved, err := db.Table("orders").Select("id", "sku").WhereEq("ref", ref).First[order](r)
+	if err != nil {
+		return web.Text(err.Error() + "\n").WithStatus(500)
+	}
+	if saved.SKU != sku {
+		return web.Text(fmt.Sprintf("ref %s belongs to an order for another sku\n", ref)).WithStatus(409)
+	}
+
+	return web.Text(fmt.Sprintf("already placed order %d\n", saved.ID))
 }
 
 // outboxRow is a message that waits in the nats_outbox table.
