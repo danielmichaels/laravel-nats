@@ -155,7 +155,7 @@ func (c *conn) lastSequence(ctx context.Context, subject string) (uint64, error)
 	if err != nil {
 		return 0, err
 	}
-	js, err := jetstream.New(nc)
+	js, err := c.jetStream(nc)
 	if err != nil {
 		return 0, err
 	}
@@ -397,7 +397,7 @@ func (c *conn) send(ctx context.Context, msg *nats.Msg, durable bool) (*jetstrea
 // as after someone deleted the events stream, it creates the stream again
 // and publishes msg once more.
 func (c *conn) publishDurable(ctx context.Context, nc *nats.Conn, msg *nats.Msg) (*jetstream.PubAck, error) {
-	js, err := jetstream.New(nc)
+	js, err := c.jetStream(nc)
 	if err != nil {
 		return nil, err
 	}

@@ -85,9 +85,13 @@ laravelnats.Install(func(cfg *laravelnats.Config) {
 })
 ```
 
-Run `go run . nats:listen` in a separate terminal. Give each app a distinct `APP_NAME` and point both apps at the same NATS server. `laravel dev` doesn't start the listener. To scale a group of subscriptions on its own, [put it in a service](docs/messaging.md#run-services-separately) and run `nats:listen --service=billing`.
+Point both apps at the same NATS server and run `go run . nats:listen` in a separate terminal. `laravel dev` doesn't start the listener. Every live subscriber receives each order. Add `.Queue("dashboard")` to share orders across dashboard replicas.
+
+To scale a group of subscriptions on its own, [put it in a service](docs/messaging.md#run-services-separately) and run `nats:listen --service=billing`. Give the service a `Version` to see each instance in `nats micro ls` and `nats micro stats`.
 
 Live subscribers miss messages while offline. For work that needs to survive downtime, use [durable publishing and subscriptions](docs/messaging.md#durable-subscriptions). Durable handlers can receive a message more than once. Try the [stream example](examples/stream) to replay stored price changes.
+
+**Upgrading to v0.9.0?** `APP_NAME` no longer controls delivery. Live `Subscribe` and `Event` fan out, replies join `q`, and JetStream uses the durable name you give it. [Check your groups and consumer names before upgrading](docs/messaging.md#upgrade-from-v080) to avoid duplicate work or losing your place in a stream.
 
 To ask another service for an answer, use `Request`. The [events example](examples/events) gets a shipping quote from Python.
 

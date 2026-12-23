@@ -163,7 +163,7 @@ Pass the incoming context through each call. The one-second budget limits the ca
 
 1. Start the listener while HTTP still uses `FindInvoice`. Compare the HTTP and native replies for an allowed invoice, a missing invoice and another account's invoice. Verify that the server denies the warehouse client permission to publish to another account's subject.
 2. Switch the route to `RequestInvoice`. Check the response with the listener offline. A wildcard observer can turn a no-responder error into a timeout. Restore the local call if necessary while the web process still has database access.
-3. Remove billing database access from the web process once rollback no longer requires it. Keep the billing listeners' `APP_NAME` and queue group stable when [scaling the service](messaging.md#run-services-separately).
+3. Remove billing database access from the web process once rollback no longer requires it. Keep the billing listeners in the same reply group when [scaling the service](messaging.md#run-services-separately).
 
 ## Protect a write
 
@@ -554,11 +554,11 @@ func RecordCredit(ctx context.Context, e InvoiceCredited) error {
 
 ```go
 cfg.Subscriptions = []laravelnats.Subscription{
-	laravelnats.Subscribe("billing.events.credited", RecordCredit).Durable("credits").ReplayAll(),
+	laravelnats.Subscribe("billing.events.credited", RecordCredit).Durable("ledger_credits"),
 }
 ```
 
-The consumer is named `ledger_credits`. A receipts application with `APP_NAME=receipts` and the same subscription gets `receipts_credits` and its own copy of every message. One consumer's retries and downtime do not affect the other. JetStream delivers at least once, so a handler can see a credit again after it wrote it, such as when the acknowledgement is lost. Make each write idempotent, as `InsertOrIgnore` on a unique `credit_id` does here. See [Retries](messaging.md#retries) for the retry schedule.
+Use `Durable("receipts_credits")` in the receipts application so it gets its own copy of every message. If both apps use `ledger_credits`, they share the work. JetStream delivers at least once, so a handler can see a credit again after it wrote it, such as when the acknowledgement is lost. Make each write idempotent, as `InsertOrIgnore` on a unique `credit_id` does here. See [Retries](messaging.md#retries) for the retry schedule.
 
 **Reject redirected replies in every consumer.** The requester chooses the reply subject. Billing can publish to `billing.events.>`, so JetStream can store a reply addressed to `billing.events.credited`. The reply has no `Nats-Msg-Id`. Both ledger and receipts must reject messages without a positive credit ID and the matching outbox message ID. This check does not authenticate the publisher. Restrict publication to trusted producers and [isolate external callers](production.md#protect-request-and-reply-subjects).
 
@@ -583,7 +583,7 @@ The consumer is named `ledger_credits`. A receipts application with `APP_NAME=re
 ## Roll out a write
 
 1. Deploy the migration and the roles before any caller can reach the new code. Grant `finance` only to the users and services that need it.
-2. Start billing first. Ledger and receipts need the `LARAVEL_EVENTS` stream that billing creates. With [`ReplayAll`](messaging.md#replay), each new consumer reads credits the stream still retains, including those published before its first start. An existing consumer resumes from its saved position.
+2. Start billing first. Ledger and receipts need the `LARAVEL_EVENTS` stream that billing creates. Each new consumer [starts with the credits the stream still retains](messaging.md#start-position), including those published before its first start. An existing consumer resumes from its saved position.
 3. Open the route with `CreditInvoice`. Test each row of the table above with a native client, including a publish that the broker must deny.
 4. Switch the route to `RequestCredit`. Send the same key through the local route, the ingress and the native client, and check that billing returns one credit.
 5. After rollback no longer needs it, turn off the outbox in the web process, then remove its billing database access and the permissions of the local route. With the outbox on, the web process keeps trying to read `nats_outbox` and reports an error each time. Keep at least one billing process that runs `serve`, `queue:work` or `nats:listen` with the outbox enabled. It publishes the committed events that missed the first publish, including those from the web process.

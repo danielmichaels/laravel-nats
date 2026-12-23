@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -20,7 +21,6 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 
 	laravel "go.laravel.com"
-	"go.laravel.com/config"
 	"go.laravel.com/console"
 	"go.laravel.com/laraveltest"
 	"go.laravel.com/web"
@@ -42,7 +42,7 @@ func listen(t *testing.T, _ *server.Server, client *laraveltest.Client, subs ...
 // application until the returned stop is called.
 func listenWith(t *testing.T, client *laraveltest.Client, subs []Subscription, services []Service, args ...string) (stop func() error) {
 	t.Helper()
-	l, err := newListen(laravel.ServicesOf[*conn](client.Context()), config.From(client.Context()).App.Name, subs, services)
+	l, err := newListen(laravel.ServicesOf[*conn](client.Context()), subs, services)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,14 +119,12 @@ func waitFor(t *testing.T, done func() bool) {
 	}
 }
 
-// Two processes of one app split a subscription's messages, and both get
-// every message of a fanout subscription.
-func TestProcessesSplitMessagesUnlessTheSubscriptionFansOut(t *testing.T) {
+func TestLiveSubscriptionsFanOutUnlessTheyJoinAQueue(t *testing.T) {
 	s := runServer(t)
 	var shared, fanout atomic.Int64
 	subs := []Subscription{
-		Subscribe("orders.created", func(context.Context, order) error { shared.Add(1); return nil }),
-		Subscribe("orders.created", func(context.Context, order) error { fanout.Add(1); return nil }).Fanout(),
+		Subscribe("orders.created", func(context.Context, order) error { shared.Add(1); return nil }).Queue("billing"),
+		Subscribe("orders.created", func(context.Context, order) error { fanout.Add(1); return nil }),
 	}
 	for range 2 {
 		listen(t, s, newApp(t, map[string]string{"NATS_URL": s.ClientURL()}), subs...)
@@ -259,26 +257,28 @@ func TestAMessageBecomesAnEventUnlessItWouldLoop(t *testing.T) {
 }
 
 func TestAnEventThatPublishesToItsOwnSubscriptionIsRefused(t *testing.T) {
-	if _, err := newListen(nil, "app", []Subscription{Event[orderCreated]("orders.>")}, nil); err == nil {
+	if _, err := newListen(nil, []Subscription{Event[orderCreated]("orders.>")}, nil); err == nil {
 		t.Error("Event[orderCreated] on orders.> is allowed, want an error because orderCreated publishes to orders.created")
 	}
-	if _, err := newListen(nil, "app", []Subscription{Event[*orderCreated]("orders.>")}, nil); err == nil {
+	if _, err := newListen(nil, []Subscription{Event[*orderCreated]("orders.>")}, nil); err == nil {
 		t.Error("Event[*orderCreated] on orders.> is allowed, want an error because orderCreated publishes to orders.created")
 	}
-	if _, err := newListen(nil, "app", []Subscription{Event[orderCreated]("orders.processed")}, nil); err != nil {
+	if _, err := newListen(nil, []Subscription{Event[orderCreated]("orders.processed")}, nil); err != nil {
 		t.Error(err)
 	}
 }
 
-func TestSubscriptionsToOneSubjectNeedTheirOwnGroups(t *testing.T) {
+func TestOnlyPlainSubscriptionsCanRepeatWithoutAGroup(t *testing.T) {
 	h := func(context.Context, order) error { return nil }
-	if _, err := newListen(nil, "app", []Subscription{Subscribe("a", h), Subscribe("a", h)}, nil); err == nil {
-		t.Error("two subscriptions to a in one group are allowed, want an error")
+	reply := Reply("a", func(_ context.Context, o order) (order, error) { return o, nil })
+	if _, err := newListen(nil, []Subscription{reply, reply.Queue("q")}, nil); err == nil {
+		t.Error("a default reply and an explicit q reply would compete for requests")
 	}
-	if _, err := newListen(nil, "app", []Subscription{Subscribe("a", h), Subscribe("a", h).Queue("audit"), Subscribe("a", h).Fanout()}, nil); err != nil {
+	if _, err := newListen(nil, []Subscription{Subscribe("a", h), Subscribe("a", h), Subscribe("a", h).Queue("audit")}, nil); err != nil {
 		t.Error(err)
 	}
-	if _, err := newListen(nil, "app", []Subscription{Subscribe("a", h)}, []Service{{Name: "billing", Subscriptions: []Subscription{Subscribe("a", h)}}}); err == nil {
+	grouped := Subscribe("a", h).Queue("billing")
+	if _, err := newListen(nil, []Subscription{grouped}, []Service{{Name: "billing", Subscriptions: []Subscription{grouped}}}); err == nil {
 		t.Error("a subscription and a service's subscription to a in one group are allowed, want an error because nats:listen runs both")
 	}
 }
@@ -292,8 +292,8 @@ func TestAServiceProcessSharesItsMessagesWithProcessesThatRunEverything(t *testi
 		return []Subscription{
 			Subscribe("orders.created", func(context.Context, order) error { c.orders.Add(1); return nil }),
 		}, []Service{{Name: "billing", Subscriptions: []Subscription{
-			Subscribe("billing.invoice", func(context.Context, order) error { c.invoices.Add(1); return nil }).Concurrency(4),
-			Subscribe("billing.invoice", func(context.Context, order) error { c.fanout.Add(1); return nil }).Fanout(),
+			Subscribe("billing.invoice", func(context.Context, order) error { c.invoices.Add(1); return nil }).Queue("billing").Concurrency(4),
+			Subscribe("billing.invoice", func(context.Context, order) error { c.fanout.Add(1); return nil }),
 		}}}
 	}
 	var everything, billing counts
@@ -333,7 +333,7 @@ func TestListenerDoesNotAnnounceADeniedSubscription(t *testing.T) {
 	})
 	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL(), "NATS_USER": "warehouse", "NATS_PASSWORD": "secret"})
 	h := func(context.Context, int) error { return nil }
-	l, err := newListen(laravel.ServicesOf[*conn](client.Context()), "tax", []Subscription{Subscribe("tax.quote", h), Subscribe("orders", h)}, nil)
+	l, err := newListen(laravel.ServicesOf[*conn](client.Context()), []Subscription{Subscribe("tax.quote", h), Subscribe("orders", h)}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -349,7 +349,7 @@ func TestListenerDoesNotAnnounceADeniedSubscription(t *testing.T) {
 
 func TestListeningToAnUnknownServiceFails(t *testing.T) {
 	h := func(context.Context, order) error { return nil }
-	l, err := newListen(nil, "app", nil, []Service{{Name: "billing", Subscriptions: []Subscription{Subscribe("a", h)}}})
+	l, err := newListen(nil, nil, []Service{{Name: "billing", Subscriptions: []Subscription{Subscribe("a", h)}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -364,8 +364,10 @@ func TestListeningToAnUnknownServiceFails(t *testing.T) {
 		{{Name: "billing"}},
 		{{Name: "billing", Subscriptions: []Subscription{Subscribe("a", h)}}, {Name: "billing", Subscriptions: []Subscription{Subscribe("b", h)}}},
 		{{Name: "billing", Subscriptions: []Subscription{Subscribe("a", h)}, Middleware: []Middleware{nil}}},
+		{{Name: "billing", Subscriptions: []Subscription{Subscribe("a", h)}, Version: "v1.0.0"}},
+		{{Name: "billing", Subscriptions: []Subscription{Subscribe("a", h)}, Description: "Invoices"}},
 	} {
-		if _, err := newListen(nil, "app", nil, services); err == nil {
+		if _, err := newListen(nil, nil, services); err == nil {
 			t.Errorf("the services %+v are allowed, want an error", services)
 		}
 	}
@@ -538,7 +540,7 @@ func TestServiceMiddlewareSettlesDurableWorkOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	consumer, err := js.Consumer(t.Context(), "LARAVEL_EVENTS", "app_ledger")
+	consumer, err := js.Consumer(t.Context(), "LARAVEL_EVENTS", "ledger")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -591,7 +593,185 @@ func TestAConfiguredBackOffSetsTheWaitBetweenTries(t *testing.T) {
 	}
 }
 
-func TestAppsWithTheSameDurableNameEachGetEveryMessage(t *testing.T) {
+func listenerFailure(t *testing.T, client *laraveltest.Client, subs ...Subscription) error {
+	t.Helper()
+	l, err := newListen(laravel.ServicesOf[*conn](client.Context()), subs, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(client.Context(), 2*time.Second)
+	defer cancel()
+	err = l.Run(ctx, console.New(nil, io.Discard, io.Discard))
+	if err == nil || ctx.Err() != nil {
+		t.Fatalf("expected startup failure, got %v", err)
+	}
+	return err
+}
+
+func TestAListenerCannotRetargetAnExistingDurable(t *testing.T) {
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, eventSubjects("payments.>"))
+	h := func(context.Context, order) error { return nil }
+	listen(t, s, client, Subscribe("payments.received", h).Durable("ledger"))
+	if err := listenerFailure(t, client, Subscribe("payments.refunded", h).Durable("ledger")); !strings.Contains(err.Error(), "different subject filter") {
+		t.Fatalf("got %v, want the change of filter refused", err)
+	}
+}
+
+func TestConflictingDurablesFailBeforeCreatingConsumers(t *testing.T) {
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, eventSubjects("payments.>"))
+	h := func(context.Context, order) error { return nil }
+	err := listenerFailure(t, client, Subscribe("payments.received", h).Durable("ledger"), Subscribe("payments.refunded", h).Durable("ledger"))
+	if !strings.Contains(err.Error(), "ledger on stream LARAVEL_EVENTS") || consumers(t, s, "LARAVEL_EVENTS") != 0 {
+		t.Fatalf("expected a conflict before creating ledger, got %v", err)
+	}
+}
+
+func TestBindingPreservesTheNativeConsumerAndItsRetries(t *testing.T) {
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()})
+	js, err := jetstream.New(connect(t, s))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := js.CreateStream(t.Context(), jetstream.StreamConfig{Name: "PAY", Subjects: []string{"pay.>"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	consumer, err := stream.CreateConsumer(t.Context(), jetstream.ConsumerConfig{
+		Durable: "ledger", FilterSubjects: []string{"pay.received"}, AckPolicy: jetstream.AckExplicitPolicy,
+		AckWait: 150 * time.Millisecond, MaxDeliver: -1, MaxAckPending: 2, MaxRequestBatch: 1,
+		MaxRequestMaxBytes: 256, Metadata: map[string]string{"team": "finance"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := consumer.CachedInfo().Config
+	var calls atomic.Int64
+	sub := Subscribe("pay.received", func(context.Context, order) error {
+		if calls.Add(1) == 1 {
+			return errors.New("retry")
+		}
+		return nil
+	}).Concurrency(4)
+	send(t, s, "pay.received", strings.Repeat(" ", 512)+`{"n":1}`, `{"n":2}`)
+	stop := listen(t, s, client, sub.Bind("PAY", "ledger"))
+	waitFor(t, func() bool {
+		info, err := consumer.Info(t.Context())
+		return err == nil && info.AckFloor.Stream == 2 && calls.Load() == 3
+	})
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	info, err := consumer.Info(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(before, info.Config) {
+		t.Fatalf("Bind changed settings from %+v to %+v", before, info.Config)
+	}
+	if err := listen(t, s, client, sub.Durable("ledger"))(); err != nil {
+		t.Fatal(err)
+	}
+	info, err = consumer.Info(t.Context())
+	if err != nil || info.Config.MaxDeliver != 5 || info.AckFloor.Stream != 2 {
+		t.Fatalf("Durable failed to manage the equivalent filter: %+v, %v", info, err)
+	}
+}
+
+func TestBindStopsWhenTheOwnerDeletesOrRetargetsTheConsumer(t *testing.T) {
+	for _, change := range []string{"delete", "retarget"} {
+		t.Run(change, func(t *testing.T) {
+			s := runServer(t)
+			client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()})
+			js, err := jetstream.New(connect(t, s))
+			if err != nil {
+				t.Fatal(err)
+			}
+			stream, err := js.CreateStream(t.Context(), jetstream.StreamConfig{Name: "PAY", Subjects: []string{"pay.>"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := jetstream.ConsumerConfig{Durable: "ledger", FilterSubject: "pay.received", AckPolicy: jetstream.AckExplicitPolicy}
+			consumer, err := stream.CreateConsumer(t.Context(), cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sub := Subscribe("pay.received", func(context.Context, order) error {
+				t.Error("handled a refund as a payment")
+				return nil
+			}).Bind("PAY", "ledger")
+			l, err := newListen(laravel.ServicesOf[*conn](client.Context()), []Subscription{sub}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(client.Context(), 5*time.Second)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- l.Run(ctx, console.New(nil, io.Discard, io.Discard)) }()
+			waitFor(t, func() bool {
+				info, err := consumer.Info(ctx)
+				return err == nil && info.NumWaiting > 0
+			})
+			if change == "delete" {
+				if err := stream.DeleteConsumer(ctx, "ledger"); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				cfg.FilterSubject = "pay.refunded"
+				if _, err := stream.UpdateConsumer(ctx, cfg); err != nil {
+					t.Fatal(err)
+				}
+				send(t, s, "pay.refunded", `{"n":1}`)
+			}
+			if err := <-done; err == nil || !strings.Contains(err.Error(), "lost bound consumer") {
+				t.Fatalf("expected binding failure, got %v", err)
+			}
+			info, err := consumer.Info(ctx)
+			if change == "delete" {
+				if !errors.Is(err, jetstream.ErrConsumerNotFound) {
+					t.Fatalf("expected ledger to stay deleted, got %v", err)
+				}
+			} else if err != nil || info.NumAckPending != 1 {
+				t.Fatalf("expected an unacknowledged refund, got %+v, %v", info, err)
+			}
+		})
+	}
+}
+
+func TestBindAndDurableRefuseNamedEphemeralConsumers(t *testing.T) {
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()})
+	js, err := jetstream.New(connect(t, s))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := js.CreateStream(t.Context(), jetstream.StreamConfig{Name: "PAY", Subjects: []string{"pay.>"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub := Subscribe("pay.received", func(context.Context, order) error { return nil })
+	if err := listenerFailure(t, client, sub.Bind("PAY", "missing")); !errors.Is(err, jetstream.ErrConsumerNotFound) {
+		t.Fatal(err)
+	}
+	consumer, err := stream.CreateConsumer(t.Context(), jetstream.ConsumerConfig{Name: "tmp", FilterSubject: "pay.received", AckPolicy: jetstream.AckExplicitPolicy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := consumer.CachedInfo().Config
+	for _, candidate := range []Subscription{sub.Bind("PAY", "tmp"), sub.Durable("tmp")} {
+		if err := listenerFailure(t, client, candidate); !strings.Contains(err.Error(), "ephemeral") {
+			t.Fatal(err)
+		}
+	}
+	info, err := consumer.Info(t.Context())
+	if err != nil || !reflect.DeepEqual(before, info.Config) {
+		t.Fatalf("ephemeral consumer changed: %+v, %v", info, err)
+	}
+}
+
+func TestAppsWithTheSameDurableNameShareOneConsumer(t *testing.T) {
 	s := runServer(t)
 	var shop, billing atomic.Int64
 	for name, got := range map[string]*atomic.Int64{"shop": &shop, "billing": &billing} {
@@ -600,7 +780,10 @@ func TestAppsWithTheSameDurableNameEachGetEveryMessage(t *testing.T) {
 	}
 
 	send(t, s, "payments.received", `{"n":1}`, `{"n":2}`)
-	waitFor(t, func() bool { return shop.Load() == 2 && billing.Load() == 2 })
+	waitFor(t, func() bool { return shop.Load()+billing.Load() >= 2 })
+	if n := consumers(t, s, "LARAVEL_EVENTS"); n != 1 {
+		t.Errorf("got %d consumers, want one shared by both apps", n)
+	}
 }
 
 // A message that waits for a free slot isn't delivered again, because the
@@ -657,14 +840,14 @@ func consumers(t *testing.T, s *server.Server, stream string) int {
 	return info.CachedInfo().State.Consumers
 }
 
-// Each process of a durable fanout subscription gets every message stored
-// after it starts, even while it is away longer than the server keeps its
+// Each process of a durable fanout subscription gets every message that the
+// stream keeps, including those stored before it starts, even while it is away longer than the server keeps its
 // consumer, and deletes its consumer when it stops.
 func TestADurableFanoutGivesEachProcessEveryMessage(t *testing.T) {
 	s := runServer(t)
 	env := map[string]string{"NATS_URL": s.ClientURL()}
 	var got [2]atomic.Int64
-	sub := func(i int) Subscription {
+	sub := func(i int) DurableSubscription {
 		return Subscribe("prices.changed", func(_ context.Context, o order) error { got[i].Add(int64(o.N)); return nil }).Durable("prices").Fanout()
 	}
 	stopOther := listen(t, s, newApp(t, env, eventSubjects("prices.>")), sub(1))
@@ -675,10 +858,10 @@ func TestADurableFanoutGivesEachProcessEveryMessage(t *testing.T) {
 		cfg.NATSOptions = append(cfg.NATSOptions, nats.SetCustomDialer(dialer), nats.ReconnectWait(50*time.Millisecond))
 	})
 	away := sub(0)
-	away.idle = time.Second
+	away.s.idle = time.Second
 	listen(t, s, client, away)
 	send(t, s, "prices.changed", `{"n":10}`)
-	waitFor(t, func() bool { return got[0].Load() == 10 })
+	waitFor(t, func() bool { return got[0].Load() == 110 })
 
 	nc, err := Connection(client.Context())
 	if err != nil {
@@ -691,10 +874,10 @@ func TestADurableFanoutGivesEachProcessEveryMessage(t *testing.T) {
 	waitFor(t, func() bool { return consumers(t, s, "LARAVEL_EVENTS") == 1 })
 	send(t, s, "prices.changed", `{"n":1}`, `{"n":2}`)
 	dialer.away.Store(false)
-	waitFor(t, func() bool { return got[0].Load() >= 13 && got[1].Load() >= 113 })
+	waitFor(t, func() bool { return got[0].Load() >= 113 && got[1].Load() >= 113 })
 	time.Sleep(200 * time.Millisecond)
-	if got[0].Load() != 13 || got[1].Load() != 113 {
-		t.Errorf("the processes handled messages that add up to %d and %d, want 13 for the one that started later and was away, and 113", got[0].Load(), got[1].Load())
+	if got[0].Load() != 113 || got[1].Load() != 113 {
+		t.Errorf("the processes handled messages that add up to %d and %d, want 113 for each", got[0].Load(), got[1].Load())
 	}
 
 	if err := stopOther(); err != nil {
@@ -740,6 +923,12 @@ func TestAConfiguredFanoutConsumerIsCreatedAgain(t *testing.T) {
 	}
 }
 
+func startAt(t time.Time) func(*jetstream.ConsumerConfig) {
+	return func(c *jetstream.ConsumerConfig) {
+		c.DeliverPolicy, c.OptStartTime = jetstream.DeliverByStartTimePolicy, &t
+	}
+}
+
 func TestADurableSubscriptionCanReplayStoredMessages(t *testing.T) {
 	s := runServer(t)
 	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests, eventSubjects("payments.>"))
@@ -760,9 +949,9 @@ func TestADurableSubscriptionCanReplayStoredMessages(t *testing.T) {
 	}
 
 	listen(t, s, client,
-		Subscribe("payments.received", record(&existing)).Durable("existing").ReplayAll(),
-		Subscribe("payments.received", record(&all)).Durable("all").ReplayAll(),
-		Subscribe("payments.received", record(&since)).Durable("since").ReplayFrom(from))
+		Subscribe("payments.received", record(&existing)).Durable("existing"),
+		Subscribe("payments.received", record(&all)).Durable("all"),
+		Subscribe("payments.received", record(&since)).Durable("since").Configure(startAt(from)))
 	waitFor(t, func() bool { return existing.Load() >= 3 && all.Load() >= 3 && since.Load() >= 2 })
 	time.Sleep(100 * time.Millisecond)
 	if existing.Load() != 3 || all.Load() != 3 || since.Load() != 2 {
@@ -770,21 +959,59 @@ func TestADurableSubscriptionCanReplayStoredMessages(t *testing.T) {
 	}
 }
 
-func TestReplayAndConfigureNeedAValidDurableSubscription(t *testing.T) {
+func TestInvalidNamesAndConsumerSettingsAreRefused(t *testing.T) {
 	h := func(context.Context, order) error { return nil }
 	for _, sub := range []Subscription{
-		Subscribe("a", h).ReplayAll(),
-		Subscribe("a", h).Durable("a").Queue("q"),
-		Subscribe("a", h).Configure(fastRetries),
+		Subscribe("a", h).Queue(""),
+		Subscribe("a", h).Durable(""),
+		Subscribe("a", h).Durable("a").Configure(func(c *jetstream.ConsumerConfig) { c.DeliverSubject = "out" }),
+		Subscribe("a", h).Bind("PAY", ""),
+		Subscribe("a", h).Bind("", "a"),
 		Subscribe("a", h).Durable("a").Configure(func(c *jetstream.ConsumerConfig) { c.FilterSubject = ">" }),
-		Subscribe("a", h).Durable("a").Configure(func(c *jetstream.ConsumerConfig) { c.MaxDeliver = -1 }),
+		Subscribe("a", h).Durable("a").Configure(func(c *jetstream.ConsumerConfig) { c.MaxDeliver = -2 }),
 		Subscribe("a", h).Durable("a").Configure(func(c *jetstream.ConsumerConfig) { c.HeadersOnly = true }),
 		Subscribe("a", h).Durable("a").Configure(func(c *jetstream.ConsumerConfig) { c.AckWait = 2 * time.Nanosecond }),
 		Subscribe("a", h).Durable("a").Configure(func(c *jetstream.ConsumerConfig) { c.BackOff = []time.Duration{time.Second, time.Nanosecond} }),
 	} {
-		if _, err := newListen(nil, "app", []Subscription{sub}, nil); err == nil {
+		if _, err := newListen(nil, []Subscription{sub}, nil); err == nil {
 			t.Errorf("%+v is allowed, want an error", sub)
 		}
+	}
+
+	for _, missing := range []Subscription{nil, (*LiveSubscription)(nil)} {
+		subs := []Subscription{Subscribe("a", h), missing}
+		if _, err := newListen(nil, subs, nil); err == nil || !strings.Contains(err.Error(), "Config.Subscriptions[1]") {
+			t.Errorf("got %v, want an error that names Config.Subscriptions[1]", err)
+		}
+		if _, err := newListen(nil, nil, []Service{{Name: "billing", Subscriptions: subs}}); err == nil || !strings.Contains(err.Error(), "Config.Services[0].Subscriptions[1]") {
+			t.Errorf("got %v, want an error that names Config.Services[0].Subscriptions[1]", err)
+		}
+	}
+}
+
+func TestEveryKindOfSubscriptionKeepsItsSettings(t *testing.T) {
+	h := func(context.Context, order) error { return nil }
+	reply := func(context.Context, order) (order, error) { return order{}, nil }
+	for name, sub := range map[string]Subscription{
+		"live":    Subscribe("a", h).Strict().Concurrency(3),
+		"queue":   Subscribe("a", h).Queue("q").Strict().Concurrency(3),
+		"durable": Subscribe("a", h).Durable("a").Strict().Concurrency(3),
+		"bound":   Subscribe("a", h).Bind("PAY", "a").Strict().Concurrency(3),
+		"reply":   Reply("a", reply).Strict().Concurrency(3),
+	} {
+		l, err := newListen(nil, []Subscription{sub}, nil)
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		if got := l.subscriptions[0]; !got.strict || got.concurrency != 3 {
+			t.Errorf("%s has strict %v and concurrency %d, want true and 3", name, got.strict, got.concurrency)
+		}
+	}
+
+	unlimited := Subscribe("a", h).Durable("a").Configure(func(c *jetstream.ConsumerConfig) { c.MaxDeliver = -1 })
+	if _, err := newListen(nil, []Subscription{unlimited}, nil); err != nil {
+		t.Errorf("unlimited retries are refused: %v", err)
 	}
 }
 
@@ -861,8 +1088,8 @@ func TestProcessesThatCreateAReplayingConsumerAtOnceAllStart(t *testing.T) {
 		for i := range processes {
 			client := newApp(t, env)
 			sub := Subscribe("payments.received", func(context.Context, order) error { return nil }).
-				Durable(fmt.Sprintf("replay-%d", round)).ReplayFrom(time.Now().Add(-time.Duration(i+1) * time.Minute))
-			l, err := newListen(laravel.ServicesOf[*conn](client.Context()), "app", []Subscription{sub}, nil)
+				Durable(fmt.Sprintf("replay-%d", round)).Configure(startAt(time.Now().Add(-time.Duration(i+1) * time.Minute)))
+			l, err := newListen(laravel.ServicesOf[*conn](client.Context()), []Subscription{sub}, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -891,4 +1118,161 @@ func TestProcessesThatCreateAReplayingConsumerAtOnceAllStart(t *testing.T) {
 		}
 		stops.Wait()
 	}
+}
+
+func TestAMessageThatFailsItsLastTryStaysInAWorkQueue(t *testing.T) {
+	for _, mode := range []string{"bind", "durable"} {
+		t.Run(mode, func(t *testing.T) {
+			s := runServer(t)
+			client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()})
+			nc := connect(t, s)
+			js, err := jetstream.New(nc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stream, err := js.CreateStream(t.Context(), jetstream.StreamConfig{Name: "PAY", Subjects: []string{"pay.>"}, Retention: jetstream.WorkQueuePolicy})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// A failed message must not hold the only slot for the ack wait.
+			limits := func(c *jetstream.ConsumerConfig) { c.AckWait, c.MaxDeliver, c.MaxAckPending = time.Minute, 1, 1 }
+			sub := Subscribe("pay.received", func(_ context.Context, o order) error {
+				if o.N == 2 {
+					return Reject(errors.New("bad payment"))
+				}
+				return errors.New("database unavailable")
+			})
+			var listened Subscription
+			if mode == "bind" {
+				cfg := jetstream.ConsumerConfig{Durable: "ledger", FilterSubject: "pay.received", AckPolicy: jetstream.AckExplicitPolicy}
+				limits(&cfg)
+				if _, err := stream.CreateConsumer(t.Context(), cfg); err != nil {
+					t.Fatal(err)
+				}
+				listened = sub.Bind("PAY", "ledger")
+			} else {
+				listened = sub.Durable("ledger").Configure(limits)
+			}
+			exhausted, err := nc.SubscribeSync("$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.PAY.ledger")
+			if err != nil {
+				t.Fatal(err)
+			}
+			listen(t, s, client, listened)
+			send(t, s, "pay.received", `{"n":1}`, `{"n":2}`)
+			if _, err := exhausted.NextMsg(5 * time.Second); err != nil {
+				t.Fatalf("no MAX_DELIVERIES advisory: %v", err)
+			}
+			waitFor(t, func() bool {
+				info, err := stream.Info(t.Context())
+				return err == nil && info.State.Msgs == 1 && info.State.FirstSeq == 1
+			})
+		})
+	}
+}
+
+func TestADurableSubscriptionNeedsOneStream(t *testing.T) {
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()})
+	js, err := jetstream.New(connect(t, s))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, subject := range map[string]string{"ORDERS_EU": "orders.eu.>", "ORDERS_US": "orders.us.>"} {
+		if _, err := js.CreateStream(t.Context(), jetstream.StreamConfig{Name: name, Subjects: []string{subject}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send(t, s, "orders.eu.new", `{"n":1}`)
+	send(t, s, "orders.us.new", `{"n":2}`)
+	var got atomic.Int64
+	audit := Subscribe("orders.>", func(_ context.Context, o order) error { got.Add(int64(o.N)); return nil }).Durable("audit")
+	if err := listenerFailure(t, client, audit); !strings.Contains(err.Error(), "ORDERS_EU, ORDERS_US") {
+		t.Fatalf("got %v, want an error that names both streams", err)
+	}
+	listen(t, s, client, audit.Stream("ORDERS_US"))
+	waitFor(t, func() bool { return got.Load() == 2 })
+	if err := listenerFailure(t, client, Subscribe("orders.us.new", func(context.Context, order) error { return nil }).Durable("us").Stream("ORDERS_EU")); !strings.Contains(err.Error(), "doesn't store") {
+		t.Fatal(err)
+	}
+	if err := listenerFailure(t, client, audit.Stream("MISSING")); !errors.Is(err, jetstream.ErrStreamNotFound) {
+		t.Fatal(err)
+	}
+}
+
+func TestBindReadsAnyConsumerThatTheSubscriptionCovers(t *testing.T) {
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()})
+	js, err := jetstream.New(connect(t, s))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cfg := range []jetstream.StreamConfig{
+		{Name: "PAY", Subjects: []string{"pay.>"}},
+		{Name: "PAY_COPY", Mirror: &jetstream.StreamSource{Name: "PAY"}},
+		{Name: "RENAMED", Subjects: []string{"in.>"}, SubjectTransform: &jetstream.SubjectTransformConfig{Source: "in.>", Destination: "out.>"}},
+	} {
+		if _, err := js.CreateStream(t.Context(), cfg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send(t, s, "pay.received", `{"n":1}`)
+	send(t, s, "pay.refunded", `{"n":2}`)
+	send(t, s, "in.received", `{"n":3}`)
+	for _, test := range []struct {
+		stream  string
+		filters []string
+		subject string
+		narrow  string
+	}{
+		{"PAY", nil, "pay.>", "pay.received"},
+		{"PAY", []string{"pay.received", "pay.refunded"}, "pay.*", "pay.received"},
+		{"PAY_COPY", []string{"pay.received", "pay.refunded"}, "pay.>", "pay.refunded"},
+		{"PAY_COPY", nil, "pay.>", ""},
+		{"RENAMED", nil, "out.>", ""},
+	} {
+		name := fmt.Sprintf("reader-%d", len(test.filters))
+		if _, err := js.CreateConsumer(t.Context(), test.stream, jetstream.ConsumerConfig{Durable: name, FilterSubjects: test.filters, AckPolicy: jetstream.AckExplicitPolicy}); err != nil {
+			t.Fatal(err)
+		}
+		var got atomic.Int64
+		handle := func(_ context.Context, o order) error { got.Add(int64(o.N)); return nil }
+		if test.narrow != "" {
+			if err := listenerFailure(t, client, Subscribe(test.narrow, handle).Bind(test.stream, name)); !strings.Contains(err.Error(), "doesn't cover") {
+				t.Errorf("%s %s: got %v, want a refusal of the narrower subject", test.stream, name, err)
+			}
+		}
+		stop := listen(t, s, client, Subscribe(test.subject, handle).Bind(test.stream, name))
+		waitFor(t, func() bool { return got.Load() == 3 })
+		if err := stop(); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+func TestADurableFanoutRefusesAWorkQueue(t *testing.T) {
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, func(cfg *Config) {
+		cfg.ConfigureEvents = func(c *jetstream.StreamConfig) {
+			c.Subjects, c.Retention = []string{"images.>"}, jetstream.WorkQueuePolicy
+		}
+	})
+	sub := Subscribe("images.uploaded", func(context.Context, order) error { return nil }).Durable("images").Fanout()
+	if err := listenerFailure(t, client, sub); !strings.Contains(err.Error(), "work queue") {
+		t.Fatal(err)
+	}
+}
+
+func TestANewDurableStartsWithStoredMessagesUnlessConfigured(t *testing.T) {
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests, eventSubjects("payments.>"))
+	if err := PublishDurable(client.Context(), "payments.received", order{N: 1}); err != nil {
+		t.Fatal(err)
+	}
+	var all, latest atomic.Int64
+	listen(t, s, client,
+		Subscribe("payments.received", func(_ context.Context, o order) error { all.Add(int64(o.N)); return nil }).Durable("all"),
+		Subscribe("payments.received", func(_ context.Context, o order) error { latest.Add(int64(o.N)); return nil }).Durable("latest").
+			Configure(func(c *jetstream.ConsumerConfig) { c.DeliverPolicy = jetstream.DeliverNewPolicy }))
+	send(t, s, "payments.received", `{"n":10}`)
+	waitFor(t, func() bool { return all.Load() == 11 && latest.Load() == 10 })
 }

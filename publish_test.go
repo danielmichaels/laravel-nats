@@ -313,13 +313,16 @@ func TestAnEventWithBothPublishMethodsFailsBeforeTheCommit(t *testing.T) {
 	}
 }
 
-func TestEventsMaxAgeSetsHowLongTheStreamKeepsMessages(t *testing.T) {
-	for name, want := range map[string]time.Duration{"default": 7 * 24 * time.Hour, "short": time.Minute, "unlimited": 0} {
+func TestEventsStreamUsesTheServerDefaultsUnlessEventsMaxAgeIsSet(t *testing.T) {
+	for name, want := range map[string]struct{ maxAge, duplicates time.Duration }{
+		"default": {0, 2 * time.Minute},
+		"short":   {time.Minute, time.Minute},
+	} {
 		t.Run(name, func(t *testing.T) {
 			s := runServer(t)
 			client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests, eventSubjects("payments.>"), func(cfg *Config) {
-				if name != "default" {
-					cfg.EventsMaxAge = want
+				if want.maxAge > 0 {
+					cfg.EventsMaxAge = want.maxAge
 				}
 			})
 			if err := PublishDurable(client.Context(), "payments.received", order{N: 1}); err != nil {
@@ -337,8 +340,9 @@ func TestEventsMaxAgeSetsHowLongTheStreamKeepsMessages(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := stream.CachedInfo().Config.MaxAge; got != want {
-				t.Errorf("the stream keeps messages for %v, want %v", got, want)
+			got := stream.CachedInfo().Config
+			if got.MaxAge != want.maxAge || got.Duplicates != want.duplicates {
+				t.Errorf("got max age %v and duplicate window %v, want %v and %v", got.MaxAge, got.Duplicates, want.maxAge, want.duplicates)
 			}
 		})
 	}
@@ -451,5 +455,33 @@ func TestTheEventsStreamTakesNewSubjects(t *testing.T) {
 	}
 	if got := stream.CachedInfo().State.Msgs; got != 1 {
 		t.Errorf("the events stream has %d messages, want 1", got)
+	}
+}
+
+// An older version of the application restarts during a rolling deploy, or
+// another application uses the same stream.
+func TestTheEventsStreamKeepsSubjectsThatTheAppDoesntDeclare(t *testing.T) {
+	s := runServer(t)
+	env := map[string]string{"NATS_URL": s.ClientURL()}
+	shop := newApp(t, env, publishInTests, eventSubjects("orders.>"))
+	billing := newApp(t, env, publishInTests, eventSubjects("invoices.>"))
+	if err := PublishDurable(shop.Context(), "orders.new", order{N: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := PublishDurable(billing.Context(), "invoices.new", order{N: 1}); err != nil {
+		t.Fatal(err)
+	}
+	narrow := newApp(t, env, publishInTests, eventSubjects("orders.new"))
+	if err := PublishDurable(narrow.Context(), "orders.new", order{N: 1}); err != nil {
+		t.Fatal(err)
+	}
+	js, err := jetstream.New(mustConnect(t, s.ClientURL()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, subject := range []string{"orders.old", "invoices.new"} {
+		if _, err := js.Publish(t.Context(), subject, []byte(`{"n":2}`)); err != nil {
+			t.Errorf("the stream stopped storing %s: %v", subject, err)
+		}
 	}
 }

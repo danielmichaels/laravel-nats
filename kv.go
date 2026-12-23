@@ -86,7 +86,7 @@ func (b *bucket) ready(ctx context.Context) (jetstream.JetStream, jetstream.Stre
 	if err != nil {
 		return nil, nil, err
 	}
-	js, err := jetstream.New(nc)
+	js, err := b.conn.jetStream(nc)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -164,6 +164,7 @@ func (b *bucket) publish(ctx context.Context, msg *nats.Msg, seq *uint64) error 
 	if seq != nil {
 		opts = append(opts, jetstream.WithExpectLastSequencePerSubject(*seq))
 	}
+	msg.Subject = b.conn.kvSubject(msg.Subject)
 	_, err = js.PublishMsg(ctx, msg, opts...)
 
 	return b.gone(err)
@@ -220,8 +221,7 @@ func (b *bucket) purgeRevision(ctx context.Context, subject string, seq uint64) 
 	if err != nil {
 		return false, err
 	}
-	endpoint := fmt.Sprintf(server.JSApiStreamPurgeT, b.cfg.Name)
-	msg, err := js.Conn().RequestWithContext(ctx, endpoint, data)
+	msg, err := js.Conn().RequestWithContext(ctx, b.conn.api("STREAM.PURGE."+b.cfg.Name), data)
 	if err != nil {
 		return false, b.gone(err)
 	}

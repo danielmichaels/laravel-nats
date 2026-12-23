@@ -197,7 +197,7 @@ func (d *Driver) ready(ctx context.Context) (*backend, error) {
 	if err != nil {
 		return nil, err
 	}
-	js, err := jetstream.New(nc)
+	js, err := d.conn.jetStream(nc)
 	if err != nil {
 		return nil, err
 	}
@@ -215,8 +215,8 @@ func (d *Driver) ready(ctx context.Context) (*backend, error) {
 		Subjects:  []string{"$KV." + cfg.Bucket + ".>"},
 		Retention: jetstream.LimitsPolicy,
 		Replicas:  cfg.Replicas,
-	}, true, func(replicas int, exists bool) (err error) {
-		cfg.Replicas = replicas
+	}, true, func(stream jetstream.StreamConfig, exists bool) (err error) {
+		cfg.Replicas = stream.Replicas
 		if exists {
 			leases, err = js.UpdateKeyValue(ctx, cfg)
 		} else {
@@ -265,8 +265,7 @@ func requireWritable(cfg *jetstream.StreamConfig) {
 // that name to cfg when [owned] accepts it. It never deletes a stream.
 func provision(ctx context.Context, js jetstream.JetStream, cfg jetstream.StreamConfig, subjects bool) (jetstream.Stream, error) {
 	var stream jetstream.Stream
-	err := adopt(ctx, js, cfg, subjects, func(replicas int, exists bool) (err error) {
-		cfg.Replicas = replicas
+	err := adopt(ctx, js, cfg, subjects, func(cfg jetstream.StreamConfig, exists bool) (err error) {
 		if exists {
 			stream, err = js.UpdateStream(ctx, cfg)
 		} else {
@@ -282,15 +281,15 @@ func provision(ctx context.Context, js jetstream.JetStream, cfg jetstream.Stream
 // it with apply. When another process creates or deletes the stream
 // between the check and apply, adopt checks it again and applies once
 // more, so it never updates a stream it didn't check.
-func adopt(ctx context.Context, js jetstream.JetStream, want jetstream.StreamConfig, subjects bool, apply func(replicas int, exists bool) error) error {
+func adopt(ctx context.Context, js jetstream.JetStream, want jetstream.StreamConfig, subjects bool, apply func(cfg jetstream.StreamConfig, exists bool) error) error {
 	var err error
 	for range 2 {
-		var replicas int
+		var cfg jetstream.StreamConfig
 		var exists bool
-		if replicas, exists, err = owned(ctx, js, want, subjects); err != nil {
+		if cfg, exists, err = owned(ctx, js, want, subjects); err != nil {
 			return err
 		}
-		err = apply(replicas, exists)
+		err = apply(cfg, exists)
 		if !errors.Is(err, jetstream.ErrStreamNameAlreadyInUse) && !errors.Is(err, jetstream.ErrStreamNotFound) &&
 			!errors.Is(err, jetstream.ErrBucketNotFound) {
 			return err
@@ -303,31 +302,49 @@ func adopt(ctx context.Context, js jetstream.JetStream, want jetstream.StreamCon
 // owned returns an error when a stream named want.Name exists with other
 // retention or subject transform than want, or other subjects when
 // subjects is set, as it does when it belongs to something else.
-// Otherwise it reports whether the stream exists, and returns the replicas
-// to give it: want.Replicas when it is set, the existing stream's when it
-// is zero, and 1 for a new stream.
-func owned(ctx context.Context, js jetstream.JetStream, want jetstream.StreamConfig, subjects bool) (int, bool, error) {
+// Otherwise it reports whether the stream exists, and returns want with
+// the replicas and subjects to give it. Zero replicas keep the existing
+// stream's, or give a new stream 1. Subjects that only the existing stream
+// has stay, because an older or newer version of the application, or
+// another application, may publish to them.
+func owned(ctx context.Context, js jetstream.JetStream, want jetstream.StreamConfig, subjects bool) (jetstream.StreamConfig, bool, error) {
 	s, err := js.Stream(ctx, want.Name)
 	switch {
 	case errors.Is(err, jetstream.ErrStreamNotFound):
 		if want.Replicas == 0 {
-			return 1, false, nil
+			want.Replicas = 1
 		}
-		return want.Replicas, false, nil
+		return want, false, nil
 	case err != nil:
-		return 0, false, fmt.Errorf("look up the stream %s: %w", want.Name, err)
+		return want, false, fmt.Errorf("look up the stream %s: %w", want.Name, err)
 	}
 	cfg := s.CachedInfo().Config
 	if subjects && !sameSubjects(cfg.Subjects, want.Subjects) || cfg.Retention != want.Retention ||
 		!reflect.DeepEqual(cfg.SubjectTransform, want.SubjectTransform) {
-		return 0, true, fmt.Errorf("the stream %s exists with subjects %q and %s retention, or another subject transform, and the configuration expects subjects %q and %s retention: choose another name or change the stream yourself",
+		return want, true, fmt.Errorf("the stream %s exists with subjects %q and %s retention, or another subject transform, and the configuration expects subjects %q and %s retention: choose another name or change the stream yourself",
 			want.Name, cfg.Subjects, cfg.Retention, want.Subjects, want.Retention)
 	}
+	want.Subjects = mergeSubjects(cfg.Subjects, want.Subjects)
 	if want.Replicas == 0 {
-		return cfg.Replicas, true, nil
+		want.Replicas = cfg.Replicas
 	}
 
-	return want.Replicas, true, nil
+	return want, true, nil
+}
+
+// mergeSubjects returns the subjects of a and b without those that another
+// one covers, because a stream refuses subjects that overlap.
+func mergeSubjects(a, b []string) []string {
+	var merged []string
+	for _, subject := range slices.Concat(a, b) {
+		if slices.ContainsFunc(merged, func(m string) bool { return server.SubjectMatchesFilter(subject, m) }) {
+			continue
+		}
+		merged = slices.DeleteFunc(merged, func(m string) bool { return server.SubjectMatchesFilter(m, subject) })
+		merged = append(merged, subject)
+	}
+
+	return merged
 }
 
 // sameSubjects reports whether a and b hold the same subjects in any order.
@@ -591,15 +608,15 @@ func (d *Driver) Clear(ctx context.Context, name string) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	delayed, err := purge(ctx, b.nc, d.stream.Name, d.delayed(name)+".*")
+	delayed, err := d.purge(ctx, b.nc, d.stream.Name, d.delayed(name)+".*")
 	if err != nil {
 		return 0, err
 	}
-	jobs, err := purge(ctx, b.nc, d.stream.Name, d.jobs(name))
+	jobs, err := d.purge(ctx, b.nc, d.stream.Name, d.jobs(name))
 	if err != nil {
 		return 0, err
 	}
-	if _, err := purge(ctx, b.nc, "KV_"+d.leases.Bucket, "$KV."+d.leases.Bucket+"."+escapeDotted(name)+".*"); err != nil {
+	if _, err := d.purge(ctx, b.nc, "KV_"+d.leases.Bucket, "$KV."+d.leases.Bucket+"."+escapeDotted(name)+".*"); err != nil {
 		return 0, err
 	}
 
@@ -677,14 +694,14 @@ func token(name string) string {
 
 // purge deletes the messages of stream on subject and returns how many it
 // deleted.
-func purge(ctx context.Context, nc *nats.Conn, stream, subject string) (int64, error) {
+func (d *Driver) purge(ctx context.Context, nc *nats.Conn, stream, subject string) (int64, error) {
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
 	req, err := json.Marshal(map[string]string{"filter": subject})
 	if err != nil {
 		return 0, err
 	}
-	msg, err := nc.RequestWithContext(ctx, "$JS.API.STREAM.PURGE."+stream, req)
+	msg, err := nc.RequestWithContext(ctx, d.conn.api("STREAM.PURGE."+stream), req)
 	if err != nil {
 		return 0, fmt.Errorf("laravelnats: purge %s: %w", subject, err)
 	}
