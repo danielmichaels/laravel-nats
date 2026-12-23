@@ -111,9 +111,9 @@ type Message struct {
 
 type messageKey struct{}
 
-// MessageFrom returns the incoming message in a [Subscribe], [Reply] or
-// [ReplyMany] handler, or in a listener for an [Event]. It reports false
-// outside a handler.
+// MessageFrom returns the incoming message in a [Subscribe], [SubscribeRaw],
+// [Reply] or [ReplyMany] handler, or in a listener for an [Event]. It reports
+// false outside a handler.
 func MessageFrom(ctx context.Context) (Message, bool) {
 	m, ok := ctx.Value(messageKey{}).(Message)
 	return m, ok
@@ -133,6 +133,17 @@ func Subscribe[T any](subject string, handle func(ctx context.Context, msg T) er
 		}
 		return handle(ctx, msg)
 	}
+	return LiveSubscription{s}
+}
+
+// SubscribeRaw works as [Subscribe] does, but calls handle with the message
+// body as it arrived, for a payload that isn't JSON. Read the subject and
+// headers from [MessageFrom]. The listener still settles a durable message by
+// the error that handle returns. Strict has no effect, because nothing is
+// decoded.
+func SubscribeRaw(subject string, handle func(ctx context.Context, data []byte) error) LiveSubscription {
+	s := subscriptionFor(subject)
+	s.handle = func(ctx context.Context, data []byte, _ bool) error { return handle(ctx, data) }
 	return LiveSubscription{s}
 }
 
@@ -378,6 +389,10 @@ func newListen(c *conn, subscriptions []Subscription, services []Service) (*list
 			return nil, fmt.Errorf("laravelnats: the event of the subscription to %s publishes to a subject that %s matches, so it would receive its own messages forever: publish it to another subject", s.subject, s.subject)
 		case s.concurrency < 1:
 			return nil, fmt.Errorf("laravelnats: the subscription to %s has a concurrency of %d: give it 1 or more", s.subject, s.concurrency)
+		case s.durable != "" && !s.bound && s.tries < 1:
+			return nil, fmt.Errorf("laravelnats: the durable subscription to %s has %d tries: give it 1 or more, or set MaxDeliver to -1 in Configure for no limit", s.subject, s.tries)
+		case s.durable != "" && !s.bound && (len(s.backoff) == 0 || slices.Min(s.backoff) < 0):
+			return nil, fmt.Errorf("laravelnats: Backoff on the durable subscription to %s needs one or more waits of 0 or longer", s.subject)
 		case s.durable != "" && !s.bound:
 			if s.fanout && s.idle == 0 {
 				s.idle = fanoutIdle
@@ -803,13 +818,17 @@ func (s subscription) consumerConfig() (jetstream.ConsumerConfig, error) {
 	}
 	s.configure(&cfg)
 	if cfg.HeadersOnly {
-		return cfg, fmt.Errorf("laravelnats: the durable subscription to %s needs the message body to decode JSON: disable HeadersOnly", s.subject)
+		return cfg, fmt.Errorf("laravelnats: the durable subscription to %s needs the message body: disable HeadersOnly", s.subject)
 	}
 	if cfg.DeliverSubject != "" {
 		return cfg, fmt.Errorf("laravelnats: Configure on the durable subscription to %s sets DeliverSubject, which makes a push consumer: leave it unset, because the listener pulls messages", s.subject)
 	}
-	if cfg.Durable != s.durable || cfg.FilterSubject != s.subject || cfg.AckPolicy != jetstream.AckExplicitPolicy || cfg.MaxDeliver < -1 {
-		return cfg, fmt.Errorf("laravelnats: Configure on the durable subscription to %s changes Durable, FilterSubject or AckPolicy, or sets MaxDeliver below -1: keep them", s.subject)
+	if cfg.Durable != s.durable || cfg.AckPolicy != jetstream.AckExplicitPolicy || cfg.MaxDeliver < -1 {
+		return cfg, fmt.Errorf("laravelnats: Configure on the durable subscription to %s changes Durable or AckPolicy, or sets MaxDeliver below -1: keep them", s.subject)
+	}
+	if len(cfg.FilterSubjects) > 0 && cfg.FilterSubject == s.subject {
+		// The server refuses a consumer with both fields.
+		cfg.FilterSubject = ""
 	}
 
 	return cfg, nil
@@ -860,34 +879,19 @@ func (r *reader) checkBinding(ctx context.Context, cfg jetstream.ConsumerConfig)
 	return nil
 }
 
-func (r *reader) checkConsumer(cfg jetstream.ConsumerConfig) error {
-	if err := r.checkDurable(cfg); err != nil {
-		return err
-	}
-	filter := cfg.FilterSubject
-	if len(cfg.FilterSubjects) == 1 {
-		filter = cfg.FilterSubjects[0]
-	}
-	if filter != r.s.subject || len(cfg.FilterSubjects) > 1 {
-		return fmt.Errorf("laravelnats: consumer %s already uses a different subject filter: choose another durable name", r.name)
-	}
-	return nil
-}
-
 // shared creates the consumer that the application's processes share, or
-// updates it. The server refuses to change where a consumer starts, so a
-// consumer that exists keeps its start, even one that another process
-// created a moment ago with another start time.
+// updates it, including its filters. The server refuses to change where a
+// consumer starts, so a consumer that exists keeps its start, even one that
+// another process created a moment ago with another start time.
 func (r *reader) shared(ctx context.Context, cfg jetstream.ConsumerConfig) (jetstream.Consumer, error) {
 	for {
 		existing, err := r.js.Consumer(ctx, r.stream, r.name)
 		switch {
 		case err == nil:
 			info := existing.CachedInfo().Config
-			if err := r.checkConsumer(info); err != nil {
+			if err := r.checkDurable(info); err != nil {
 				return nil, err
 			}
-			cfg.FilterSubject, cfg.FilterSubjects = info.FilterSubject, info.FilterSubjects
 			cfg.DeliverPolicy, cfg.OptStartSeq, cfg.OptStartTime = info.DeliverPolicy, info.OptStartSeq, info.OptStartTime
 			return r.js.UpdateConsumer(ctx, r.stream, cfg)
 		case !errors.Is(err, jetstream.ErrConsumerNotFound):
