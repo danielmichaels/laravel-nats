@@ -14,9 +14,6 @@ import (
 	"github.com/nats-io/nats.go"
 )
 
-// Params supplies named string or integer tokens to [Subject].
-type Params map[string]any
-
 type capture struct {
 	name  string
 	index int
@@ -156,35 +153,27 @@ func (p *subjectPattern) build(value func(int, string) (reflect.Value, error)) (
 }
 
 // Subject builds a concrete subject from a pattern such as "billing.{account}"
-// and either one [Params] map or alternating names and values. Each parameter
-// needs exactly one string or integer value that fits in one subject token.
+// and alternating names and values. Each parameter needs exactly one string
+// or integer value that fits in one subject token. A publish fills the tokens
+// that are fields of its message, so use Subject for other values.
 func Subject(pattern string, args ...any) (string, error) {
 	p, err := compilePattern(pattern)
 	if err != nil {
 		return "", err
 	}
-	var values Params
-	if len(args) == 1 {
-		var ok bool
-		values, ok = args[0].(Params)
+	if len(args)%2 != 0 {
+		return "", fmt.Errorf("laravelnats: expected name/value pairs")
+	}
+	values := make(map[string]any, len(args)/2)
+	for i := 0; i < len(args); i += 2 {
+		name, ok := args[i].(string)
 		if !ok {
-			return "", fmt.Errorf("laravelnats: supply Params or name/value pairs")
+			return "", fmt.Errorf("laravelnats: expected parameter name")
 		}
-	} else {
-		if len(args)%2 != 0 {
-			return "", fmt.Errorf("laravelnats: expected name/value pairs")
+		if _, exists := values[name]; exists {
+			return "", fmt.Errorf("laravelnats: duplicate parameter %q", name)
 		}
-		values = make(Params, len(args)/2)
-		for i := 0; i < len(args); i += 2 {
-			name, ok := args[i].(string)
-			if !ok {
-				return "", fmt.Errorf("laravelnats: expected parameter name")
-			}
-			if _, exists := values[name]; exists {
-				return "", fmt.Errorf("laravelnats: duplicate parameter %q", name)
-			}
-			values[name] = args[i+1]
-		}
+		values[name] = args[i+1]
 	}
 	if len(values) != len(p.params) {
 		return "", fmt.Errorf("laravelnats: %q needs %d parameters", pattern, len(p.params))

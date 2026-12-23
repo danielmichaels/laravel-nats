@@ -56,7 +56,7 @@ func TestSubjectContracts(t *testing.T) {
 			t.Error(bad)
 		}
 	}
-	for _, args := range [][]any{{}, {"a", true}, {"a", nil}, {"a"}, {"a", 1, "a", 2}, {Params{"a": 1, "b": 2}}, {Params{"b": 2}}} {
+	for _, args := range [][]any{{}, {"a", true}, {"a", nil}, {"a"}, {"a", 1, "a", 2}, {"a", 1, "b", 2}, {"b", 2}} {
 		if _, e := Subject("x.{a}", args...); e == nil {
 			t.Error(args)
 		}
@@ -195,9 +195,6 @@ var routes = []struct {
 		}
 		return fmt.Sprintf("billing.%d.credit.%s.%d", p.Account, p.Kind, p.Actor), nil
 	}, readManual},
-	{"Map", creditPattern, func(p creditFields) (string, error) {
-		return Subject(creditPattern, Params{"account": p.Account, "kind": p.Kind, "actor": p.Actor})
-	}, readDynamic},
 	{"Pairs", creditPattern, func(p creditFields) (string, error) {
 		return Subject(creditPattern, "account", p.Account, "kind", p.Kind, "actor", p.Actor)
 	}, readDynamic},

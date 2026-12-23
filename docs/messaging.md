@@ -246,7 +246,7 @@ reply, err := laravelnats.Request[laravelnats.Raw](ctx, "device.7.command", lara
 
 Read `laravelnats.Param(ctx, "account")` in middleware or the handler. It returns the raw token, or `""` if the parameter is absent. `MessageFrom(ctx)` still gives the concrete subject. Parameters identify parts of a subject. They do not authenticate a caller.
 
-Publishing [fills named tokens from the message](#put-event-fields-in-the-subject). Use `Subject` to build the concrete string for `Request`, or to publish with values that aren't in the message. Supply a `laravelnats.Params{"account": "7"}` map or name/value pairs:
+Publishing [fills named tokens from the message](#put-event-fields-in-the-subject). Use `Subject` to build the concrete string for `Request`, or to publish with values that aren't in the message. Supply name/value pairs:
 
 ```go
 subject, err := laravelnats.Subject("billing.{account}.invoice", "account", "7")
