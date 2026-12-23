@@ -36,8 +36,8 @@ const duplicateWindow = 5 * time.Minute
 // requestTimeout bounds a request to the server when ctx has no deadline.
 const requestTimeout = 5 * time.Second
 
-// Options configures a [Driver].
-type Options struct {
+// QueueOptions configures a [Driver].
+type QueueOptions struct {
 	// Stream is the JetStream stream that keeps every queue's jobs. It
 	// defaults to LARAVEL_QUEUES with reservations in LARAVEL_LEASES.
 	// A custom stream uses LEASES_<stream> after ConfigureStream runs.
@@ -46,10 +46,6 @@ type Options struct {
 	// laravel.queues, so the default queue's jobs are on
 	// laravel.queues.jobs.default.
 	Subject string
-	// Replicas is the number of replicas of the stream and the bucket. Zero
-	// keeps the replicas of an existing stream or bucket, and gives a new
-	// one 1. Any other value is applied exactly, so it can also lower them.
-	Replicas int
 	// BlockFor is how long Reserve waits for a job to be pushed when no job
 	// is available. Zero returns at once, and the worker sleeps instead.
 	BlockFor time.Duration
@@ -75,7 +71,8 @@ type Options struct {
 // delivery of a message.
 type Driver struct {
 	// stream and leases are the configurations of the stream and the lease
-	// bucket, after Options.ConfigureStream and Options.ConfigureLeases.
+	// bucket, after QueueOptions.ConfigureStream and
+	// QueueOptions.ConfigureLeases.
 	stream   jetstream.StreamConfig
 	leases   jetstream.KeyValueConfig
 	subject  string
@@ -104,17 +101,11 @@ type backend struct {
 
 // New returns a [*Driver] that uses nc. The caller remains responsible for
 // closing nc. The driver creates or updates its stream, bucket, and
-// consumers on first use, and needs nats-server 2.14 or later.
-func New(nc *nats.Conn, options Options) *Driver {
-	return newDriver(&conn{connect: func() (*nats.Conn, error) { return nc, nil }}, options)
-}
-
-// Connect returns a [*Driver] that connects to the NATS servers at url on
-// first use, and retries the connection on each later use until it
-// succeeds. Once connected, it reconnects without limit, even after the
-// server rejects its credentials, unless natsOptions set nats.MaxReconnects.
-func Connect(url string, options Options, natsOptions ...nats.Option) *Driver {
-	return newDriver(dial(url, natsOptions...), options)
+// consumers on first use, and needs nats-server 2.14 or later. It keeps the
+// replicas of an existing stream or bucket, and gives a new one 1. To change
+// them, set Replicas in both ConfigureStream and ConfigureLeases.
+func New(nc *nats.Conn, options QueueOptions) *Driver {
+	return newDriver(&conn{connect: func() (*nats.Conn, error) { return nc, nil }}, options, 0)
 }
 
 // dial returns a conn that connects to the NATS servers at url and
@@ -127,7 +118,7 @@ func dial(url string, natsOptions ...nats.Option) *conn {
 	return &conn{connect: func() (*nats.Conn, error) { return nats.Connect(url, natsOptions...) }, options: natsOptions, owns: true}
 }
 
-// Close closes the connection that [Connect] made, and stops the shared
+// Close closes the connection that the package made, and stops the shared
 // embedded server if this process runs it. The application closes each
 // queue driver when it closes, so the driver closes the connection that the
 // package's other features share.
@@ -135,7 +126,7 @@ func (d *Driver) Close() error {
 	return d.conn.Close()
 }
 
-func newDriver(c *conn, options Options) *Driver {
+func newDriver(c *conn, options QueueOptions, replicas int) *Driver {
 	if options.Stream == "" {
 		options.Stream = "LARAVEL_QUEUES"
 	}
@@ -147,7 +138,7 @@ func newDriver(c *conn, options Options) *Driver {
 		Subjects:          []string{options.Subject + ".>"},
 		Retention:         jetstream.WorkQueuePolicy,
 		Storage:           jetstream.FileStorage,
-		Replicas:          options.Replicas,
+		Replicas:          replicas,
 		Duplicates:        duplicateWindow,
 		AllowRollup:       true,
 		AllowMsgSchedules: true,
@@ -163,7 +154,7 @@ func newDriver(c *conn, options Options) *Driver {
 		Bucket:   "LEASES_" + stream.Name,
 		TTL:      5 * queue.Lease,
 		Storage:  jetstream.FileStorage,
-		Replicas: options.Replicas,
+		Replicas: replicas,
 	}
 	if stream.Name == "LARAVEL_QUEUES" {
 		leases.Bucket = "LARAVEL_LEASES"

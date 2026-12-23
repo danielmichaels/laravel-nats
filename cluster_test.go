@@ -71,7 +71,10 @@ func clusterDriver(t *testing.T, lease time.Duration, nodes []*server.Server) (*
 		t.Fatal(err)
 	}
 	t.Cleanup(nc.Close)
-	d := New(nc, Options{Replicas: 3})
+	d := New(nc, QueueOptions{
+		ConfigureStream: func(cfg *jetstream.StreamConfig) { cfg.Replicas = 3 },
+		ConfigureLeases: func(cfg *jetstream.KeyValueConfig) { cfg.Replicas = 3 },
+	})
 	d.lease = lease
 	d.leases.TTL = 5 * lease
 	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(250 * time.Millisecond) {
@@ -155,14 +158,15 @@ func TestOnlyAnExplicitReplicaCountChangesTheReplicas(t *testing.T) {
 	}
 	for _, c := range []struct {
 		name           string
-		options        Options
+		replicas       int
+		options        QueueOptions
 		stream, leases int
 	}{
-		{"no replicas", Options{}, 3, 3},
-		{"1 replica, and 3 for the leases", Options{Replicas: 1, ConfigureLeases: leases(3)}, 1, 3},
-		{"1 replica for the leases", Options{ConfigureLeases: leases(1)}, 1, 1},
+		{"no replicas", 0, QueueOptions{}, 3, 3},
+		{"1 replica, and 3 for the leases", 1, QueueOptions{ConfigureLeases: leases(3)}, 1, 3},
+		{"1 replica for the leases", 0, QueueOptions{ConfigureLeases: leases(1)}, 1, 1},
 	} {
-		d := New(nc, c.options)
+		d := newDriver(&conn{connect: func() (*nats.Conn, error) { return nc, nil }}, c.options, c.replicas)
 		for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(250 * time.Millisecond) {
 			_, err := d.ready(t.Context())
 			if err == nil {

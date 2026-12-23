@@ -15,11 +15,11 @@ import (
 )
 
 func TestTheDriverKeepsTheDriverContract(t *testing.T) {
-	queuetest.TestDriver(t, testDriver(t, queue.Lease, Options{}))
+	queuetest.TestDriver(t, testDriver(t, queue.Lease, QueueOptions{}))
 }
 
 func TestCustomRetentionKeepsJobsPushedBeforeAWorkerStarts(t *testing.T) {
-	d := testDriver(t, queue.Lease, Options{
+	d := testDriver(t, queue.Lease, QueueOptions{
 		ConfigureStream: func(cfg *jetstream.StreamConfig) { cfg.Retention = jetstream.InterestPolicy },
 	})
 	push(t, d, "q", "job", 0)
@@ -29,7 +29,7 @@ func TestCustomRetentionKeepsJobsPushedBeforeAWorkerStarts(t *testing.T) {
 }
 
 func TestTheStreamDropsARepeatedDeduplicationID(t *testing.T) {
-	d := testDriver(t, queue.Lease, Options{})
+	d := testDriver(t, queue.Lease, QueueOptions{})
 	push(t, d, "q", `{"n":1,"deduplication_id":"a"}`, 0)
 	push(t, d, "q", `{"n":2,"deduplication_id":"a"}`, 0)
 	push(t, d, "q", `{"n":3,"deduplication_id":"b"}`, time.Second)
@@ -56,7 +56,7 @@ func TestTheStreamDropsARepeatedDeduplicationID(t *testing.T) {
 
 func TestAFailedSetupKeepsOneConnection(t *testing.T) {
 	s := runServer(t, func(o *server.Options) { o.JetStream = false })
-	d := Connect(s.ClientURL(), Options{})
+	d := newDriver(dial(s.ClientURL()), QueueOptions{}, 0)
 	for range 3 {
 		if err := d.Push(t.Context(), "q", []byte("job"), 0); err == nil {
 			t.Fatal("Push succeeded without JetStream")
@@ -68,7 +68,7 @@ func TestAFailedSetupKeepsOneConnection(t *testing.T) {
 }
 
 func TestTheDriverUsesTheConfiguredStreamAndBucket(t *testing.T) {
-	options := Options{
+	options := QueueOptions{
 		Subject: "custom.jobs",
 		ConfigureStream: func(cfg *jetstream.StreamConfig) {
 			cfg.Name = "RENAMED"
@@ -114,10 +114,10 @@ func TestTheDriverUsesTheConfiguredStreamAndBucket(t *testing.T) {
 // Each start applies its configuration, and the server's refusal leaves
 // the stream and its jobs as they were.
 func TestEachStartAppliesTheConfigurationWithoutReplacingTheStream(t *testing.T) {
-	limited := testDriver(t, queue.Lease, Options{ConfigureStream: func(cfg *jetstream.StreamConfig) { cfg.MaxBytes = 1 << 20 }})
+	limited := testDriver(t, queue.Lease, QueueOptions{ConfigureStream: func(cfg *jetstream.StreamConfig) { cfg.MaxBytes = 1 << 20 }})
 	push(t, limited, "q", "kept", 0)
 	nc, js := limited.backend.nc, limited.backend.js
-	start := func(options Options) error {
+	start := func(options QueueOptions) error {
 		_, err := New(nc, options).ready(t.Context())
 		return err
 	}
@@ -132,25 +132,25 @@ func TestEachStartAppliesTheConfigurationWithoutReplacingTheStream(t *testing.T)
 		return s.CachedInfo().Config
 	}
 
-	if err := start(Options{}); err != nil {
+	if err := start(QueueOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if got := stream().MaxBytes; got != -1 {
 		t.Errorf("a start without a limit left max bytes %d, want -1", got)
 	}
-	err := start(Options{ConfigureStream: func(cfg *jetstream.StreamConfig) { cfg.Storage = jetstream.MemoryStorage }})
+	err := start(QueueOptions{ConfigureStream: func(cfg *jetstream.StreamConfig) { cfg.Storage = jetstream.MemoryStorage }})
 	if err == nil {
 		t.Error("the server changed the storage of the stream")
 	}
 	if got := stream().Storage; got != jetstream.FileStorage {
 		t.Errorf("the stream has %v storage after a refused change", got)
 	}
-	err = start(Options{ConfigureStream: func(cfg *jetstream.StreamConfig) { cfg.Name = "RENAMED" }})
+	err = start(QueueOptions{ConfigureStream: func(cfg *jetstream.StreamConfig) { cfg.Name = "RENAMED" }})
 	if apiErr, ok := errors.AsType[*jetstream.APIError](err); !ok || apiErr.ErrorCode != jetstream.ErrorCode(server.JSStreamSubjectOverlapErr) {
 		t.Errorf("a new name for the same subjects returned %v, want the subject overlap error", err)
 	}
 	stream()
-	err = start(Options{Subject: "other", ConfigureStream: func(cfg *jetstream.StreamConfig) { cfg.Name = "LARAVEL_QUEUES" }})
+	err = start(QueueOptions{Subject: "other", ConfigureStream: func(cfg *jetstream.StreamConfig) { cfg.Name = "LARAVEL_QUEUES" }})
 	if err == nil {
 		t.Error("the driver took over a stream with other subjects")
 	}
@@ -162,7 +162,7 @@ func TestEachStartAppliesTheConfigurationWithoutReplacingTheStream(t *testing.T)
 // When another stream takes the queue's subjects, such as after someone
 // deletes the queue's stream, pushes fail and store nothing in it.
 func TestPushesRefuseAStreamThatReplacedTheQueue(t *testing.T) {
-	d := testDriver(t, queue.Lease, Options{})
+	d := testDriver(t, queue.Lease, QueueOptions{})
 	push(t, d, "q", "first", 0)
 	ctx, js := t.Context(), d.backend.js
 	if err := js.DeleteStream(ctx, "LARAVEL_QUEUES"); err != nil {
@@ -193,7 +193,7 @@ func TestPushesRefuseAStreamThatReplacedTheQueue(t *testing.T) {
 // A worker that waits with BlockFor subscribes to the queue's subject, so a
 // push after the stream is gone gets no reply instead of a refusal.
 func TestABulkPushFailsWhenTheServerStopsAcknowledging(t *testing.T) {
-	d := testDriver(t, time.Minute, Options{})
+	d := testDriver(t, time.Minute, QueueOptions{})
 	push(t, d, "q", "first", 0)
 	if err := d.backend.js.DeleteStream(t.Context(), d.stream.Name); err != nil {
 		t.Fatal(err)
@@ -218,7 +218,7 @@ func TestABulkPushFailsWhenTheServerStopsAcknowledging(t *testing.T) {
 func TestTheQueueRecoversWhenSomeoneDeletesItsStreams(t *testing.T) {
 	for _, name := range []string{"LARAVEL_QUEUES", "KV_LARAVEL_LEASES"} {
 		t.Run(name, func(t *testing.T) {
-			d := testDriver(t, 2*time.Second, Options{})
+			d := testDriver(t, 2*time.Second, QueueOptions{})
 			ctx := t.Context()
 			push(t, d, "q", "old", 0)
 			if ok, err := reserve(t, d, "q").Delete(ctx); !ok || err != nil {
@@ -250,7 +250,7 @@ func TestTheQueueRecoversWhenSomeoneDeletesItsStreams(t *testing.T) {
 }
 
 func TestSizesRecoversWhenSomeoneDeletesAConsumer(t *testing.T) {
-	d := testDriver(t, queue.Lease, Options{})
+	d := testDriver(t, queue.Lease, QueueOptions{})
 	push(t, d, "q", "later", time.Hour)
 	if _, err := d.Sizes(t.Context(), "q"); err != nil {
 		t.Fatal(err)

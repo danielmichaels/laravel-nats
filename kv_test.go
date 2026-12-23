@@ -3,6 +3,7 @@ package laravelnats
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -181,7 +182,7 @@ func TestStoresRefuseToShareABucket(t *testing.T) {
 		t.Fatalf("laravel.New with the default buckets returned %v", err)
 	}
 	err := start(map[string]string{"NATS_FEATURE_BUCKET": "LARAVEL_LEASES"}, func(cfg *Config) {
-		cfg.Driver.Stream = ""
+		cfg.Queues.Stream = ""
 	})
 	if err == nil || !strings.Contains(err.Error(), "its own bucket") {
 		t.Errorf("clearing the stream name returned %v, want a conflict with the default lease bucket", err)
@@ -203,14 +204,42 @@ func TestStoresRefuseToShareABucket(t *testing.T) {
 		}
 	}
 	for name, configure := range map[string]func(*Config){
-		"queue and sessions":  func(cfg *Config) { cfg.Driver.Stream = "KV_LARAVEL_SESSIONS" },
-		"events and features": func(cfg *Config) { cfg.EventsStream = "KV_LARAVEL_FEATURES" },
-		"events and locks":    func(cfg *Config) { cfg.EventsStream = "KV_LARAVEL_LOCKS" },
-		"events and leases":   func(cfg *Config) { cfg.EventsStream = "KV_LARAVEL_LEASES" },
+		"queue and sessions": func(cfg *Config) { cfg.Queues.Stream = "KV_LARAVEL_SESSIONS" },
+		"events and features": func(cfg *Config) {
+			cfg.ConfigureEvents = func(s *jetstream.StreamConfig) { s.Name = "KV_LARAVEL_FEATURES" }
+		},
+		"events and locks": func(cfg *Config) {
+			cfg.ConfigureEvents = func(s *jetstream.StreamConfig) { s.Name = "KV_LARAVEL_LOCKS" }
+		},
+		"events and leases": func(cfg *Config) {
+			cfg.ConfigureEvents = func(s *jetstream.StreamConfig) { s.Name = "KV_LARAVEL_LEASES" }
+		},
 	} {
 		if err := start(nil, configure); err == nil || !strings.Contains(err.Error(), "its own bucket") {
 			t.Errorf("%s returned %v, want an error about a shared bucket", name, err)
 		}
+	}
+}
+
+func TestReplicasReachesEveryStreamAndBucket(t *testing.T) {
+	got := map[string]int{}
+	record := func(s *jetstream.StreamConfig) { got[s.Name] = s.Replicas }
+	_, err := laravel.New(laravel.Options{Config: laraveltest.Config(), Env: config.NewEnv(nil), Packages: []laravel.Package{Install(func(cfg *Config) {
+		cfg.Replicas = 3
+		cfg.Queues.ConfigureStream = record
+		cfg.Queues.ConfigureLeases = func(kv *jetstream.KeyValueConfig) { got[kv.Bucket] = kv.Replicas }
+		cfg.ConfigureEvents, cfg.ConfigureCache, cfg.ConfigureLocks = record, record, record
+		cfg.ConfigureSessions, cfg.ConfigureFeatures = record, record
+	})}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]int{
+		"LARAVEL_QUEUES": 3, "LARAVEL_LEASES": 3, "LARAVEL_EVENTS": 3, "KV_LARAVEL_CACHE": 3,
+		"KV_LARAVEL_LOCKS": 3, "KV_LARAVEL_SESSIONS": 3, "KV_LARAVEL_FEATURES": 3,
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("got replicas %v, want %v", got, want)
 	}
 }
 

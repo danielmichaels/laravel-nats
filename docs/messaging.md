@@ -166,12 +166,12 @@ Check `nats consumer info <stream> <name>` before deploying. Use the full existi
 
 **A message that fails its last try stays in the stream.** v0.8.0 terminated it. If you collect dead letters, read the `MAX_DELIVERIES` advisory as well as `MSG_TERMINATED`.
 
-**The events stream has no age limit, and deduplicates for 2 minutes.** v0.8.0 deleted events after 7 days and dropped repeated message IDs for 5 minutes. An existing stream loses the old values when v0.9.0 first sets it up. To keep them, set `EventsMaxAge`, and add `s.Duplicates` to the `ConfigureEvents` callback that sets your subjects. A second callback replaces the first:
+**The events stream has no age limit, and deduplicates for 2 minutes.** v0.8.0 deleted events after 7 days and dropped repeated message IDs for 5 minutes. An existing stream loses the old values when v0.9.0 first sets it up. To keep them, add `s.MaxAge` and `s.Duplicates` to the `ConfigureEvents` callback that sets your subjects. A second callback replaces the first:
 
 ```go
-cfg.EventsMaxAge = 7 * 24 * time.Hour
 cfg.ConfigureEvents = func(s *jetstream.StreamConfig) {
 	s.Subjects = []string{"payments.>"} // your existing settings
+	s.MaxAge = 7 * 24 * time.Hour
 	s.Duplicates = 5 * time.Minute
 }
 ```
@@ -576,10 +576,13 @@ Each process applies the configuration when `nats:listen` starts or on the first
 **The events stream has no age, size or count limit by default, as in JetStream.** It grows until the server or account runs out of JetStream storage, and then durable publishes fail. In production, set a limit. For example, to keep a week of events:
 
 ```go
-cfg.EventsMaxAge = 7 * 24 * time.Hour
+cfg.ConfigureEvents = func(s *jetstream.StreamConfig) {
+	s.Subjects = []string{"payments.>"}
+	s.MaxAge = 7 * 24 * time.Hour
+}
 ```
 
-You can also set `s.MaxAge`, `s.MaxBytes` or `s.MaxMsgs` in `ConfigureEvents`.
+You can also set `s.MaxBytes` or `s.MaxMsgs` there.
 
 To read a stream that someone else owns, leave its subjects out of the managed stream. `Durable` finds it by subject, or by name with `Stream`. With no managed subjects, the package creates no events stream. The app refuses to start `nats:listen` when no stream stores a durable subscription's subject.
 

@@ -38,17 +38,17 @@ exports: [
 
 On a leaf node or with an imported prefix, replace `$JS.API` with the new prefix in the [permissions](production.md#permissions), such as `$JS.hub.API`. The stores write keys through that prefix too, so allow `$JS.hub.API.$KV.<bucket>.>` instead of `$KV.<bucket>.>`. A connection made directly to a server in the domain keeps the original permissions.
 
-**Use different subjects in each domain.** Jobs and events are published to plain subjects, which cross a leaf node connection. If streams in both domains store `laravel.queues.>`, each stores the job and it runs twice. Set another `Driver.Subject` and other event subjects for the applications in one domain.
+**Use different subjects in each domain.** Jobs and events are published to plain subjects, which cross a leaf node connection. If streams in both domains store `laravel.queues.>`, each stores the job and it runs twice. Set another `Queues.Subject` and other event subjects for the applications in one domain.
 
 ## Configure the streams
 
-Set subjects, stream names, replicas and retention in Go. Each callback runs after the package applies your `Install` settings. `cfg.Driver.Replicas` sets the initial replica count for each resource. Each callback can override it. Zero keeps the existing count or creates a new resource with one replica.
+Set subjects, stream names, replicas and retention in Go. Each callback runs after the package applies your `Install` settings. `cfg.Replicas` sets the initial replica count for each resource. Each callback can override it. Zero keeps the existing count or creates a new resource with one replica.
 
 | Field | Resource |
 | --- | --- |
-| `Driver.ConfigureStream` | The queue stream, `LARAVEL_QUEUES` by default. Its subjects must cover the `Driver.Subject` prefix, which defaults to `laravel.queues` |
-| `Driver.ConfigureLeases` | The queue's lease bucket, for settings such as storage limits and replicas |
-| `ConfigureEvents` | The events stream |
+| `Queues.ConfigureStream` | The queue stream, `LARAVEL_QUEUES` by default. Its subjects must cover the `Queues.Subject` prefix, which defaults to `laravel.queues` |
+| `Queues.ConfigureLeases` | The queue's lease bucket, for settings such as storage limits and replicas |
+| `ConfigureEvents` | The events stream, `LARAVEL_EVENTS` by default. Set `s.Name` to rename it. |
 | `ConfigureLocks` | The [lock bucket](cache.md#how-it-maps-to-kv), `LARAVEL_LOCKS` by default. Its limits are independent of `ConfigureCache`. |
 | `ConfigureCache`, `ConfigureSessions`, `ConfigureFeatures` | The stream behind each store's bucket |
 
@@ -57,8 +57,8 @@ laravelnats.Install(func(cfg *laravelnats.Config) {
 	limit := func(bytes int64) func(*jetstream.StreamConfig) {
 		return func(s *jetstream.StreamConfig) { s.MaxBytes = bytes }
 	}
-	cfg.Driver.ConfigureStream = limit(2 * humanize.GiByte)
-	cfg.Driver.ConfigureLeases = func(kv *jetstream.KeyValueConfig) { kv.MaxBytes = 256 * humanize.MiByte }
+	cfg.Queues.ConfigureStream = limit(2 * humanize.GiByte)
+	cfg.Queues.ConfigureLeases = func(kv *jetstream.KeyValueConfig) { kv.MaxBytes = 256 * humanize.MiByte }
 	cfg.ConfigureEvents = func(s *jetstream.StreamConfig) {
 		s.Subjects = []string{"payments.>"}
 		s.MaxBytes = humanize.GiByte
@@ -70,13 +70,12 @@ laravelnats.Install(func(cfg *laravelnats.Config) {
 })
 ```
 
-A standalone driver takes the same callbacks in `laravelnats.Options`:
+A standalone driver takes the same callbacks in `laravelnats.QueueOptions`. It has no `Config`, so set the replicas in both callbacks:
 
 ```go
-driver := laravelnats.New(nc, laravelnats.Options{
-	Replicas:        3,
-	ConfigureStream: func(s *jetstream.StreamConfig) { s.MaxBytes = 2 * humanize.GiByte },
-	ConfigureLeases: func(kv *jetstream.KeyValueConfig) { kv.MaxBytes = 256 * humanize.MiByte },
+driver := laravelnats.New(nc, laravelnats.QueueOptions{
+	ConfigureStream: func(s *jetstream.StreamConfig) { s.Replicas, s.MaxBytes = 3, 2*humanize.GiByte },
+	ConfigureLeases: func(kv *jetstream.KeyValueConfig) { kv.Replicas, kv.MaxBytes = 3, 256*humanize.MiByte },
 })
 ```
 
@@ -149,6 +148,24 @@ Check every future, because `PublishAsync` returns no error when the stream refu
 
 Native calls skip the outbox, and they also run in the application's tests.
 
-You can also build a driver yourself with `laravelnats.New(nc, laravelnats.Options{...})` and add it to `laravel.Options.QueueConnections`.
+You can also build a driver yourself with `laravelnats.New(nc, laravelnats.QueueOptions{...})` and add it to `laravel.Options.QueueConnections`.
+
+## Upgrade from v0.9.0
+
+These settings have new names. The old names don't compile, and the streams and buckets don't change.
+
+| v0.9.0 | Now |
+| --- | --- |
+| `cfg.Driver.Replicas` | `cfg.Replicas` |
+| `cfg.Driver` | `cfg.Queues` |
+| `cfg.EventsStream` | `s.Name` in `ConfigureEvents` |
+| `cfg.EventsMaxAge` | `s.MaxAge` in `ConfigureEvents` |
+| `laravelnats.Options` | `laravelnats.QueueOptions` |
+| `laravelnats.Options.Replicas` | `Replicas` in both `ConfigureStream` and `ConfigureLeases` |
+| `laravelnats.Connect(url, options)` | `laravelnats.New(nc, options)` with your own connection, which you close. Pass `nats.MaxReconnects(-1)` to `nats.Connect` to keep reconnecting without a limit. |
+
+**Move `EventsMaxAge` rather than delete it.** Without `s.MaxAge`, the events stream has no age limit. If you already set `ConfigureEvents`, add the line to that callback, because a second one replaces it.
+
+Options that only `RequestMany` or `PublishDurable` accept no longer compile with `Request` or `Publish`. If you keep options in a slice, use `[]laravelnats.RequestManyOption` for `RequestMany` and `[]laravelnats.PublishDurableOption` for `PublishDurable`.
 
 [Back to laravel-nats](../README.md)

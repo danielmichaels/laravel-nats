@@ -433,16 +433,17 @@ func TestAnEventKeepsItsMessageUntilCommit(t *testing.T) {
 	}
 }
 
-func TestEventsStreamUsesTheServerDefaultsUnlessEventsMaxAgeIsSet(t *testing.T) {
+func TestEventsStreamUsesTheServerDefaultsUnlessMaxAgeIsSet(t *testing.T) {
 	for name, want := range map[string]struct{ maxAge, duplicates time.Duration }{
 		"default": {0, 2 * time.Minute},
 		"short":   {time.Minute, time.Minute},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := runServer(t)
-			client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests, eventSubjects("payments.>"), func(cfg *Config) {
+			client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests, func(cfg *Config) {
+				cfg.EventsSubjects = []string{"payments.>"}
 				if want.maxAge > 0 {
-					cfg.EventsMaxAge = want.maxAge
+					cfg.ConfigureEvents = func(s *jetstream.StreamConfig) { s.MaxAge = want.maxAge }
 				}
 			})
 			if err := PublishDurable(client.Context(), "payments.received", order{N: 1}); err != nil {

@@ -52,7 +52,7 @@ NATS_URL=nats://nats-1:4222,nats://nats-2:4222,nats://nats-3:4222
 
 ```go
 laravelnats.Install(func(cfg *laravelnats.Config) {
-	cfg.Driver.Replicas = 3
+	cfg.Replicas = 3
 })
 ```
 

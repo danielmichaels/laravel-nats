@@ -27,6 +27,6 @@ The bucket `LARAVEL_SESSIONS` is the stream `KV_LARAVEL_SESSIONS`. Each session 
 - **Purging or deleting the bucket logs out every user.** After a delete, the next request in each process fails, and the request after it creates the bucket again.
 - **A full bucket can refuse new sessions and updates** rather than delete the oldest sessions. Laravel can still get an error when it saves a replacement session after logout. Size `MaxBytes` for your active sessions.
 - **A max age on the bucket ends sessions early** when it is shorter than `SESSION_LIFETIME`. Each start replaces one set by hand, and the store logs a warning about one set by `ConfigureSessions`. Leave it unset.
-- **One replica can lose recent writes**, as the queue can. Set `cfg.Driver.Replicas = 3` in production.
+- **One replica can lose recent writes**, as the queue can. Set `cfg.Replicas = 3` in production.
 
 [Back to laravel-nats](../README.md)

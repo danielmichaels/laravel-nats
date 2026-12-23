@@ -100,29 +100,31 @@ type Config struct {
 	// subscriptions. Use * for a token, not a {name}. Without subjects, the
 	// package creates no events stream.
 	EventsSubjects []string
-	// EventsStream defaults to LARAVEL_EVENTS.
-	EventsStream string
-	// EventsMaxAge is how long the events stream keeps messages. It defaults
-	// to zero, which sets no age limit, as in JetStream.
-	EventsMaxAge time.Duration
+
+	// Replicas is the number of replicas of each stream and bucket that the
+	// package manages: the queue stream and its leases, the events stream,
+	// the cache and its locks, sessions and feature flags. Zero keeps the
+	// replicas of an existing stream or bucket, and gives a new one 1. Any
+	// other value is applied exactly, so it can also lower them. The
+	// Configure callback of a stream or bucket can override it.
+	Replicas int
 
 	// CacheBucket defaults to LARAVEL_CACHE with locks in LARAVEL_LOCKS.
 	// A custom NATS_CACHE_BUCKET uses LOCKS_<bucket>.
 	CacheBucket string
 	// SessionBucket is the key-value bucket of the nats session store.
-	// NATS_SESSION_BUCKET sets it, and it defaults to LARAVEL_SESSIONS. It
-	// has the replicas of Driver.Replicas.
+	// NATS_SESSION_BUCKET sets it, and it defaults to LARAVEL_SESSIONS.
 	SessionBucket string
 	// FeatureBucket is the key-value bucket of the nats feature store.
-	// NATS_FEATURE_BUCKET sets it, and it defaults to LARAVEL_FEATURES. It
-	// has the replicas of Driver.Replicas.
+	// NATS_FEATURE_BUCKET sets it, and it defaults to LARAVEL_FEATURES.
 	FeatureBucket string
 
 	// ConfigureEvents changes the events stream's configuration after the
-	// package fills it in from the settings above, such as to set MaxBytes
-	// or Replicas. The package publishes to and provisions the stream of
-	// the final configuration. Durable publishing requires an unsealed
-	// stream with acknowledgements enabled.
+	// package fills it in from the settings above, such as to set MaxAge or
+	// MaxBytes. The stream has no limits by default, as in JetStream. Its
+	// Name defaults to LARAVEL_EVENTS. The package publishes to and
+	// provisions the stream of the final configuration. Durable publishing
+	// requires an unsealed stream with acknowledgements enabled.
 	ConfigureEvents func(*jetstream.StreamConfig)
 	// ConfigureCache changes the stream of the cache's value bucket, such as
 	// to set MaxBytes or Replicas. Set Discard to DiscardOld to evict the
@@ -164,11 +166,10 @@ type Config struct {
 	// NATS_PROPAGATE_TRACES sets it.
 	PropagateTraces bool
 
-	// Driver holds the stream, subject, replicas, blocking time, and the
-	// callbacks of the stream and the lease bucket. NATS_QUEUE_BLOCK_FOR
-	// sets BlockFor in seconds. Driver.Replicas also seeds the events stream
-	// and store buckets. Zero preserves each existing replica count.
-	Driver Options
+	// Queues holds the stream, subject, blocking time, and the callbacks of
+	// the queue stream and the lease bucket. NATS_QUEUE_BLOCK_FOR sets
+	// BlockFor in seconds.
+	Queues QueueOptions
 	// NATSOptions are passed to nats.Connect after the ones the package
 	// makes from the settings above, for other ways to authenticate, such
 	// as nats.UserJWT with a signing callback.
@@ -212,7 +213,6 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		TLSCert:       env.String("NATS_TLS_CERT", ""),
 		TLSKey:        env.String("NATS_TLS_KEY", ""),
 		TLSFirst:      env.Bool("NATS_TLS_HANDSHAKE_FIRST", false),
-		EventsStream:  "LARAVEL_EVENTS",
 		Outbox:        env.Bool("NATS_OUTBOX", false),
 		CacheBucket:   env.String("NATS_CACHE_BUCKET", "LARAVEL_CACHE"),
 		SessionBucket: env.String("NATS_SESSION_BUCKET", "LARAVEL_SESSIONS"),
@@ -222,7 +222,7 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		JetStreamAPIPrefix: env.String("NATS_JETSTREAM_API_PREFIX", ""),
 
 		PropagateTraces: env.Bool("NATS_PROPAGATE_TRACES", false),
-		Driver: Options{
+		Queues: QueueOptions{
 			Stream:   "LARAVEL_QUEUES",
 			Subject:  "laravel.queues",
 			BlockFor: time.Duration(env.Int("NATS_QUEUE_BLOCK_FOR", 0)) * time.Second,
@@ -264,12 +264,11 @@ func (p *Package) Register(app *laravel.Registrar) error {
 	c.outbox = cfg.Outbox
 	c.propagateTraces = cfg.PropagateTraces
 	c.events = jetstream.StreamConfig{
-		Name:      cfg.EventsStream,
+		Name:      "LARAVEL_EVENTS",
 		Subjects:  cfg.EventsSubjects,
 		Retention: jetstream.LimitsPolicy,
 		Storage:   jetstream.FileStorage,
-		Replicas:  cfg.Driver.Replicas,
-		MaxAge:    cfg.EventsMaxAge,
+		Replicas:  cfg.Replicas,
 	}
 	if cfg.ConfigureEvents != nil {
 		cfg.ConfigureEvents(&c.events)
@@ -280,15 +279,15 @@ func (p *Package) Register(app *laravel.Registrar) error {
 			return fmt.Errorf("laravelnats: the events stream %s can't store %q: use * for a token, not a {name}", c.events.Name, subject)
 		}
 	}
-	d := newDriver(c, cfg.Driver)
-	cache := storeStream(cfg.CacheBucket, cfg.Driver.Replicas)
+	d := newDriver(c, cfg.Queues, cfg.Replicas)
+	cache := storeStream(cfg.CacheBucket, cfg.Replicas)
 	lockBucket := "LOCKS_" + cfg.CacheBucket
 	if cfg.CacheBucket == "LARAVEL_CACHE" {
 		lockBucket = "LARAVEL_LOCKS"
 	}
-	locks := storeStream(lockBucket, cfg.Driver.Replicas)
-	sessions := storeStream(cfg.SessionBucket, cfg.Driver.Replicas)
-	features := storeStream(cfg.FeatureBucket, cfg.Driver.Replicas)
+	locks := storeStream(lockBucket, cfg.Replicas)
+	sessions := storeStream(cfg.SessionBucket, cfg.Replicas)
+	features := storeStream(cfg.FeatureBucket, cfg.Replicas)
 	if cfg.ConfigureCache != nil {
 		cfg.ConfigureCache(&cache)
 	}

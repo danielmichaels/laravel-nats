@@ -63,7 +63,7 @@ These rules also apply to application keys with the same prefixes. The leading `
 - `Forget` purges all revisions of one value, even when the bucket is full. A lock with the same name stays in place.
 - `ReleaseLock` purges only up to the revision it read, so it works even when the bucket is full. If JetStream removed nothing, the store checks ownership again. Only the caller that removed the lock reports success.
 - `Flush` and `cache:clear` purge only the value bucket.
-- Reads go to each stream's leader by default. Each bucket keeps its existing replica count unless `cfg.Driver.Replicas` or its callback sets one.
+- Reads go to each stream's leader by default. Each bucket keeps its existing replica count unless `cfg.Replicas` or its callback sets one.
 - Both buckets keep one revision per key. This prevents expired values from exposing older revisions and stops a stale release from counting an older lock revision as a success. Do not recreate the lock bucket while clients use it. A new stream can reuse old sequence numbers.
 - Both buckets refuse new keys at capacity by default. Only `ConfigureCache` can opt into `DiscardOld`. The lock bucket always uses `DiscardNew`.
 - **A full replicated lock bucket can refuse renewals.** It can also reject a new owner after a lock expires until JetStream removes the expired message. Leave room in `MaxMsgs` and `MaxBytes` above peak concurrent lock usage for renewals and expired keys awaiting removal. Releasing a lock still works at capacity.
@@ -80,6 +80,6 @@ These rules also apply to application keys with the same prefixes. The leading `
 - **Other KV clients ignore `Laravel-Expires`.** `nats kv get` can show a value for up to a second after it expired, until the server removes it.
 - **Purging or deleting `KV_LARAVEL_LOCKS` releases every lock.** `OnOneRunner` can run a task twice and `WithoutOverlapping` can let runs overlap.
 - **Leave `MaxAge` unset on locks.** A shorter limit removes a lock before its owner expects it to expire. A `MaxAge` set on cache values has no effect on locks.
-- **One replica can lose recent writes**, as the queue can. Set `cfg.Driver.Replicas = 3` in production.
+- **One replica can lose recent writes**, as the queue can. Set `cfg.Replicas = 3` in production.
 
 [Back to laravel-nats](../README.md)
