@@ -150,7 +150,7 @@ func WithAck(ack *jetstream.PubAck) PublishOption {
 // on subject came first. It fails when no stream stores subject, unless
 // subject is a managed event subject whose stream doesn't exist yet. When
 // the application runs its tests, LastSequence returns an error, unless the
-// test uses natstest.
+// test uses natstest, which is recommended, or Config.PublishInTests is set.
 func LastSequence(ctx context.Context, subject string) (uint64, error) {
 	return laravel.ServicesOf[*conn](ctx).lastSequence(ctx, subject)
 }
@@ -277,7 +277,8 @@ func addHeader(h nats.Header, name, value string) error {
 // nats:"name", as for a [Publishable] event. With Config.Outbox, Publish in
 // a database transaction writes the message to the outbox for background
 // delivery after commit. When the application runs its tests, Publish checks
-// the subject and encodes v, but sends nothing. Use natstest to send it.
+// the subject and encodes v, but sends nothing, unless the test uses natstest,
+// which is recommended, or Config.PublishInTests is set.
 func Publish(ctx context.Context, subject string, v any, opts ...PublishOption) error {
 	return laravel.ServicesOf[*conn](ctx).publish(ctx, subject, v, false, opts...)
 }
@@ -292,7 +293,7 @@ func Publish(ctx context.Context, subject string, v any, opts ...PublishOption) 
 // message to the outbox for background delivery after commit. Only
 // [WithExpectStream] can be checked through the outbox. Sequence and
 // last message ID checks require a direct publish and return [ErrConflict]
-// on a mismatch. In tests, PublishDurable sends nothing, as [Publish] does.
+// on a mismatch. In tests, PublishDurable sends only when [Publish] does.
 func PublishDurable(ctx context.Context, subject string, v any, opts ...PublishOption) error {
 	return laravel.ServicesOf[*conn](ctx).publish(ctx, subject, v, true, opts...)
 }

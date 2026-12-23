@@ -592,7 +592,7 @@ if err != nil {
 fmt.Println(reply.Value, reply.Header.Get("X-Carrier"))
 ```
 
-`Request` waits until `ctx` ends, or 5 seconds when `ctx` has no deadline. When nothing listens on the subject, it fails at once with an error that wraps `nats.ErrNoResponders`. A reply with `Nats-Service-Error` or `Nats-Service-Error-Code` returns a `*laravelnats.ServiceError` with the available code and description. In tests, `Request` returns an error unless the test uses [`natstest`](testing.md).
+`Request` waits until `ctx` ends, or 5 seconds when `ctx` has no deadline. When nothing listens on the subject, it fails at once with an error that wraps `nats.ErrNoResponders`. A reply with `Nats-Service-Error` or `Nats-Service-Error-Code` returns a `*laravelnats.ServiceError` with the available code and description. In tests, `Request` returns an error unless the test uses [`natstest`](testing.md), which is recommended, or sets `cfg.PublishInTests`.
 
 To answer requests, add a `Reply` to the subscriptions:
 

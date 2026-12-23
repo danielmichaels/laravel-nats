@@ -104,7 +104,8 @@ type Response[T any] struct {
 // fails at once with an error that wraps nats.ErrNoResponders. When the
 // service answers with an error, Request returns a [*ServiceError]. When
 // the application runs its tests, Request returns an error, unless the test
-// uses natstest. Laravel tracing records a nats.request span.
+// uses natstest, which is recommended, or Config.PublishInTests is set.
+// Laravel tracing records a nats.request span.
 // Config.PropagateTraces also sends its W3C traceparent header.
 func Request[T any](ctx context.Context, subject string, req any, opts ...RequestOption) (Response[T], error) {
 	var resp Response[T]
@@ -251,8 +252,8 @@ func Sentinel(match func(*nats.Msg) bool) RequestOption {
 }
 
 // RequestMany sends one request, in JSON or as a [Raw], and returns a
-// single-use iterator over replies in arrival order. Like [Request], it needs
-// natstest in tests. A service or decoding error affects only that reply. Cancellation
+// single-use iterator over replies in arrival order. In tests, it sends only
+// when [Request] does. A service or decoding error affects only that reply. Cancellation
 // and transport errors (including nats.ErrNoResponders) yield a final error.
 // [MaxReplies], [Stall] and [Sentinel] end iteration without an error. The
 // deadline (5 seconds by default) ends iteration normally unless waiting for
