@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -81,11 +80,7 @@ func (b *bucket) ready(ctx context.Context) (jetstream.JetStream, jetstream.Stre
 		return b.js, b.stream, nil
 	}
 
-	nc, err := b.conn.get()
-	if err != nil {
-		return nil, nil, err
-	}
-	js, err := b.conn.jetStream(nc)
+	js, err := b.conn.jetStream()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -214,42 +209,15 @@ func (b *bucket) purge(ctx context.Context, subject string) error {
 	return b.gone(stream.Purge(ctx, jetstream.WithPurgeSubject(subject)))
 }
 
-// Stream.Purge discards the count. With history one, a nonzero count means
-// this call removed the revision it read. The sequence bound is exclusive.
+// purgeRevision removes the message of a key with sequence seq, and reports
+// whether it was still there. The sequence bound of a purge is exclusive.
 func (b *bucket) purgeRevision(ctx context.Context, subject string, seq uint64) (bool, error) {
-	js, _, err := b.ready(ctx)
-	if err != nil {
+	if _, _, err := b.ready(ctx); err != nil {
 		return false, err
 	}
-	if _, ok := ctx.Deadline(); !ok {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, js.Options().DefaultTimeout)
-		defer cancel()
-	}
-	data, err := json.Marshal(jetstream.StreamPurgeRequest{Subject: subject, Sequence: seq + 1})
-	if err != nil {
-		return false, err
-	}
-	msg, err := js.Conn().RequestWithContext(ctx, b.conn.api("STREAM.PURGE."+b.cfg.Name), data)
-	if err != nil {
-		return false, b.gone(err)
-	}
-	var res struct {
-		Error   *jetstream.APIError `json:"error"`
-		Success bool                `json:"success"`
-		Purged  uint64              `json:"purged"`
-	}
-	if err := json.Unmarshal(msg.Data, &res); err != nil {
-		return false, err
-	}
-	if res.Error != nil {
-		return false, b.gone(res.Error)
-	}
-	if !res.Success {
-		return false, fmt.Errorf("laravelnats: purge failed on stream %s", b.cfg.Name)
-	}
+	purged, err := b.conn.purge(ctx, b.cfg.Name, jetstream.StreamPurgeRequest{Subject: subject, Sequence: seq + 1})
 
-	return res.Purged > 0, nil
+	return purged > 0, b.gone(err)
 }
 
 // conflicts reports whether err is a write that another write came before.

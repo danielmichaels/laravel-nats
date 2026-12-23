@@ -104,14 +104,11 @@ func (d *driver) ready(ctx context.Context) (*backend, error) {
 		return d.backend, nil
 	}
 
-	nc, err := d.conn.get()
+	js, err := d.conn.jetStream()
 	if err != nil {
 		return nil, err
 	}
-	js, err := d.conn.jetStream(nc)
-	if err != nil {
-		return nil, err
-	}
+	nc := js.Conn()
 	stream, err := provision(ctx, js, d.stream, true)
 	if err != nil {
 		return nil, fmt.Errorf("laravelnats: set up the stream %s: %w", d.stream.Name, err)
@@ -550,15 +547,16 @@ func (d *driver) Clear(ctx context.Context, name string) (_ int64, err error) {
 		return 0, err
 	}
 	defer func() { d.check(b, err) }()
-	delayed, err := d.purge(ctx, b.nc, d.stream.Name, d.delayed(name)+".*")
+	delayed, err := d.conn.purge(ctx, d.stream.Name, jetstream.StreamPurgeRequest{Subject: d.delayed(name) + ".*"})
 	if err != nil {
 		return 0, err
 	}
-	jobs, err := d.purge(ctx, b.nc, d.stream.Name, d.jobs(name))
+	jobs, err := d.conn.purge(ctx, d.stream.Name, jetstream.StreamPurgeRequest{Subject: d.jobs(name)})
 	if err != nil {
 		return 0, err
 	}
-	if _, err := d.purge(ctx, b.nc, "KV_"+d.leases.Bucket, "$KV."+d.leases.Bucket+"."+escapeDotted(name)+".*"); err != nil {
+	leases := jetstream.StreamPurgeRequest{Subject: "$KV." + d.leases.Bucket + "." + escapeDotted(name) + ".*"}
+	if _, err := d.conn.purge(ctx, "KV_"+d.leases.Bucket, leases); err != nil {
 		return 0, err
 	}
 
@@ -625,33 +623,6 @@ const delayedSuffix = "=delayed"
 
 func token(name string) string {
 	return hashLong(name, escapeBytes(name, ""), server.JSMaxNameLen-len(delayedSuffix))
-}
-
-// purge deletes the messages of stream on subject and returns how many it
-// deleted.
-func (d *driver) purge(ctx context.Context, nc *nats.Conn, stream, subject string) (int64, error) {
-	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
-	defer cancel()
-	req, err := json.Marshal(map[string]string{"filter": subject})
-	if err != nil {
-		return 0, err
-	}
-	msg, err := nc.RequestWithContext(ctx, d.conn.api("STREAM.PURGE."+stream), req)
-	if err != nil {
-		return 0, fmt.Errorf("laravelnats: purge %s: %w", subject, err)
-	}
-	var res struct {
-		Purged int64               `json:"purged"`
-		Error  *jetstream.APIError `json:"error"`
-	}
-	if err := json.Unmarshal(msg.Data, &res); err != nil {
-		return 0, err
-	}
-	if res.Error != nil {
-		return 0, fmt.Errorf("laravelnats: purge %s: %w", subject, res.Error)
-	}
-
-	return res.Purged, nil
 }
 
 type state byte

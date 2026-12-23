@@ -306,7 +306,7 @@ func (c *conn) send(ctx context.Context, msg *nats.Msg, durable bool) error {
 		return err
 	}
 	if durable {
-		err = c.publishDurable(ctx, nc, msg)
+		err = c.publishDurable(ctx, msg)
 	} else {
 		err = nc.PublishMsg(msg)
 	}
@@ -326,15 +326,15 @@ func (c *conn) send(ctx context.Context, msg *nats.Msg, durable bool) error {
 // another stream stores the subject. When no stream answers, such
 // as after someone deleted the events stream, it creates the stream again
 // and publishes msg once more.
-func (c *conn) publishDurable(ctx context.Context, nc *nats.Conn, msg *nats.Msg) error {
-	js, err := c.jetStream(nc)
+func (c *conn) publishDurable(ctx context.Context, msg *nats.Msg) error {
+	js, err := c.jetStream()
 	if err != nil {
 		return err
 	}
 	events := c.storesEvents(msg.Subject)
 	var opts []jetstream.PublishOpt
 	if events {
-		if err := c.eventStream(ctx, nc); err != nil {
+		if err := c.eventStream(ctx); err != nil {
 			return err
 		}
 		opts = append(opts, jetstream.WithExpectStream(c.events.Name))
@@ -344,7 +344,7 @@ func (c *conn) publishDurable(ctx context.Context, nc *nats.Conn, msg *nats.Msg)
 		c.eventsMu.Lock()
 		c.eventsReady = false
 		c.eventsMu.Unlock()
-		if err := c.eventStream(ctx, nc); err != nil {
+		if err := c.eventStream(ctx); err != nil {
 			return err
 		}
 		_, err = js.PublishMsg(ctx, msg, opts...)

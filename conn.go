@@ -3,6 +3,7 @@ package laravelnats
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"sync"
@@ -74,8 +75,13 @@ func (c *conn) get() (*nats.Conn, error) {
 	return c.nc, nil
 }
 
-// jetStream returns the JetStream API that the settings select.
-func (c *conn) jetStream(nc *nats.Conn) (jetstream.JetStream, error) {
+// jetStream connects if needed and returns the JetStream API that the
+// settings select.
+func (c *conn) jetStream() (jetstream.JetStream, error) {
+	nc, err := c.get()
+	if err != nil {
+		return nil, err
+	}
 	if c.oneReplica {
 		js, err := jetstream.New(nc)
 		return oneReplica{js}, err
@@ -92,6 +98,37 @@ func (c *conn) api(endpoint string) string {
 	return cmp.Or(c.apiPrefix, "$JS.API") + "." + endpoint
 }
 
+// purge returns how many messages it removed, which jetstream.Stream.Purge
+// doesn't.
+func (c *conn) purge(ctx context.Context, stream string, req jetstream.StreamPurgeRequest) (int64, error) {
+	nc, err := c.get()
+	if err != nil {
+		return 0, err
+	}
+	data, err := json.Marshal(req)
+	if err != nil {
+		return 0, err
+	}
+	ctx, cancel := requestContext(ctx)
+	defer cancel()
+	msg, err := nc.RequestWithContext(ctx, c.api("STREAM.PURGE."+stream), data)
+	if err != nil {
+		return 0, fmt.Errorf("laravelnats: purge %s: %w", req.Subject, err)
+	}
+	var res struct {
+		Purged int64               `json:"purged"`
+		Error  *jetstream.APIError `json:"error"`
+	}
+	if err := json.Unmarshal(msg.Data, &res); err != nil {
+		return 0, err
+	}
+	if res.Error != nil {
+		return 0, fmt.Errorf("laravelnats: purge %s: %w", req.Subject, res.Error)
+	}
+
+	return res.Purged, nil
+}
+
 // kvSubject returns the subject that writes a key. Leaf nodes and other
 // accounts don't pass $KV, so the write goes through the API prefix, as
 // jetstream.KeyValue sends it.
@@ -106,7 +143,7 @@ func (c *conn) kvSubject(subject string) string {
 // eventStream creates or updates the events stream, when the application
 // lists subjects for it. It does nothing after it succeeds, until
 // publishDurable finds the stream gone.
-func (c *conn) eventStream(ctx context.Context, nc *nats.Conn) error {
+func (c *conn) eventStream(ctx context.Context) error {
 	if len(c.events.Subjects) == 0 {
 		return nil
 	}
@@ -115,7 +152,7 @@ func (c *conn) eventStream(ctx context.Context, nc *nats.Conn) error {
 	if c.eventsReady {
 		return nil
 	}
-	js, err := c.jetStream(nc)
+	js, err := c.jetStream()
 	if err != nil {
 		return err
 	}
@@ -172,11 +209,5 @@ func Connection(ctx context.Context) (*nats.Conn, error) {
 // CleanupPublisher when you finish, or its subscription for acknowledgements
 // stays on the shared connection.
 func JetStream(ctx context.Context) (jetstream.JetStream, error) {
-	c := laravel.ServicesOf[*conn](ctx)
-	nc, err := c.get()
-	if err != nil {
-		return nil, err
-	}
-
-	return c.jetStream(nc)
+	return laravel.ServicesOf[*conn](ctx).jetStream()
 }
