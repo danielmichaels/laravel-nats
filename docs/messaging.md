@@ -126,12 +126,17 @@ Check `nats consumer info <stream> <name>` before deploying. The old prefix repl
 
 **A message that fails its last try stays in the stream.** v0.8.0 terminated it. If you collect dead letters, read the `MAX_DELIVERIES` advisory as well as `MSG_TERMINATED`.
 
-**The events stream has no age limit, and deduplicates for 2 minutes.** v0.8.0 deleted events after 7 days and dropped repeated message IDs for 5 minutes. An existing stream loses the old values when v0.9.0 first sets it up. To keep them, set both:
+**The events stream has no age limit, and deduplicates for 2 minutes.** v0.8.0 deleted events after 7 days and dropped repeated message IDs for 5 minutes. An existing stream loses the old values when v0.9.0 first sets it up. To keep them, set `EventsMaxAge`, and add `s.Duplicates` to the `ConfigureEvents` callback that sets your subjects. A second callback replaces the first:
 
 ```go
 cfg.EventsMaxAge = 7 * 24 * time.Hour
-cfg.ConfigureEvents = func(s *jetstream.StreamConfig) { s.Duplicates = 5 * time.Minute }
+cfg.ConfigureEvents = func(s *jetstream.StreamConfig) {
+	s.Subjects = []string{"payments.>"} // your existing settings
+	s.Duplicates = 5 * time.Minute
+}
 ```
+
+**If the events stream has `Sources`, set `s.Duplicates`.** NATS gives such a stream no default window, so without it the stream stores every repeated message ID.
 
 During a rolling upgrade, a v0.8.0 process that sets up the stream restores its 7-day limit and deletes older events.
 
@@ -440,7 +445,7 @@ laravelnats.Subscribe("payments.received", NotifyPayment).
 	Configure(func(c *jetstream.ConsumerConfig) { c.DeliverPolicy = jetstream.DeliverNewPolicy }),
 ```
 
-To start with the messages stored at or after a time, set `DeliverByStartTimePolicy` and `OptStartTime`. A work queue stream accepts only the default. The start applies when the consumer is created, and a consumer that exists keeps its place. If someone deletes a shared consumer while listeners run, a listener creates it again from the same start, so handlers can see old messages again. To replay on purpose, give the subscription a new name:
+To start with the messages stored at or after a time, set `DeliverByStartTimePolicy` and `OptStartTime`. A work queue stream accepts only the default. The start applies when the consumer is created, and a consumer that exists keeps its place. If someone deletes a shared consumer while listeners run, a listener creates it again from the same start, so handlers can see old messages again. With `DeliverNewPolicy`, it skips the messages stored before it creates the consumer again. To replay on purpose, give the subscription a new name:
 
 ```go
 laravelnats.Event[events.PaymentReceived]("payments.received").Durable("payments-backfill"),
@@ -486,7 +491,7 @@ You can also set `s.MaxAge`, `s.MaxBytes` or `s.MaxMsgs` in `ConfigureEvents`.
 
 To read a stream that someone else owns, leave its subjects out of the managed stream. `Durable` finds it by subject, or by name with `Stream`. With no managed subjects, the package creates no events stream. The app refuses to start `nats:listen` when no stream stores a durable subscription's subject.
 
-- **`MessageID` deduplicates only within the stream's duplicate window.** The server default is 2 minutes, or the stream's age limit when that is shorter. A repeat after the window is stored again. Set `s.Duplicates` in `ConfigureEvents` for a longer window.
+- **`MessageID` deduplicates only within the stream's duplicate window.** The server default is 2 minutes, or the stream's age limit when that is shorter. A stream with `Sources` has no default window and stores every repeat. A repeat after the window is stored again. Set `s.Duplicates` in `ConfigureEvents` for a longer window.
 - **A stream keeps messages only up to its limits.** A consumer that is down longer than the retention period misses older messages. At a size limit, the default discard policy deletes the oldest messages.
 
 [examples/events](../examples/events) runs a durable subscription, and [examples/stream](../examples/stream) demonstrates `Durable("name").Fanout()`, start positions and event retention.

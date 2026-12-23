@@ -963,6 +963,7 @@ func TestInvalidNamesAndConsumerSettingsAreRefused(t *testing.T) {
 	h := func(context.Context, order) error { return nil }
 	for _, sub := range []Subscription{
 		nil,
+		(*LiveSubscription)(nil),
 		Subscribe("a", h).Queue(""),
 		Subscribe("a", h).Durable(""),
 		Subscribe("a", h).Durable("a").Configure(func(c *jetstream.ConsumerConfig) { c.DeliverSubject = "out" }),
@@ -977,6 +978,32 @@ func TestInvalidNamesAndConsumerSettingsAreRefused(t *testing.T) {
 		if _, err := newListen(nil, []Subscription{sub}, nil); err == nil {
 			t.Errorf("%+v is allowed, want an error", sub)
 		}
+	}
+}
+
+func TestEveryKindOfSubscriptionKeepsItsSettings(t *testing.T) {
+	h := func(context.Context, order) error { return nil }
+	reply := func(context.Context, order) (order, error) { return order{}, nil }
+	for name, sub := range map[string]Subscription{
+		"live":    Subscribe("a", h).Strict().Concurrency(3),
+		"queue":   Subscribe("a", h).Queue("q").Strict().Concurrency(3),
+		"durable": Subscribe("a", h).Durable("a").Strict().Concurrency(3),
+		"bound":   Subscribe("a", h).Bind("PAY", "a").Strict().Concurrency(3),
+		"reply":   Reply("a", reply).Strict().Concurrency(3),
+	} {
+		l, err := newListen(nil, []Subscription{sub}, nil)
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		if got := l.subscriptions[0]; !got.strict || got.concurrency != 3 {
+			t.Errorf("%s has strict %v and concurrency %d, want true and 3", name, got.strict, got.concurrency)
+		}
+	}
+
+	unlimited := Subscribe("a", h).Durable("a").Configure(func(c *jetstream.ConsumerConfig) { c.MaxDeliver = -1 })
+	if _, err := newListen(nil, []Subscription{unlimited}, nil); err != nil {
+		t.Errorf("unlimited retries are refused: %v", err)
 	}
 }
 

@@ -3,6 +3,7 @@ package laravelnats
 import (
 	"cmp"
 	"errors"
+	"reflect"
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
@@ -15,16 +16,18 @@ import (
 //
 // Each kind has its own type, with only the methods that apply to it:
 // [LiveSubscription], [QueueSubscription], [DurableSubscription],
-// [BoundSubscription] and [ReplySubscription]. Only this package can
-// implement Subscription.
+// [BoundSubscription] and [ReplySubscription].
 type Subscription interface{ spec() subscription }
 
 func specs(subs []Subscription) []subscription {
 	all := make([]subscription, len(subs))
 	for i, s := range subs {
-		if s != nil {
-			all[i] = s.spec()
+		// A nil *LiveSubscription is a Subscription too, and calling spec on it
+		// would panic. Its zero value gives an error that names the entry.
+		if v := reflect.ValueOf(s); !v.IsValid() || v.Kind() == reflect.Pointer && v.IsNil() {
+			continue
 		}
+		all[i] = s.spec()
 	}
 
 	return all
@@ -174,7 +177,9 @@ func (d DurableSubscription) Fanout() DurableSubscription {
 // 3 ns. Otherwise the application refuses to start.
 //
 // DeliverPolicy applies when the consumer is created. A consumer that exists
-// keeps its position. The package sets where a fanout consumer that it
+// keeps its position. If someone deletes a shared consumer, the listener
+// creates it again with the same policy, so DeliverNewPolicy skips the
+// messages stored before then. The package sets where a fanout consumer that it
 // creates again starts, and gives a fanout consumer one replica.
 func (d DurableSubscription) Configure(configure func(*jetstream.ConsumerConfig)) DurableSubscription {
 	d.s.configure = configure
