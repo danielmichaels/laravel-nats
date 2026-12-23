@@ -1,6 +1,7 @@
 package laravelnats
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -490,6 +491,8 @@ func (l *listenCommand) Run(ctx context.Context, c *console.Console) error {
 	if err := l.conn.eventStream(ctx, nc); err != nil {
 		return err
 	}
+	closed := nc.StatusChanged(nats.CLOSED)
+	defer nc.RemoveStatusListener(closed)
 	failed := make(chan error, 1)
 	prepared, err := l.conn.prepareReaders(ctx, nc, subscriptions, failed)
 	if err != nil {
@@ -621,6 +624,11 @@ func (l *listenCommand) Run(ctx context.Context, c *console.Console) error {
 	select {
 	case <-ctx.Done():
 		return nil
+	case <-closed:
+		if ctx.Err() != nil {
+			return nil
+		}
+		return fmt.Errorf("laravelnats: the NATS connection closed, so nats:listen gets no more messages: %w", cmp.Or(nc.LastError(), nats.ErrConnectionClosed))
 	case err := <-failed:
 		return err
 	}

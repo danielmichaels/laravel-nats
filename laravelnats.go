@@ -415,7 +415,7 @@ func (cfg Config) options() ([]nats.Option, error) {
 		}
 	}
 
-	options := []nats.Option{nats.Name("laravel"), nats.ErrorHandler(warn)}
+	options := []nats.Option{nats.Name("laravel"), nats.ErrorHandler(warn), nats.DisconnectErrHandler(disconnected), nats.ReconnectHandler(reconnected)}
 	if cfg.InboxPrefix != "" {
 		if err := checkSubject(cfg.InboxPrefix); err != nil {
 			return nil, fmt.Errorf("laravelnats: NATS_INBOX_PREFIX: %w", err)
@@ -452,6 +452,18 @@ func (cfg Config) options() ([]nats.Option, error) {
 	}
 
 	return append(options, cfg.NATSOptions...), nil
+}
+
+// disconnected logs a lost connection. The error is nil when the application
+// closes the connection itself.
+func disconnected(_ *nats.Conn, err error) {
+	if err != nil {
+		slog.Warn("the NATS connection was lost, and the client is reconnecting", "error", err)
+	}
+}
+
+func reconnected(nc *nats.Conn) {
+	slog.Info("the NATS connection is back", "server", nc.ConnectedUrlRedacted())
 }
 
 // warn logs an error that the connection reports outside a call, such as

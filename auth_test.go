@@ -10,6 +10,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"os"
@@ -21,12 +22,14 @@ import (
 
 	"github.com/nats-io/jwt/v2"
 	"github.com/nats-io/nats-server/v2/server"
+	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/nats-io/nkeys"
 
 	laravel "go.laravel.com"
 	"go.laravel.com/cache"
 	"go.laravel.com/config"
+	"go.laravel.com/console"
 	"go.laravel.com/feature"
 	"go.laravel.com/laraveltest"
 	"go.laravel.com/queue"
@@ -251,6 +254,71 @@ func TestAnAccountThatRequiresMaxBytesTakesTheConfiguredLimits(t *testing.T) {
 		if got := stream.CachedInfo().Config.MaxBytes; got != want {
 			t.Errorf("%s has max bytes %d, want %d", name, got, want)
 		}
+	}
+}
+
+// While credentials rotate, a server can reject them more than once.
+func TestTheListenerRecoversAfterTheServerRejectsItsCredentials(t *testing.T) {
+	port := freePort(t)
+	start := func(password string) *server.Server {
+		return runServer(t, func(o *server.Options) { o.Port, o.Username, o.Password = port, "app", password })
+	}
+	s := start("right")
+	var rejected atomic.Int64
+	client := newApp(t, map[string]string{"NATS_URL": s.Addr().String(), "NATS_USER": "app", "NATS_PASSWORD": "right"}, func(cfg *Config) {
+		cfg.NATSOptions = append(cfg.NATSOptions, nats.ReconnectWait(20*time.Millisecond), nats.ReconnectErrHandler(func(_ *nats.Conn, err error) {
+			if errors.Is(err, nats.ErrAuthorization) {
+				rejected.Add(1)
+			}
+		}))
+	})
+	var got atomic.Int64
+	listen(t, s, client, Subscribe("prices.changed", func(context.Context, order) error { got.Add(1); return nil }))
+	s.Shutdown()
+	s.WaitForShutdown()
+
+	s = start("rotated")
+	waitFor(t, func() bool { return rejected.Load() >= 3 })
+	s.Shutdown()
+	s.WaitForShutdown()
+
+	start("right")
+	nc, err := Connection(client.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool {
+		return nc.Publish("prices.changed", []byte(`{"n":1}`)) == nil && got.Load() > 0
+	})
+}
+
+func TestTheListenerFailsWhenItsConnectionCloses(t *testing.T) {
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, eventSubjects("prices.>"))
+	handle := func(context.Context, order) error { return nil }
+	l, err := newListen(laravel.ServicesOf[*conn](client.Context()), []Subscription{
+		Subscribe("prices.changed", handle), Subscribe("prices.changed", handle).Durable("prices"),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nc, err := Connection(client.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(client.Context(), 5*time.Second)
+	defer cancel()
+	ready := &readyWriter{ready: make(chan struct{})}
+	done := make(chan error, 1)
+	go func() { done <- l.Run(ctx, console.New(nil, io.Discard, ready)) }()
+	select {
+	case <-ready.ready:
+	case err := <-done:
+		t.Fatalf("nats:listen stopped before it listened: %v", err)
+	}
+	nc.Close()
+	if err := <-done; !errors.Is(err, nats.ErrConnectionClosed) {
+		t.Errorf("nats:listen returned %v after its connection closed, want an error", err)
 	}
 }
 

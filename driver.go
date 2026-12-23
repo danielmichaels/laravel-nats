@@ -111,16 +111,18 @@ func New(nc *nats.Conn, options Options) *Driver {
 
 // Connect returns a [*Driver] that connects to the NATS servers at url on
 // first use, and retries the connection on each later use until it
-// succeeds. Once connected, it reconnects without limit, unless
-// natsOptions set nats.MaxReconnects.
+// succeeds. Once connected, it reconnects without limit, even after the
+// server rejects its credentials, unless natsOptions set nats.MaxReconnects.
 func Connect(url string, options Options, natsOptions ...nats.Option) *Driver {
 	return newDriver(dial(url, natsOptions...), options)
 }
 
 // dial returns a conn that connects to the NATS servers at url and
-// reconnects without limit, unless natsOptions set nats.MaxReconnects.
+// reconnects without limit, unless natsOptions set nats.MaxReconnects. By
+// default the client closes the connection for good when a server rejects its
+// credentials twice, as it can while credentials rotate.
 func dial(url string, natsOptions ...nats.Option) *conn {
-	natsOptions = append([]nats.Option{nats.MaxReconnects(-1)}, natsOptions...)
+	natsOptions = append([]nats.Option{nats.MaxReconnects(-1), nats.IgnoreAuthErrorAbort()}, natsOptions...)
 
 	return &conn{connect: func() (*nats.Conn, error) { return nats.Connect(url, natsOptions...) }, options: natsOptions, owns: true}
 }
