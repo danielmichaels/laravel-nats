@@ -53,9 +53,6 @@ type driver struct {
 	blockFor time.Duration
 	lease    time.Duration
 	conn     *conn
-	// embedded reports whether the server runs in the application's
-	// processes, for the log line that describes the connection.
-	embedded bool
 	// production reports whether the application runs in production, where
 	// an embedded server gets a warning.
 	production bool
@@ -140,12 +137,12 @@ func (d *driver) ready(ctx context.Context) (*backend, error) {
 	}
 	d.backend = &backend{nc: nc, js: js, stream: stream, leases: leases, lease: d.lease}
 	server := "embedded"
-	if !d.embedded {
+	if d.conn.shared == nil {
 		server = nc.ConnectedUrlRedacted()
 	}
 	slog.InfoContext(ctx, "the nats queue connection is ready",
 		"server", server, "stream", d.stream.Name, "replicas", stream.CachedInfo().Config.Replicas)
-	if d.embedded && d.production {
+	if d.conn.shared != nil && d.production {
 		slog.WarnContext(ctx, "embedded NATS in production: jobs stay on this host")
 	}
 

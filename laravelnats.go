@@ -245,7 +245,6 @@ func (p *natsPackage) Register(app *laravel.Registrar) error {
 	c.propagateTraces = cfg.PropagateTraces
 	c.events = cfg.EventsStream
 	d := newDriver(c, cfg)
-	d.embedded = shared
 	d.production = app.Config().App.Env == config.Production
 	app.QueueConnection("nats", queue.Connection{Driver: d, Queue: cfg.Queue})
 	// Laravel closes only the drivers of queue connections, each once, and an
