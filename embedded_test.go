@@ -90,7 +90,7 @@ func TestAnotherProcessTakesTheEmbeddedServerOver(t *testing.T) {
 	}
 	t.Cleanup(func() { owner.server.Shutdown() })
 
-	d := newDriver(dial(owner.url(), nats.SetCustomDialer(&embedded{dir: dir, port: port}), nats.ReconnectWait(100*time.Millisecond)), QueueOptions{}, 0)
+	d := newDriver(dial(owner.url(), nats.SetCustomDialer(&embedded{dir: dir, port: port}), nats.ReconnectWait(100*time.Millisecond)), testConfig(t))
 	push(t, d, "q", "kept", 0)
 	owner.server.Shutdown()
 	owner.server.WaitForShutdown()

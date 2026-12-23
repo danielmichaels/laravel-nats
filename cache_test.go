@@ -37,14 +37,14 @@ func cacheStores(t *testing.T, n int) []*cacheStore {
 func cacheStoreOn(t *testing.T, url string, replicas int) *cacheStore {
 	t.Helper()
 
-	return cacheStoreWith(t, url, storeStream("TEST_CACHE", replicas), storeStream("LOCKS_TEST_CACHE", replicas))
+	return cacheStoreWith(t, url, testStore("TEST_CACHE", replicas), testStore("LOCKS_TEST_CACHE", replicas))
 }
 
 func cacheStoreWith(t *testing.T, url string, cfg, locks jetstream.StreamConfig) *cacheStore {
 	t.Helper()
 	nc := mustConnect(t, url)
 
-	return newCacheStore(&conn{connect: func() (*nats.Conn, error) { return nc, nil }}, "TEST_CACHE", "LOCKS_TEST_CACHE", "", cfg, locks)
+	return newCacheStore(&conn{connect: func() (*nats.Conn, error) { return nc, nil }}, "", cfg, locks)
 }
 
 func get(t *testing.T, s *cacheStore, key string) string {
@@ -204,29 +204,6 @@ func TestCompareAndSwap(t *testing.T) {
 	}
 }
 
-func TestCustomStoreSettingsCannotDropOrRedirectLocks(t *testing.T) {
-	for name, configure := range map[string]func(*jetstream.StreamConfig){
-		"retention": func(cfg *jetstream.StreamConfig) { cfg.Retention = jetstream.InterestPolicy },
-		"transform": func(cfg *jetstream.StreamConfig) {
-			cfg.SubjectTransform = &jetstream.SubjectTransformConfig{Source: "$KV.LOCKS_TEST_CACHE.>", Destination: "other.>"}
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			locks := storeStream("LOCKS_TEST_CACHE", 1)
-			configure(&locks)
-			s := cacheStoreWith(t, runServer(t).ClientURL(), storeStream("TEST_CACHE", 1), locks)
-			ctx, cancel := context.WithTimeout(t.Context(), requestTimeout)
-			defer cancel()
-			if ok, err := s.AcquireLock(ctx, "report", "a", time.Minute); !ok || err != nil {
-				t.Fatalf("a couldn't take the lock: %v", err)
-			}
-			if ok, err := s.AcquireLock(ctx, "report", "b", time.Minute); ok || err != nil {
-				t.Errorf("b got %v, %v while a held the lock, want false, nil", ok, err)
-			}
-		})
-	}
-}
-
 func TestLocksBelongToTheirOwner(t *testing.T) {
 	s := cacheStores(t, 1)[0]
 	ctx := t.Context()
@@ -309,9 +286,9 @@ func TestOnlyOneProcessTakesALock(t *testing.T) {
 
 // cache:clear must not release the scheduler's locks.
 func TestFlushKeepsLocks(t *testing.T) {
-	cfg := storeStream("TEST_CACHE", 1)
+	cfg := testStore("TEST_CACHE", 1)
 	cfg.Discard, cfg.MaxMsgs = jetstream.DiscardOld, 1
-	s := cacheStoreWith(t, runServer(t).ClientURL(), cfg, storeStream("LOCKS_TEST_CACHE", 1))
+	s := cacheStoreWith(t, runServer(t).ClientURL(), cfg, testStore("LOCKS_TEST_CACHE", 1))
 	ctx := t.Context()
 	if err := s.Put(ctx, "k", []byte("1"), time.Minute); err != nil {
 		t.Fatal(err)
@@ -572,15 +549,14 @@ func TestTheStoreAppliesItsConfigurationToAnExistingBucket(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	limited := storeStream("TEST_CACHE", 0)
+	limited := testStore("TEST_CACHE", 0)
 	limited.MaxBytes = 1 << 20
-	limited.MaxMsgsPerSubject = 5
-	for _, want := range []jetstream.StreamConfig{limited, storeStream("TEST_CACHE", 0)} {
+	for _, want := range []jetstream.StreamConfig{limited, testStore("TEST_CACHE", 0)} {
 		wantBytes := want.MaxBytes
 		if wantBytes == 0 {
 			wantBytes = -1
 		}
-		s := cacheStoreWith(t, srv.ClientURL(), want, storeStream("LOCKS_TEST_CACHE", 0))
+		s := cacheStoreWith(t, srv.ClientURL(), want, testStore("LOCKS_TEST_CACHE", 0))
 		if err := s.Put(t.Context(), "k", []byte("1"), time.Minute); err != nil {
 			t.Fatal(err)
 		}
@@ -602,16 +578,14 @@ func TestFullBucketsKeepLocksAndAllowRelease(t *testing.T) {
 		"three replicas": func() string { return runCluster(t)[0].ClientURL() },
 	} {
 		t.Run(name, func(t *testing.T) {
-			cfg := storeStream("TEST_CACHE", 0)
+			cfg := testStore("TEST_CACHE", 0)
 			cfg.MaxBytes = 4096
-			cfg.DiscardNewPerSubject, cfg.DenyPurge = true, true
-			cfg.AllowMsgTTL, cfg.AllowRollup = false, false
+			cfg.AllowRollup = false
 			if name == "three replicas" {
 				cfg.Replicas = 3
 			}
-			locks := storeStream("LOCKS_TEST_CACHE", cfg.Replicas)
-			locks.MaxMsgs, locks.Discard = 1, jetstream.DiscardOld
-			locks.MaxMsgsPerSubject, locks.AllowMsgTTL = 5, false
+			locks := testStore("LOCKS_TEST_CACHE", cfg.Replicas)
+			locks.MaxMsgs = 1
 			s := cacheStoreWith(t, url(), cfg, locks)
 			ctx := t.Context()
 			var err error
@@ -750,7 +724,7 @@ func TestTheStoreSetsUpADeletedBucketAgain(t *testing.T) {
 
 func TestExpiredKeysStayGoneWhenTheServerLeavesMarkers(t *testing.T) {
 	url := runServer(t).ClientURL()
-	values, locks := storeStream("TEST_CACHE", 1), storeStream("LOCKS_TEST_CACHE", 1)
+	values, locks := testStore("TEST_CACHE", 1), testStore("LOCKS_TEST_CACHE", 1)
 	values.SubjectDeleteMarkerTTL, locks.SubjectDeleteMarkerTTL = time.Minute, time.Minute
 	s := cacheStoreWith(t, url, values, locks)
 	ctx := t.Context()

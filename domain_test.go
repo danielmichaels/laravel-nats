@@ -70,7 +70,7 @@ func TestEveryFeatureUsesTheJetStreamDomain(t *testing.T) {
 			check("read the events stream", err)
 
 			c := laravel.ServicesOf[*conn](ctx)
-			store := newCacheStore(c, "LARAVEL_CACHE", "LARAVEL_LOCKS", "", storeStream("LARAVEL_CACHE", 0), storeStream("LARAVEL_LOCKS", 0))
+			store := newCacheStore(c, "", testStore("LARAVEL_CACHE", 0), testStore("LARAVEL_LOCKS", 0))
 			check("cache put", store.Put(ctx, name, []byte("1"), time.Minute))
 			if v, err := store.Get(ctx, name); string(v) != "1" || err != nil {
 				t.Errorf("the cache returned %q, %v", v, err)
@@ -82,7 +82,7 @@ func TestEveryFeatureUsesTheJetStreamDomain(t *testing.T) {
 				t.Errorf("released the lock: %v, %v", ok, err)
 			}
 			check("cache flush", store.Flush(ctx))
-			features := newFeatureStore(c, "LARAVEL_FEATURES", storeStream("LARAVEL_FEATURES", 0))
+			features := newFeatureStore(c, testStore("LARAVEL_FEATURES", 0))
 			check("feature", features.Set(ctx, name, "user", []byte("true")))
 			if names, err := features.Names(ctx); !slices.Contains(names, name) || err != nil {
 				t.Errorf("the features are %q, %v", names, err)

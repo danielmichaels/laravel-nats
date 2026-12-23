@@ -24,8 +24,8 @@ type featureStore struct {
 
 var _ feature.Store = (*featureStore)(nil)
 
-func newFeatureStore(c *conn, name string, cfg jetstream.StreamConfig) *featureStore {
-	return &featureStore{newBucket(c, "feature", name, cfg)}
+func newFeatureStore(c *conn, cfg jetstream.StreamConfig) *featureStore {
+	return &featureStore{newBucket(c, "feature", cfg)}
 }
 
 func featureToken(name string) (string, error) {

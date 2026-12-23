@@ -1643,9 +1643,7 @@ func TestBindReadsAnyConsumerThatTheSubscriptionCovers(t *testing.T) {
 func TestADurableFanoutRefusesAWorkQueue(t *testing.T) {
 	s := runServer(t)
 	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, func(cfg *Config) {
-		cfg.ConfigureEvents = func(c *jetstream.StreamConfig) {
-			c.Subjects, c.Retention = []string{"images.>"}, jetstream.WorkQueuePolicy
-		}
+		cfg.EventsStream.Subjects, cfg.EventsStream.Retention = []string{"images.>"}, jetstream.WorkQueuePolicy
 	})
 	sub := Subscribe("images.uploaded", func(context.Context, order) error { return nil }).Durable("images").Fanout()
 	if err := listenerFailure(t, client, sub); !strings.Contains(err.Error(), "work queue") {

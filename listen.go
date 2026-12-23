@@ -776,7 +776,7 @@ func (s subscription) findStream(ctx context.Context, js jetstream.JetStream) (s
 	}
 	switch len(names) {
 	case 0:
-		return "", fmt.Errorf("laravelnats: no stream stores %s, which the durable subscription %s reads: add the subject in Config.ConfigureEvents, or create a stream for it", s.subject, s.durable)
+		return "", fmt.Errorf("laravelnats: no stream stores %s, which the durable subscription %s reads: add the subject to Config.EventsStream, or create a stream for it", s.subject, s.durable)
 	case 1:
 		return names[0], s.checkStream(ctx, js, names[0])
 	}

@@ -63,7 +63,7 @@ func publishInTests(cfg *Config) { cfg.PublishInTests = true }
 
 func eventSubjects(subjects ...string) func(*Config) {
 	return func(cfg *Config) {
-		cfg.ConfigureEvents = func(s *jetstream.StreamConfig) { s.Subjects = subjects }
+		cfg.EventsStream.Subjects = subjects
 	}
 }
 
@@ -441,9 +441,9 @@ func TestEventsStreamUsesTheServerDefaultsUnlessMaxAgeIsSet(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			s := runServer(t)
 			client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests, func(cfg *Config) {
-				cfg.EventsSubjects = []string{"payments.>"}
+				cfg.EventsStream.Subjects = []string{"payments.>"}
 				if want.maxAge > 0 {
-					cfg.ConfigureEvents = func(s *jetstream.StreamConfig) { s.MaxAge = want.maxAge }
+					cfg.EventsStream.MaxAge = want.maxAge
 				}
 			})
 			if err := PublishDurable(client.Context(), "payments.received", order{N: 1}); err != nil {

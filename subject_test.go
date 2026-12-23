@@ -143,14 +143,9 @@ func TestSubjectTagsAreIndependentOfGoFieldNames(t *testing.T) {
 }
 
 func TestTheEventsStreamRefusesANamedToken(t *testing.T) {
-	for _, configure := range []func(*Config){
-		func(cfg *Config) { cfg.EventsSubjects = []string{"orders.{id}.paid"} },
-		eventSubjects("orders.{id}.paid"),
-	} {
-		_, err := laravel.New(laravel.Options{Config: laraveltest.Config(), Env: config.NewEnv(nil), Packages: []laravel.Package{Install(configure)}})
-		if err == nil || !strings.Contains(err.Error(), "orders.{id}.paid") {
-			t.Errorf("laravel.New returned %v, want an error that names the subject", err)
-		}
+	_, err := laravel.New(laravel.Options{Config: laraveltest.Config(), Env: config.NewEnv(nil), Packages: []laravel.Package{Install(eventSubjects("orders.{id}.paid"))}})
+	if err == nil || !strings.Contains(err.Error(), "orders.{id}.paid") {
+		t.Errorf("laravel.New returned %v, want an error that names the subject", err)
 	}
 }
 

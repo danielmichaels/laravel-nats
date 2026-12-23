@@ -166,7 +166,7 @@ func TestEachWayToAuthenticateRunsAJob(t *testing.T) {
 }
 
 // An account that requires max bytes, as some hosted accounts do, refuses
-// a resource without a limit, and takes each limit the callbacks set.
+// a resource without a limit, and takes each configured limit.
 func TestAnAccountThatRequiresMaxBytesTakesTheConfiguredLimits(t *testing.T) {
 	operator := newOperator(t, func(a *jwt.AccountClaims) { a.Limits.MaxBytesRequired = true })
 	userJWT, userSeed := operator.user(t)
@@ -180,27 +180,21 @@ func TestAnAccountThatRequiresMaxBytesTakesTheConfiguredLimits(t *testing.T) {
 		"KV_LARAVEL_CACHE": 4 << 20, "KV_LARAVEL_SESSIONS": 5 << 20, "KV_LARAVEL_FEATURES": 6 << 20,
 		"KV_LARAVEL_LOCKS": 7 << 20,
 	}
-	limit := func(name string) func(*jetstream.StreamConfig) {
-		return func(cfg *jetstream.StreamConfig) { cfg.MaxBytes = limits[name] }
-	}
 	limited := func(cfg *Config) {
 		cfg.PublishInTests = true
-		cfg.Queues.ConfigureStream = limit("LARAVEL_QUEUES")
-		cfg.Queues.ConfigureLeases = func(kv *jetstream.KeyValueConfig) { kv.MaxBytes = limits["KV_LARAVEL_LEASES"] }
-		cfg.ConfigureEvents = func(s *jetstream.StreamConfig) {
-			s.Subjects = []string{"payments.>"}
-			s.MaxBytes = limits[s.Name]
-			s.NoAck, s.Sealed = true, true
-		}
-		cfg.ConfigureCache = limit("KV_LARAVEL_CACHE")
-		cfg.ConfigureLocks = limit("KV_LARAVEL_LOCKS")
-		cfg.ConfigureSessions = limit("KV_LARAVEL_SESSIONS")
-		cfg.ConfigureFeatures = limit("KV_LARAVEL_FEATURES")
+		cfg.EventsStream.Subjects = []string{"payments.>"}
+		cfg.QueueStream.MaxBytes = limits["LARAVEL_QUEUES"]
+		cfg.QueueLeases.MaxBytes = limits["KV_LARAVEL_LEASES"]
+		cfg.EventsStream.MaxBytes = limits["LARAVEL_EVENTS"]
+		cfg.CacheStream.MaxBytes = limits["KV_LARAVEL_CACHE"]
+		cfg.LocksStream.MaxBytes = limits["KV_LARAVEL_LOCKS"]
+		cfg.SessionsStream.MaxBytes = limits["KV_LARAVEL_SESSIONS"]
+		cfg.FeaturesStream.MaxBytes = limits["KV_LARAVEL_FEATURES"]
 	}
 
 	for name, unlimited := range map[string]func(*Config){
-		"the stream": func(cfg *Config) { cfg.Queues.ConfigureStream = nil },
-		"the leases": func(cfg *Config) { cfg.Queues.ConfigureLeases = nil },
+		"the stream": func(cfg *Config) { cfg.QueueStream.MaxBytes = 0 },
+		"the leases": func(cfg *Config) { cfg.QueueLeases.MaxBytes = 0 },
 	} {
 		client := newApp(t, env, limited, unlimited)
 		_, err := queue.Dispatch(client.Context(), recordJob{Key: t.Name() + ":" + name})

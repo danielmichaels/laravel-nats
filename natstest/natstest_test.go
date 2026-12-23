@@ -89,7 +89,7 @@ func shop(t *testing.T) *laraveltest.Client {
 		}},
 		Packages: []laravel.Package{laravelnats.Install(func(cfg *laravelnats.Config) {
 			cfg.URL, cfg.Token, cfg.JetStreamDomain, cfg.Outbox = "nats://127.0.0.1:1", "secret", "hub", true
-			cfg.EventsSubjects = []string{"orders.>"}
+			cfg.EventsStream.Subjects = []string{"orders.>"}
 			cfg.Services = []laravelnats.Service{
 				{Name: "shipping", Subscriptions: []laravelnats.Subscription{laravelnats.Subscribe("orders.paid", ship).Durable("shipping")}},
 				{Name: "other", Subscriptions: []laravelnats.Subscription{laravelnats.Subscribe("other", func(context.Context, int) error { return nil })}},
@@ -291,7 +291,7 @@ func TestProductionSettingsWorkOnOneServer(t *testing.T) {
 		cfg.Replicas = 3
 		cfg.InboxPrefix = "_INBOX.shop"
 		cfg.NATSOptions = []nats.Option{nats.NoEcho(), nats.Secure(), nats.UserInfo("a", "b")}
-		cfg.EventsSubjects = []string{"orders.>"}
+		cfg.EventsStream.Subjects = []string{"orders.>"}
 		cfg.Subscriptions = []laravelnats.Subscription{
 			laravelnats.Subscribe("orders.paid", func(context.Context, int) error { return nil }).Durable("ledger").
 				Configure(func(c *jetstream.ConsumerConfig) { c.Replicas = 3 }),

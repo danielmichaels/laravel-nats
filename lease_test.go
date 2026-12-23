@@ -45,7 +45,7 @@ func eventually(t *testing.T, d *driver, queues ...string) queue.Reserved {
 }
 
 func TestALapsedReservationLosesTheJobToTheNextWorker(t *testing.T) {
-	d := testDriver(t, shortLease, QueueOptions{})
+	d := testDriver(t, shortLease)
 	push(t, d, "q", "job", 0)
 
 	stale := reserve(t, d, "q")
@@ -101,7 +101,7 @@ func TestRetryingADeleteThatLostItsReplyDeletesTheJob(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			d := testDriver(t, shortLease, QueueOptions{})
+			d := testDriver(t, shortLease)
 			push(t, d, "q", "job", 0)
 
 			j := reserve(t, d, "q").(*job)
@@ -125,7 +125,7 @@ func TestRetryingADeleteThatLostItsReplyDeletesTheJob(t *testing.T) {
 }
 
 func TestRenewingKeepsTheJobPastItsLease(t *testing.T) {
-	d := testDriver(t, shortLease, QueueOptions{})
+	d := testDriver(t, shortLease)
 	push(t, d, "q", "job", 0)
 
 	job := reserve(t, d, "q")
@@ -146,7 +146,7 @@ func TestRenewingKeepsTheJobPastItsLease(t *testing.T) {
 // The server redelivers a job whose lease ran out even when it is renewed
 // later, so a late Renew must not claim the job is still held.
 func TestALateRenewReportsTheLeaseLost(t *testing.T) {
-	d := testDriver(t, shortLease, QueueOptions{})
+	d := testDriver(t, shortLease)
 	push(t, d, "q", "job", 0)
 
 	job := reserve(t, d, "q")
@@ -160,7 +160,7 @@ func TestALateRenewReportsTheLeaseLost(t *testing.T) {
 }
 
 func TestAttemptsCountReleasesAndLapsesButNotDelays(t *testing.T) {
-	d := testDriver(t, shortLease, QueueOptions{})
+	d := testDriver(t, shortLease)
 	push(t, d, "q", "job", 1500*time.Millisecond)
 
 	first := eventually(t, d, "q")
@@ -191,7 +191,7 @@ func TestAttemptsCountReleasesAndLapsesButNotDelays(t *testing.T) {
 }
 
 func TestADelayedJobIsNotDeliveredEarly(t *testing.T) {
-	d := testDriver(t, queue.Lease, QueueOptions{})
+	d := testDriver(t, queue.Lease)
 	pushed := time.Now()
 	push(t, d, "q", "later", 2*time.Second)
 	push(t, d, "q", "now", 0)
@@ -209,7 +209,7 @@ func TestADelayedJobIsNotDeliveredEarly(t *testing.T) {
 }
 
 func TestReserveTakesFromQueuesInPriorityOrder(t *testing.T) {
-	d := testDriver(t, queue.Lease, QueueOptions{})
+	d := testDriver(t, queue.Lease)
 	push(t, d, "low", "l1", 0)
 	push(t, d, "high", "h1", 0)
 	push(t, d, "low", "l2", 0)
@@ -229,7 +229,7 @@ func TestReserveTakesFromQueuesInPriorityOrder(t *testing.T) {
 }
 
 func TestClearCountsPendingDelayedAndReservedJobs(t *testing.T) {
-	d := testDriver(t, queue.Lease, QueueOptions{})
+	d := testDriver(t, queue.Lease)
 	push(t, d, "q", "pending", 0)
 	push(t, d, "q", "reserved", 0)
 	push(t, d, "q", "released", 0)
@@ -280,7 +280,7 @@ func TestClearCountsPendingDelayedAndReservedJobs(t *testing.T) {
 }
 
 func TestABlockedReserveTakesAPushedJobAtOnce(t *testing.T) {
-	d := testDriver(t, queue.Lease, QueueOptions{BlockFor: 10 * time.Second})
+	d := testDriver(t, queue.Lease, func(cfg *Config) { cfg.QueueBlockFor = 10 * time.Second })
 
 	pushed := make(chan time.Time, 1)
 	go func() {
@@ -299,7 +299,7 @@ func TestABlockedReserveTakesAPushedJobAtOnce(t *testing.T) {
 }
 
 func TestABlockedReserveReturnsWhenItsContextEnds(t *testing.T) {
-	d := testDriver(t, queue.Lease, QueueOptions{BlockFor: time.Minute})
+	d := testDriver(t, queue.Lease, func(cfg *Config) { cfg.QueueBlockFor = time.Minute })
 	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
 	defer cancel()
 
@@ -314,7 +314,7 @@ func TestABlockedReserveReturnsWhenItsContextEnds(t *testing.T) {
 }
 
 func TestSizesLeavesAQueueNamedLikeItsCounterAlone(t *testing.T) {
-	d := testDriver(t, queue.Lease, QueueOptions{})
+	d := testDriver(t, queue.Lease)
 	push(t, d, "foo-delayed", "a", 0)
 	push(t, d, "foo-delayed", "b", 0)
 	reserve(t, d, "foo-delayed")
@@ -330,7 +330,7 @@ func TestSizesLeavesAQueueNamedLikeItsCounterAlone(t *testing.T) {
 // The worker's tries count deliveries, and Tries defaults to 1, so a
 // Reserve that a stopping worker abandons must not deliver the job.
 func TestAStoppedReserveLeavesTheJobOnItsFirstAttempt(t *testing.T) {
-	d := testDriver(t, shortLease, QueueOptions{})
+	d := testDriver(t, shortLease)
 	reserve(t, d, "q")
 	push(t, d, "q", "job", 0)
 	ctx, cancel := context.WithCancel(t.Context())
@@ -345,7 +345,7 @@ func TestAStoppedReserveLeavesTheJobOnItsFirstAttempt(t *testing.T) {
 }
 
 func TestReserveRecreatesADeletedConsumer(t *testing.T) {
-	d := testDriver(t, queue.Lease, QueueOptions{})
+	d := testDriver(t, queue.Lease)
 	reserve(t, d, "q")
 	push(t, d, "q", "job", 0)
 	if err := d.backend.stream.DeleteConsumer(t.Context(), "q"); err != nil {

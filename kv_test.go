@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go/jetstream"
@@ -181,58 +182,61 @@ func TestStoresRefuseToShareABucket(t *testing.T) {
 	if err := start(map[string]string{}); err != nil {
 		t.Fatalf("laravel.New with the default buckets returned %v", err)
 	}
-	err := start(map[string]string{"NATS_FEATURE_BUCKET": "LARAVEL_LEASES"}, func(cfg *Config) {
-		cfg.Queues.Stream = ""
-	})
-	if err == nil || !strings.Contains(err.Error(), "its own bucket") {
-		t.Errorf("clearing the stream name returned %v, want a conflict with the default lease bucket", err)
-	}
-	err = start(map[string]string{}, func(cfg *Config) {
-		cfg.ConfigureCache = func(stream *jetstream.StreamConfig) { stream.Name = "KV_LARAVEL_SESSIONS" }
-	})
-	if err == nil || !strings.Contains(err.Error(), "its own bucket") {
-		t.Errorf("a cache stream renamed to the sessions' stream returned %v, want a conflict", err)
-	}
 	for _, env := range []map[string]string{
 		{"NATS_FEATURE_BUCKET": "LARAVEL_CACHE"},
 		{"NATS_CACHE_BUCKET": "CUSTOM", "NATS_SESSION_BUCKET": "LOCKS_CUSTOM"},
 		{"NATS_SESSION_BUCKET": "SHARED", "NATS_CACHE_BUCKET": "SHARED"},
 		{"NATS_CACHE_BUCKET": "LARAVEL_LEASES"},
 	} {
-		if err := start(env); err == nil || !strings.Contains(err.Error(), "its own bucket") {
+		if err := start(env); err == nil || !strings.Contains(err.Error(), "give each its own") {
 			t.Errorf("laravel.New with %v returned %v, want an error about a shared bucket", env, err)
 		}
 	}
 	for name, configure := range map[string]func(*Config){
-		"queue and sessions": func(cfg *Config) { cfg.Queues.Stream = "KV_LARAVEL_SESSIONS" },
-		"events and features": func(cfg *Config) {
-			cfg.ConfigureEvents = func(s *jetstream.StreamConfig) { s.Name = "KV_LARAVEL_FEATURES" }
-		},
-		"events and locks": func(cfg *Config) {
-			cfg.ConfigureEvents = func(s *jetstream.StreamConfig) { s.Name = "KV_LARAVEL_LOCKS" }
-		},
-		"events and leases": func(cfg *Config) {
-			cfg.ConfigureEvents = func(s *jetstream.StreamConfig) { s.Name = "KV_LARAVEL_LEASES" }
-		},
+		"cache and sessions":  func(cfg *Config) { cfg.CacheStream.Name = "KV_LARAVEL_SESSIONS" },
+		"queue and sessions":  func(cfg *Config) { cfg.QueueStream.Name = "KV_LARAVEL_SESSIONS" },
+		"queue and events":    func(cfg *Config) { cfg.QueueStream.Name = "LARAVEL_EVENTS" },
+		"events and features": func(cfg *Config) { cfg.EventsStream.Name = "KV_LARAVEL_FEATURES" },
+		"events and locks":    func(cfg *Config) { cfg.EventsStream.Name = "KV_LARAVEL_LOCKS" },
+		"events and leases":   func(cfg *Config) { cfg.EventsStream.Name = "KV_LARAVEL_LEASES" },
 	} {
-		if err := start(nil, configure); err == nil || !strings.Contains(err.Error(), "its own bucket") {
+		if err := start(nil, configure); err == nil || !strings.Contains(err.Error(), "give each its own") {
 			t.Errorf("%s returned %v, want an error about a shared bucket", name, err)
 		}
 	}
 }
 
+// The package can't lose a lock or a job because of a setting that it would
+// have to ignore, so the application doesn't start.
+func TestIncompatibleStreamSettingsStopTheApp(t *testing.T) {
+	for want, configure := range map[string]func(*Config){
+		"LARAVEL_QUEUES needs Retention":           func(cfg *Config) { cfg.QueueStream.Retention = jetstream.InterestPolicy },
+		"LARAVEL_QUEUES needs AllowMsgSchedules":   func(cfg *Config) { cfg.QueueStream.AllowMsgSchedules = false },
+		"LARAVEL_LEASES needs TTL":                 func(cfg *Config) { cfg.QueueLeases.TTL = time.Minute },
+		"SHARED needs Bucket":                      func(cfg *Config) { cfg.QueueLeases.Bucket = "SHARED" },
+		"LARAVEL_EVENTS needs NoAck":               func(cfg *Config) { cfg.EventsStream.NoAck = true },
+		"KV_LARAVEL_LOCKS needs Discard":           func(cfg *Config) { cfg.LocksStream.Discard = jetstream.DiscardOld },
+		"KV_LARAVEL_LOCKS needs Retention":         func(cfg *Config) { cfg.LocksStream.Retention = jetstream.InterestPolicy },
+		"KV_LARAVEL_CACHE needs MaxMsgsPerSubject": func(cfg *Config) { cfg.CacheStream.MaxMsgsPerSubject = 5 },
+		"KV_LARAVEL_CACHE needs SubjectTransform": func(cfg *Config) {
+			cfg.CacheStream.SubjectTransform = &jetstream.SubjectTransformConfig{Source: "$KV.LARAVEL_CACHE.>", Destination: "other.>"}
+		},
+		"KV_LARAVEL_SESSIONS needs AllowMsgTTL": func(cfg *Config) { cfg.SessionsStream.AllowMsgTTL = false },
+		"KV_LARAVEL_FEATURES: leave Subjects":   func(cfg *Config) { cfg.FeaturesStream.Subjects = []string{"features.>"} },
+		`"FEATURES" can't be the stream`:        func(cfg *Config) { cfg.FeaturesStream.Name = "FEATURES" },
+	} {
+		_, err := laravel.New(laravel.Options{Config: laraveltest.Config(), Env: config.NewEnv(nil), Packages: []laravel.Package{Install(configure)}})
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("laravel.New returned %v, want an error with %q", err, want)
+		}
+	}
+}
+
 func TestReplicasReachesEveryStreamAndBucket(t *testing.T) {
-	got := map[string]int{}
-	record := func(s *jetstream.StreamConfig) { got[s.Name] = s.Replicas }
-	_, err := laravel.New(laravel.Options{Config: laraveltest.Config(), Env: config.NewEnv(nil), Packages: []laravel.Package{Install(func(cfg *Config) {
-		cfg.Replicas = 3
-		cfg.Queues.ConfigureStream = record
-		cfg.Queues.ConfigureLeases = func(kv *jetstream.KeyValueConfig) { got[kv.Bucket] = kv.Replicas }
-		cfg.ConfigureEvents, cfg.ConfigureCache, cfg.ConfigureLocks = record, record, record
-		cfg.ConfigureSessions, cfg.ConfigureFeatures = record, record
-	})}})
-	if err != nil {
-		t.Fatal(err)
+	cfg := testConfig(t, func(cfg *Config) { cfg.Replicas = 3 })
+	got := map[string]int{cfg.QueueLeases.Bucket: cfg.QueueLeases.Replicas}
+	for _, s := range []jetstream.StreamConfig{cfg.QueueStream, cfg.EventsStream, cfg.CacheStream, cfg.LocksStream, cfg.SessionsStream, cfg.FeaturesStream} {
+		got[s.Name] = s.Replicas
 	}
 	want := map[string]int{
 		"LARAVEL_QUEUES": 3, "LARAVEL_LEASES": 3, "LARAVEL_EVENTS": 3, "KV_LARAVEL_CACHE": 3,
@@ -276,7 +280,7 @@ func TestSetupLeavesAStreamCreatedDuringTheCheckAlone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := provision(ctx, &racingJetStream{JetStream: js}, storeStream("TEST_CACHE", 0), true); err == nil {
+	if _, err := provision(ctx, &racingJetStream{JetStream: js}, newBucket(nil, "cache", testStore("TEST_CACHE", 0)).cfg, true); err == nil {
 		t.Error("setup took over the stream that another application created")
 	}
 	stream, err := js.Stream(ctx, "KV_TEST_CACHE")

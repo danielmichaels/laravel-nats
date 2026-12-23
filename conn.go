@@ -29,7 +29,7 @@ type conn struct {
 	outbox bool
 	// propagateTraces is Config.PropagateTraces.
 	propagateTraces bool
-	// events is the managed stream after Config.ConfigureEvents.
+	// events is Config.EventsStream.
 	events jetstream.StreamConfig
 	// apiPrefix replaces $JS.API for a JetStream domain or an imported API.
 	// It has no trailing dot, and is empty for the default.
