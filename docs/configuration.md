@@ -2,6 +2,10 @@
 
 Register `laravelnats.Install()` in [bootstrap/app.go](../README.md#installation). Set `QUEUE_CONNECTION=nats` for jobs, `CACHE_STORE=nats` for the cache, `SESSION_DRIVER=nats` for sessions and `FEATURE_STORE=nats` for feature flags. Each works without the others, and messaging works with any of them or none.
 
+**Keep the `nats` queue connection registered, even if you only use messaging or a store.** Laravel calls the queue driver's `Close` method from `App.Close()` to close the shared NATS connection. If this process started the shared embedded server, the driver also stops it and releases the storage lock.
+
+You can set `QUEUE_CONNECTION=sync` or choose another default. Give custom drivers a different connection name. Replacing `nats` in `laravel.Options.QueueConnections` or in `Options.Register` bypasses cleanup and can leave the embedded port and storage lock in use after `App.Close()`.
+
 ## Environment variables
 
 | Variable | Sets | Default |
@@ -100,7 +104,7 @@ The embedded server listens only on loopback and takes no credentials or TLS, so
 
 In production, each process logs a warning when it uses an embedded server, because each host then has its own queue that only its own workers see. That suits a single-host app. For more than one host, set `NATS_URL`.
 
-To run a server you made yourself inside the process, pass it as `Embedded`. The driver then connects to it in memory and ignores `NATS_URL`:
+To run a server you made yourself inside the process, pass it as `Embedded`. The driver then connects to it in memory and ignores `NATS_URL`. Laravel closes the client connection. You must stop the server yourself after `App.Close()`:
 
 ```go
 laravelnats.Install(func(cfg *laravelnats.Config) { cfg.Embedded = ns })
@@ -108,7 +112,7 @@ laravelnats.Install(func(cfg *laravelnats.Config) { cfg.Embedded = ns })
 
 ## Access the connection
 
-To use NATS directly, call `laravelnats.Connection(ctx)`. It returns the connection that the queue and the stores use, and connects first if needed, so it works with the embedded server and the settings above. The application closes it when it stops.
+To use NATS directly, call `laravelnats.Connection(ctx)`. It returns the connection that the queue and the stores use, and connects first if needed, so it works with the embedded server and the settings above. Leave it open for Laravel to close on shutdown.
 
 For the native JetStream API, call `laravelnats.JetStream(ctx)`. It applies `NATS_JETSTREAM_DOMAIN` or `NATS_JETSTREAM_API_PREFIX`, which `jetstream.New` on the connection does not. Use it for streams, key-value and object stores, or to publish many messages at once:
 
