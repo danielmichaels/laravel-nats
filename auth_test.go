@@ -337,18 +337,20 @@ func TestReplyInboxesUseTheProcessPrefix(t *testing.T) {
 func TestIncompleteOrConflictingSettingsStopTheApp(t *testing.T) {
 	seed := write(t, t.TempDir(), "user.nk", []byte("seed"))
 	for _, c := range []struct {
-		cfg  Config
+		env  map[string]string
 		want string
 	}{
-		{Config{Token: "t", User: "u", Password: "p"}, "only one way"},
-		{Config{User: "u"}, "both NATS_USER and NATS_PASSWORD"},
-		{Config{UserJWT: "jwt"}, "both NATS_USER_JWT and NATS_USER_SEED"},
-		{Config{TLSCert: seed}, "both NATS_TLS_CERT and NATS_TLS_KEY"},
-		{Config{Credentials: "/missing.creds"}, "NATS_CREDS"},
-		{Config{InboxPrefix: "_INBOX.>"}, "NATS_INBOX_PREFIX"},
+		{map[string]string{"NATS_TOKEN": "t", "NATS_USER": "u", "NATS_PASSWORD": "p"}, "only one way"},
+		{map[string]string{"NATS_USER": "u"}, "both NATS_USER and NATS_PASSWORD"},
+		{map[string]string{"NATS_USER_JWT": "jwt"}, "both NATS_USER_JWT and NATS_USER_SEED"},
+		{map[string]string{"NATS_TLS_CERT": seed}, "both NATS_TLS_CERT and NATS_TLS_KEY"},
+		{map[string]string{"NATS_CREDS": "/missing.creds"}, "NATS_CREDS"},
+		{map[string]string{"NATS_INBOX_PREFIX": "_INBOX.>"}, "NATS_INBOX_PREFIX"},
 	} {
-		if _, err := c.cfg.options(); err == nil || !strings.Contains(err.Error(), c.want) {
-			t.Errorf("options() for %+v returned %v, want an error about %s", c.cfg, err, c.want)
+		c.env["NATS_URL"] = "nats://127.0.0.1:1"
+		_, err := laravel.New(laravel.Options{Config: laraveltest.Config(), Env: config.NewEnv(c.env), Packages: []laravel.Package{Install()}})
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("laravel.New with %v returned %v, want an error about %s", c.env, err, c.want)
 		}
 	}
 }

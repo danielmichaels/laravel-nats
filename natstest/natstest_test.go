@@ -88,14 +88,14 @@ func shop(t *testing.T) *laraveltest.Client {
 			})
 		}},
 		Packages: []laravel.Package{laravelnats.Install(func(cfg *laravelnats.Config) {
-			cfg.URL, cfg.Token, cfg.JetStreamDomain, cfg.Outbox = "nats://127.0.0.1:1", "secret", "hub", true
+			cfg.URL, cfg.JetStreamDomain, cfg.Outbox = "nats://127.0.0.1:1", "hub", true
 			cfg.EventsStream.Subjects = []string{"orders.>"}
 			cfg.Services = []laravelnats.Service{
 				{Name: "shipping", Subscriptions: []laravelnats.Subscription{laravelnats.Subscribe("orders.paid", ship).Durable("shipping")}},
 				{Name: "other", Subscriptions: []laravelnats.Subscription{laravelnats.Subscribe("other", func(context.Context, int) error { return nil })}},
 			}
 		})},
-	}, laraveltest.Env(map[string]string{"DATABASE_URL": "sqlite::memory:"}), laraveltest.RefreshDatabase)
+	}, laraveltest.Env(map[string]string{"DATABASE_URL": "sqlite::memory:", "NATS_TOKEN": "secret"}), laraveltest.RefreshDatabase)
 }
 
 func quoted(cents int, err error) laravelnats.Subscription {
@@ -289,8 +289,7 @@ func TestMatchersCanAssertAndChangeTheBody(t *testing.T) {
 func TestProductionSettingsWorkOnOneServer(t *testing.T) {
 	client := outbox(t, func(cfg *laravelnats.Config) {
 		cfg.Replicas = 3
-		cfg.InboxPrefix = "_INBOX.shop"
-		cfg.NATSOptions = []nats.Option{nats.NoEcho(), nats.Secure(), nats.UserInfo("a", "b")}
+		cfg.NATSOptions = []nats.Option{nats.CustomInboxPrefix("_INBOX.shop"), nats.NoEcho(), nats.Secure(), nats.UserInfo("a", "b")}
 		cfg.EventsStream.Subjects = []string{"orders.>"}
 		cfg.Subscriptions = []laravelnats.Subscription{
 			laravelnats.Subscribe("orders.paid", func(context.Context, int) error { return nil }).Durable("ledger").

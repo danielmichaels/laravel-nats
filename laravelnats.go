@@ -48,9 +48,6 @@ type Config struct {
 	// Queue is the connection's default queue. NATS_QUEUE sets it, and it
 	// defaults to default.
 	Queue string
-	// InboxPrefix sets the connection's reply inbox prefix. NATS_INBOX_PREFIX
-	// sets it. An empty value keeps the NATS client's default.
-	InboxPrefix string
 	// JetStreamDomain selects the JetStream domain that every feature uses,
 	// such as hub from a leaf node. NATS_JETSTREAM_DOMAIN sets it.
 	JetStreamDomain string
@@ -58,32 +55,6 @@ type Config struct {
 	// another account. NATS_JETSTREAM_API_PREFIX sets it. Set it or
 	// JetStreamDomain, not both.
 	JetStreamAPIPrefix string
-
-	// Token authenticates with a token. NATS_TOKEN sets it.
-	Token string
-	// User and Password authenticate with a user name and password.
-	// NATS_USER and NATS_PASSWORD set them.
-	User, Password string
-	// NKeySeed is the path of a file with a user NKey seed. NATS_NKEY_SEED
-	// sets it.
-	NKeySeed string
-	// Credentials is the path of a credentials file with a user JWT and
-	// seed, for decentralized JWT authentication. NATS_CREDS sets it.
-	Credentials string
-	// UserJWT and UserSeed are a user JWT and its NKey seed given directly
-	// rather than in a file. NATS_USER_JWT and NATS_USER_SEED set them.
-	UserJWT, UserSeed string
-
-	// TLSCA is the path of the CA certificates that verify the servers.
-	// NATS_TLS_CA sets it.
-	TLSCA string
-	// TLSCert and TLSKey are the paths of a client certificate and its key,
-	// for servers that require one or map it to a user. NATS_TLS_CERT and
-	// NATS_TLS_KEY set them.
-	TLSCert, TLSKey string
-	// TLSFirst starts the TLS handshake before the server sends its INFO,
-	// for servers with handshake_first. NATS_TLS_HANDSHAKE_FIRST sets it.
-	TLSFirst bool
 
 	// Subscriptions are the subjects that the nats:listen command handles.
 	Subscriptions []Subscription
@@ -163,11 +134,14 @@ type Config struct {
 	// NATS_PROPAGATE_TRACES sets it.
 	PropagateTraces bool
 
-	// NATSOptions are passed to nats.Connect after the ones the package
-	// makes from the settings above, for other ways to authenticate, such
-	// as nats.UserJWT with a signing callback. To use a server that runs in
-	// this process, pass nats.InProcessServer and set URL to any address, such
-	// as the server's ClientURL, so the package doesn't start its own.
+	// NATSOptions are passed to nats.Connect after the ones that the package
+	// makes from the environment. The package reads credentials, TLS files and
+	// the inbox prefix only from the environment, such as NATS_CREDS. To set
+	// them in code, use the client's options, such as nats.UserCredentials.
+	//
+	// To use a server that runs in this process, pass nats.InProcessServer and
+	// set URL to any address, such as the server's ClientURL, so the package
+	// doesn't start its own.
 	NATSOptions []nats.Option
 }
 
@@ -196,18 +170,6 @@ func defaults(env *config.Env, dir string) Config {
 		EmbeddedPort: env.Int("NATS_EMBEDDED_PORT", nats.DefaultPort),
 		EmbeddedDir:  env.String("NATS_EMBEDDED_DIR", dir),
 		Queue:        env.String("NATS_QUEUE", "default"),
-		InboxPrefix:  env.String("NATS_INBOX_PREFIX", ""),
-		Token:        env.String("NATS_TOKEN", ""),
-		User:         env.String("NATS_USER", ""),
-		Password:     env.String("NATS_PASSWORD", ""),
-		NKeySeed:     env.String("NATS_NKEY_SEED", ""),
-		Credentials:  env.String("NATS_CREDS", ""),
-		UserJWT:      env.String("NATS_USER_JWT", ""),
-		UserSeed:     env.String("NATS_USER_SEED", ""),
-		TLSCA:        env.String("NATS_TLS_CA", ""),
-		TLSCert:      env.String("NATS_TLS_CERT", ""),
-		TLSKey:       env.String("NATS_TLS_KEY", ""),
-		TLSFirst:     env.Bool("NATS_TLS_HANDSHAKE_FIRST", false),
 		Outbox:       env.Bool("NATS_OUTBOX", false),
 
 		JetStreamDomain:    env.String("NATS_JETSTREAM_DOMAIN", ""),
@@ -247,10 +209,19 @@ func (p *natsPackage) Register(app *laravel.Registrar) error {
 		return err
 	}
 
-	options, err := cfg.options()
+	auth, err := authentication(app.Env())
 	if err != nil {
 		return err
 	}
+	inbox := app.Env().String("NATS_INBOX_PREFIX", "")
+	options := []nats.Option{nats.Name("laravel"), nats.ErrorHandler(warn), nats.DisconnectErrHandler(disconnected), nats.ReconnectHandler(reconnected), nats.ReconnectErrHandler(refused)}
+	if inbox != "" {
+		if err := checkSubject(inbox); err != nil {
+			return fmt.Errorf("laravelnats: NATS_INBOX_PREFIX: %w", err)
+		}
+		options = append(options, nats.CustomInboxPrefix(inbox))
+	}
+	options = slices.Concat(options, auth, cfg.NATSOptions)
 	apiPrefix, err := cfg.apiPrefix()
 	if err != nil {
 		return err
@@ -259,7 +230,7 @@ func (p *natsPackage) Register(app *laravel.Registrar) error {
 	shared := cfg.URL == ""
 	var e *embedded
 	if shared {
-		if cfg.authenticates() {
+		if len(auth) > 0 {
 			return errors.New("laravelnats: the embedded NATS server takes no credentials or TLS: set NATS_URL to use them")
 		}
 		e = &embedded{dir: cfg.EmbeddedDir, port: cfg.EmbeddedPort}
@@ -428,23 +399,23 @@ func (cfg Config) apiPrefix() (string, error) {
 	return prefix, nil
 }
 
-// authenticates reports whether cfg sets credentials or TLS.
-func (cfg Config) authenticates() bool {
-	return cfg.Token != "" || cfg.User != "" || cfg.Password != "" || cfg.NKeySeed != "" ||
-		cfg.Credentials != "" || cfg.UserJWT != "" || cfg.UserSeed != "" ||
-		cfg.TLSCA != "" || cfg.TLSCert != "" || cfg.TLSKey != "" || cfg.TLSFirst
-}
+// authentication returns the connection options for the credentials and TLS
+// settings in env, or an error that names the variables to fix.
+func authentication(env *config.Env) ([]nats.Option, error) {
+	token := env.String("NATS_TOKEN", "")
+	user, password := env.String("NATS_USER", ""), env.String("NATS_PASSWORD", "")
+	seed, creds := env.String("NATS_NKEY_SEED", ""), env.String("NATS_CREDS", "")
+	userJWT, userSeed := env.String("NATS_USER_JWT", ""), env.String("NATS_USER_SEED", "")
+	ca := env.String("NATS_TLS_CA", "")
+	cert, key := env.String("NATS_TLS_CERT", ""), env.String("NATS_TLS_KEY", "")
 
-// options returns the connection options for the settings, or an error
-// that names the settings to fix.
-func (cfg Config) options() ([]nats.Option, error) {
 	var ways []string
 	for way, set := range map[string]bool{
-		"NATS_TOKEN":                       cfg.Token != "",
-		"NATS_USER and NATS_PASSWORD":      cfg.User != "" || cfg.Password != "",
-		"NATS_NKEY_SEED":                   cfg.NKeySeed != "",
-		"NATS_CREDS":                       cfg.Credentials != "",
-		"NATS_USER_JWT and NATS_USER_SEED": cfg.UserJWT != "" || cfg.UserSeed != "",
+		"NATS_TOKEN":                       token != "",
+		"NATS_USER and NATS_PASSWORD":      user != "" || password != "",
+		"NATS_NKEY_SEED":                   seed != "",
+		"NATS_CREDS":                       creds != "",
+		"NATS_USER_JWT and NATS_USER_SEED": userJWT != "" || userSeed != "",
 	} {
 		if set {
 			ways = append(ways, way)
@@ -454,19 +425,16 @@ func (cfg Config) options() ([]nats.Option, error) {
 	switch {
 	case len(ways) > 1:
 		return nil, fmt.Errorf("laravelnats: set only one way to authenticate, not %q", ways)
-	case (cfg.User == "") != (cfg.Password == ""):
+	case (user == "") != (password == ""):
 		return nil, errors.New("laravelnats: set both NATS_USER and NATS_PASSWORD")
-	case (cfg.UserJWT == "") != (cfg.UserSeed == ""):
+	case (userJWT == "") != (userSeed == ""):
 		return nil, errors.New("laravelnats: set both NATS_USER_JWT and NATS_USER_SEED")
-	case (cfg.TLSCert == "") != (cfg.TLSKey == ""):
+	case (cert == "") != (key == ""):
 		return nil, errors.New("laravelnats: set both NATS_TLS_CERT and NATS_TLS_KEY")
 	}
 	for name, path := range map[string]string{
-		"NATS_CREDS":     cfg.Credentials,
-		"NATS_NKEY_SEED": cfg.NKeySeed,
-		"NATS_TLS_CA":    cfg.TLSCA,
-		"NATS_TLS_CERT":  cfg.TLSCert,
-		"NATS_TLS_KEY":   cfg.TLSKey,
+		"NATS_CREDS": creds, "NATS_NKEY_SEED": seed,
+		"NATS_TLS_CA": ca, "NATS_TLS_CERT": cert, "NATS_TLS_KEY": key,
 	} {
 		if path == "" {
 			continue
@@ -476,40 +444,34 @@ func (cfg Config) options() ([]nats.Option, error) {
 		}
 	}
 
-	options := []nats.Option{nats.Name("laravel"), nats.ErrorHandler(warn), nats.DisconnectErrHandler(disconnected), nats.ReconnectHandler(reconnected), nats.ReconnectErrHandler(refused)}
-	if cfg.InboxPrefix != "" {
-		if err := checkSubject(cfg.InboxPrefix); err != nil {
-			return nil, fmt.Errorf("laravelnats: NATS_INBOX_PREFIX: %w", err)
-		}
-		options = append(options, nats.CustomInboxPrefix(cfg.InboxPrefix))
-	}
+	var options []nats.Option
 	switch {
-	case cfg.Token != "":
-		options = append(options, nats.Token(cfg.Token))
-	case cfg.User != "":
-		options = append(options, nats.UserInfo(cfg.User, cfg.Password))
-	case cfg.NKeySeed != "":
-		option, err := nats.NkeyOptionFromSeed(cfg.NKeySeed)
+	case token != "":
+		options = append(options, nats.Token(token))
+	case user != "":
+		options = append(options, nats.UserInfo(user, password))
+	case seed != "":
+		option, err := nats.NkeyOptionFromSeed(seed)
 		if err != nil {
 			return nil, fmt.Errorf("laravelnats: NATS_NKEY_SEED: %w", err)
 		}
 		options = append(options, option)
-	case cfg.Credentials != "":
-		options = append(options, nats.UserCredentials(cfg.Credentials))
-	case cfg.UserJWT != "":
-		options = append(options, nats.UserJWTAndSeed(cfg.UserJWT, cfg.UserSeed))
+	case creds != "":
+		options = append(options, nats.UserCredentials(creds))
+	case userJWT != "":
+		options = append(options, nats.UserJWTAndSeed(userJWT, userSeed))
 	}
-	if cfg.TLSCA != "" {
-		options = append(options, nats.RootCAs(cfg.TLSCA))
+	if ca != "" {
+		options = append(options, nats.RootCAs(ca))
 	}
-	if cfg.TLSCert != "" {
-		options = append(options, nats.ClientCert(cfg.TLSCert, cfg.TLSKey))
+	if cert != "" {
+		options = append(options, nats.ClientCert(cert, key))
 	}
-	if cfg.TLSFirst {
+	if env.Bool("NATS_TLS_HANDSHAKE_FIRST", false) {
 		options = append(options, nats.TLSHandshakeFirst())
 	}
 
-	return append(options, cfg.NATSOptions...), nil
+	return options, nil
 }
 
 // disconnected logs a lost connection. The error is nil when the application
