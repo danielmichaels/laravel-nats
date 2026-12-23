@@ -206,9 +206,9 @@ reply, err := laravelnats.Request[laravelnats.Raw](ctx, "device.7.command", lara
 
 `Publish`, `PublishDurable`, `Request`, `RequestMany`, `Subscribe`, `Reply` and `ReplyMany` all take `Raw`. Everything else stays the same, including `Durable`, middleware, retries and the [outbox](outbox.md). You can mix the two, such as a JSON request with a `Raw` reply. To accept an empty reply, request a `Raw`.
 
-- **`Raw` is the whole message.** A plain `[]byte`, or a `Raw` inside a struct, is sent as JSON, which encodes the bytes in base64.
+- **`Raw` is the whole message.** A plain `[]byte`, a `*Raw`, or a `Raw` inside a struct, is sent as JSON, which encodes the bytes in base64.
 - Return [`Reject`](#retries) for a body that you can't parse. `Strict` has no effect.
-- An empty `Raw` from `ReplyMany` looks like the end marker to `UntilEmpty`.
+- An empty `Raw` from `ReplyMany` looks like the end marker to `UntilEmpty`. If an empty value means something, set a header on the values with `ReplyHeaders(ctx)`. The end marker has no headers, so the caller can stop at the first message without that header, using `Sentinel`.
 
 ### Name subject tokens
 
