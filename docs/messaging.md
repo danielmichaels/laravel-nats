@@ -1,18 +1,19 @@
-# Messaging
+# NATS messaging
 
-Use Core NATS for live updates that can be missed. Use JetStream when subscribers need to catch up after downtime. A durable publish confirms storage. A durable subscription tracks which messages the handler has acknowledged. You can use either with services written in any language.
+Use `Publish` and `Subscribe` to share a message, or `Request` and `Reply` when the caller needs an answer. The other service can use any language. You don't need a Laravel queue, a job worker or a Laravel event.
+
+Use Core NATS for live updates that can be missed. Use JetStream when subscribers need to catch up after downtime. A durable publish confirms storage. A durable subscription tracks which messages the handler has acknowledged.
+
+[Publish a message](#publish-a-message) · [Handle messages](#handle-messages) · [Durable subscriptions](#durable-subscriptions) · [Request and reply](#request-and-reply) · [Laravel events](events.md) · [Native client](configuration.md#access-the-connection)
 
 ## Choose a pattern
 
 | You want to | Use | Requires storage? |
 | --- | --- | --- |
-| Tell other services something happened, and a missed message is fine | A `PublishOn` event | No |
-| Tell other services something happened, and confirm storage | A `PublishDurableOn` event, with a stream that stores the subject | Yes |
+| Send a live update to everyone listening | `Publish` and `Subscribe` | No |
+| Confirm that a stream stored a message | `PublishDurable` with a stream that stores the subject | Yes |
 | Publish from a transaction, and keep the message through a crash after the commit | [Transactional outbox](outbox.md) with either publish method | Yes, in the database until it is published |
-| Send a message that isn't a Laravel event | `laravelnats.Publish`, or `laravelnats.PublishDurable` to store it | With `PublishDurable` |
 | Send each live message to one member of a group | `Subscribe(...).Queue("workers")` | No |
-| Turn each message into a Laravel event | `Event[T]` | No |
-| Update state that every process keeps | `Subscribe` | No |
 | Send or receive messages that aren't JSON | [`Raw`](#send-and-receive-messages-that-arent-json) | No |
 | Handle slow messages in parallel | `Subscribe(...).Concurrency(n)` | No |
 | Share work across processes with retries after downtime | `Subscribe(...).Durable("name")` or `Event[T](...).Durable("name")` | Yes |
@@ -24,22 +25,35 @@ Use Core NATS for live updates that can be missed. Use JetStream when subscriber
 | Collect several answers to one request | `RequestMany[T]` | No |
 | Answer requests from other services | `Reply` | No |
 | Stream several answers from one handler | `ReplyMany` | No |
+| Publish a [Laravel event](events.md#send-the-event-to-another-app) | `PublishOn` or `PublishDurableOn` | With `PublishDurableOn` |
+| Run [Laravel listeners](events.md#receive-it-in-the-dashboard) for a message | `Event[T]` | With `Durable` |
+
+## Publish a message
+
+A subject is the address of a message. For example, a driver can send its latest location on `drivers.location`. Start the [subscriber](#handle-messages) before the first update:
+
+```go
+type Location struct {
+	DriverID int64  `json:"driver_id"`
+	Street   string `json:"street"`
+}
+
+err := laravelnats.Publish(ctx, "drivers.location", Location{DriverID: 7, Street: "King St"})
+```
+
+`Publish` doesn't wait for a subscriber or confirm storage. If the dashboard misses a location, it can use the next one. For an order that needs a receipt even if the printer is offline, use a [stream that stores the subject](#streams-and-retention) and wait for its acknowledgement:
+
+```go
+err := laravelnats.PublishDurable(ctx, "orders.created", order)
+```
+
+The acknowledgement confirms storage, not that the printer ran. Give the printer a [durable subscription](#durable-subscriptions) to resume after downtime. For bytes instead of JSON, use [`Raw`](#send-and-receive-messages-that-arent-json).
+
+**Inside a database transaction**, both calls send immediately unless you enable the [outbox](outbox.md). With the outbox, the calls save the message in the transaction and the relay sends it after commit. For a durable publish the relay waits for the acknowledgement.
 
 ## Publish events
 
-You choose how each message goes out, as you do with `nats.go`. An event with a `PublishOn` method is a core publish, like `nc.Publish`. An event with a `PublishDurableOn` method is a JetStream publish, like `js.Publish`. Dispatch it as usual:
-
-```go
-type OrderCreated struct {
-	OrderID int64 `json:"order_id"`
-}
-
-func (OrderCreated) PublishOn() string { return "orders.created" }
-
-err := event.Dispatch(ctx, OrderCreated{OrderID: 42})
-```
-
-The message is the event's JSON, `{"order_id":42}`, with no Laravel envelope, so any NATS client can read it. The publish doesn't need the queue, so it works with any `QUEUE_CONNECTION`.
+If you already call `event.Dispatch`, use the optional [Laravel event bridge](events.md). An event with a `PublishOn` method uses Core NATS. An event with a `PublishDurableOn` method uses JetStream. Both send the event's JSON without a Laravel envelope.
 
 The NATS listener builds the subject and encodes the message at dispatch. Changes that later listeners make to the event don't change the message. In a database transaction, the message waits for the commit and a rollback discards it. Without the outbox, an event whose `AtDispatch()` returns `true` publishes immediately, even if the transaction later rolls back.
 
@@ -97,7 +111,7 @@ When the value isn't in the message, [build the subject](#name-subject-tokens) f
 
 A subject or encoding error fails the dispatch before commit and stops later listeners. A send error also fails the dispatch if the message goes out immediately. If the send fails after commit, Laravel reports the error but cannot roll back the transaction. Use the [outbox](outbox.md) for retries.
 
-To publish a message that isn't an event, call `laravelnats.Publish(ctx, "audit.login", v)` for a core publish, or `laravelnats.PublishDurable(ctx, "payments.refunded", v)` for a JetStream publish.
+To control headers at the call site, [publish directly](#publish-a-message).
 
 `Publish`, `PublishDurable`, `Request` and `RequestMany` accept `WithHeader`. Repeat it for more headers. Both publish functions also accept `WithMessageID`:
 
@@ -205,29 +219,21 @@ During a rolling upgrade, a v0.8.0 process that sets up the stream restores its 
 
 ## Handle messages
 
-List the subjects to handle in `Install`. `Event` decodes each message from JSON and dispatches it as a Laravel event, so your listeners handle it. `Subscribe` calls a handler that takes a context and the decoded message, as a listener does:
+Register `Subscribe` in `Install` to call a handler with a context and the decoded message. For example, the dashboard can store a driver's [latest location](#publish-a-message) in Laravel's cache. Use a [shared cache](cache.md) so the web process can read what the listener writes:
 
 ```go
 laravelnats.Install(func(cfg *laravelnats.Config) {
 	cfg.Subscriptions = []laravelnats.Subscription{
-		laravelnats.Event[events.OrderProcessed]("orders.processed"),
-		laravelnats.Subscribe("prices.updated", ForgetPrice),
-		laravelnats.Subscribe("images.uploaded", ResizeImage).Queue("images").Concurrency(8),
+		laravelnats.Subscribe("drivers.location", RememberLocation),
 	}
 })
 
-func ForgetPrice(ctx context.Context, e PriceUpdated) error {
-	return cache.Forget(ctx, "price:"+e.SKU)
+func RememberLocation(ctx context.Context, location Location) error {
+	return cache.Put(ctx, fmt.Sprintf("driver:%d", location.DriverID), location.Street, time.Minute)
 }
 ```
 
-**An event that came from NATS isn't published again**, even if its type has `PublishOn` or `PublishDurableOn`. So two applications can share a package of events: one dispatches `events.OrderPaid`, and the other receives it with `Event[events.OrderPaid]("orders.paid")`.
-
-If a listener uses its context to dispatch another `events.OrderPaid`, Laravel runs the local listeners but doesn't publish that event to NATS. This applies even if the order ID or subject changes. Dispatches of other Go types publish as usual. Go treats `events.OrderPaid` and `*events.OrderPaid` as different types.
-
-To send another `OrderPaid` to NATS, call `laravelnats.Publish(ctx, "billing.paid", paid)` or `laravelnats.PublishDurable(ctx, "billing.paid", paid)` explicitly. Choose a subject the listener doesn't receive, or it can trigger itself again.
-
-**An application that both dispatches an event and receives it runs its listeners twice**, once where it dispatches the event and once in `nats:listen`. To run them only once, receive the subject with `Subscribe` and a handler that dispatches no event, or leave the subscription out. In a listener, `MessageFrom(ctx)` reports whether the event came from NATS.
+To run existing Laravel listeners instead, use [`Event[T]`](events.md#receive-it-in-the-dashboard). Dispatches of the received type with the listener's context stay local. If an app sends and receives the same event, [its listeners can run twice](events.md#avoid-sending-a-message-back-to-yourself).
 
 The `nats:listen` command runs the subscriptions. `laravel dev` doesn't start it, so run it in another terminal, next to the web server and the queue worker, and restart it after you change its code:
 
@@ -304,12 +310,12 @@ One binary can run separate roles. Put subscriptions in a named service in `Conf
 ```go
 laravelnats.Install(func(cfg *laravelnats.Config) {
 	cfg.Subscriptions = []laravelnats.Subscription{
-		laravelnats.Event[events.UserSignedUp]("users.signed_up"),
+		laravelnats.Subscribe("users.signed_up", UpdateUserCount),
 	}
 	cfg.Services = []laravelnats.Service{
 		{Name: "billing", Subscriptions: []laravelnats.Subscription{
 			laravelnats.Reply("billing.invoice", Invoice).Concurrency(4),
-			laravelnats.Event[events.OrderPaid]("orders.paid").Durable("payments"),
+			laravelnats.Subscribe("orders.paid", RecordPayment).Durable("payments"),
 		}},
 	}
 })
@@ -395,7 +401,7 @@ A process answers discovery only after the server confirms its subscriptions, so
 By default, a subscription ignores unknown fields and decodes missing fields as zero. So when another service renames a field, the handler gets a zero value and no error. Add `Strict()` to a subscription to reject a message with a field that the handler's type doesn't have:
 
 ```go
-laravelnats.Event[events.PaymentReceived]("payments.received").Durable("payments").Strict(),
+laravelnats.Subscribe("payments.received", RecordPayment).Durable("payments").Strict(),
 laravelnats.Reply("pricing.quote", Quote).Strict(),
 ```
 
@@ -420,7 +426,7 @@ To resume after downtime, add `Durable` to your subscription. Set the subjects i
 laravelnats.Install(func(cfg *laravelnats.Config) {
 	cfg.EventsStream.Subjects = []string{"payments.>"}
 	cfg.Subscriptions = []laravelnats.Subscription{
-		laravelnats.Event[events.PaymentReceived]("payments.received").Durable("payments"),
+		laravelnats.Subscribe("payments.received", RecordPayment).Durable("payments"),
 	}
 })
 ```
@@ -553,7 +559,7 @@ laravelnats.Subscribe("payments.received", NotifyPayment).
 To start with the messages stored at or after a time, set `DeliverByStartTimePolicy` and `OptStartTime`. A work queue stream accepts only the default. The start applies when the consumer is created, and a consumer that exists keeps its place. If someone deletes a shared consumer while listeners run, a listener creates it again with the start that the subscription sets, so handlers can see old messages again. With `DeliverNewPolicy`, it skips the messages stored before it creates the consumer again. If someone deletes the stream, the listener logs a warning, checks for the stream every 5 seconds, and creates the consumer when the stream exists again. A `Bind` subscription stops the listener with an error instead, because it never creates a consumer. To replay on purpose, give the subscription a new name:
 
 ```go
-laravelnats.Event[events.PaymentReceived]("payments.received").Durable("payments-backfill"),
+laravelnats.Subscribe("payments.received", RecordPayment).Durable("payments-backfill"),
 ```
 
 ### Fanout

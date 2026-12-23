@@ -1,6 +1,9 @@
 # Configuration
 
-Register `laravelnats.Install()` in [bootstrap/app.go](../README.md#installation). Set `QUEUE_CONNECTION=nats` for jobs, `CACHE_STORE=nats` for the cache, `SESSION_DRIVER=nats` for sessions and `FEATURE_STORE=nats` for feature flags. Each works without the others, and messaging works with any of them or none.
+Register `laravelnats.Install()` once in [bootstrap/app.go](../README.md#installation). The drivers and messaging share one connection in each application. Choose the features independently:
+
+- **Laravel drivers:** Set `QUEUE_CONNECTION=nats` for [jobs](queues.md), `CACHE_STORE=nats` for [cache and locks](cache.md), `SESSION_DRIVER=nats` for [sessions](sessions.md) or `FEATURE_STORE=nats` for [feature flags](feature-flags.md).
+- **NATS messaging:** [Publish directly](messaging.md#publish-a-message) or register [subscriptions](messaging.md#handle-messages) in `Install`. Keep your existing drivers if you like. To connect messages to Laravel listeners, see [Laravel events and NATS](events.md).
 
 `App.Close()` closes the shared NATS connection. If this process started the shared embedded server, it also stops the server and releases the storage lock. This works with any default queue, such as `QUEUE_CONNECTION=sync`, and when you replace the `nats` queue connection with your own.
 
@@ -215,8 +218,8 @@ If you call `jetstream.New` on `laravelnats.Connection(ctx)`, call `laravelnats.
 
 - **An event's message is fixed at dispatch.** In a transaction without the outbox, v0.9.0 built the message after the commit, so it included changes that listeners made to the event. Make those changes before you dispatch.
 - **Tests that don't send messages still check them.** An invalid subject, or a value that can't be encoded, now returns an error instead of `nil`.
-- **An event that came from NATS isn't published again.** v0.9.0 published it if its type named a different subject. Dispatching another event of the same Go type with the listener's context now runs only local listeners. To send it to NATS, [call `Publish` or `PublishDurable` explicitly](messaging.md#handle-messages).
-- **An application can now receive an event type that it also publishes.** v0.9.0 refused to start. If the application both dispatches and receives the event, its listeners [run twice](messaging.md#handle-messages).
+- **An event that came from NATS isn't published again.** v0.9.0 published it if its type named a different subject. Dispatching another event of the same Go type with the listener's context now runs only local listeners. To send it to NATS, [call `Publish` or `PublishDurable` explicitly](events.md#avoid-sending-a-message-back-to-yourself).
+- **An application can now receive an event type that it also publishes.** v0.9.0 refused to start. If the application both dispatches and receives the event, its listeners [run twice](events.md#avoid-sending-a-message-back-to-yourself).
 - **`nats:listen` exits with an error when its connection closes for good**, such as after `nats.MaxReconnects` attempts. Run it under a supervisor that restarts it. It still reconnects without limit by default.
 
 ### Replace Subject and Params

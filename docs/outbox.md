@@ -35,7 +35,7 @@ Outside a transaction, publishes bypass the outbox. `Request` and `RequestMany` 
 
 ## Delivery and retries
 
-The relay preserves the [publish method](messaging.md#publish-events). A durable row waits for a stream acknowledgement before the relay considers it sent. A Core publish can still miss disconnected subscribers.
+The relay preserves the delivery choice you made in a [direct publish](messaging.md#publish-a-message) or a [Laravel event](events.md#send-the-event-to-another-app). A durable row waits for a stream acknowledgement before the relay considers it sent. A Core publish can still miss disconnected subscribers.
 
 The outbox stores headers in plain text and sends them on every retry. Keep secrets out of headers. Each row keeps the event's `MessageID` or the `Nats-Msg-Id` you set with `WithMessageID`. If you supply neither, the outbox generates an ID.
 

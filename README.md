@@ -1,23 +1,17 @@
 # laravel-nats
 
-Queues, caching, sessions, feature flags and messaging for [Laravel for Go](https://go.laravel.com) using NATS and JetStream.
+Native Laravel drivers powered by NATS, with first-class NATS messaging for Laravel applications.
 
-Run your first job with just Go. The app starts an embedded NATS server and shares it with your local workers. Set `NATS_URL` to connect to your own servers.
+Use either part on its own or both on the same connection in [Laravel for Go](https://go.laravel.com):
 
-[![A worker processes one job immediately and another after five seconds](examples/basic/demo/demo.gif)](examples/basic)
+- [Laravel drivers](#laravel-drivers) let you queue a job, take a lock or share a session using Laravel's usual APIs. You don't need to choose a NATS subject or run a message listener.
+- [NATS messaging](#nats-messaging) lets you publish, subscribe and request replies from services in any language. You don't need to switch your Laravel queue or cache to NATS.
 
-[Run the demo](examples/basic) or pick the features you need. Each works independently.
-
-- [Queues](docs/queues.md) support delayed jobs, deduplication and redelivery.
-- [Cache and locks](docs/cache.md) let servers share cached values, rate limits and scheduler locks.
-- [Sessions](docs/sessions.md) let any server handle a user's next request, without sticky sessions.
-- [Feature flags](docs/feature-flags.md) keep each user's stored value the same on every server.
-- [Messaging](docs/messaging.md) connects Laravel events and handlers to any NATS client using JSON or raw bytes. Subscribe to live updates, replay stored messages or request a reply.
-- [Transactional outbox](docs/outbox.md) saves outgoing messages in the same transaction as your database changes.
+Already have Laravel listeners? The optional [event bridge](#events-and-messaging) connects them to NATS.
 
 ## Installation
 
-laravel-nats v0.9.0 works with Laravel for Go v0.5.0 and includes every feature above.
+laravel-nats v0.9.0 works with Laravel for Go v0.5.0 and includes both drivers and messaging.
 
 ```sh
 go get github.com/danielmichaels/laravel-nats@v0.9.0
@@ -29,9 +23,15 @@ Import `laravelnats "github.com/danielmichaels/laravel-nats"` in `bootstrap/app.
 Packages: []laravel.Package{laravelnats.Install()},
 ```
 
-If you supply your own server, use **nats-server 2.14 or later**.
+The app starts an embedded NATS server and shares it with local workers. To use your own servers, set `NATS_URL` and use **nats-server 2.14 or later**.
 
-## Queues
+**Upgrading from v0.9.0?** Settings moved to native stream configurations, and old and new processes can't run together. [Read the upgrade notes](docs/configuration.md#upgrade-from-v090) first. From an earlier release, also [check your groups and consumer names](docs/messaging.md#upgrade-from-v080).
+
+## Laravel drivers
+
+Select each driver independently in `.env`. Laravel decides when to run a job or expire a session. The drivers use JetStream to store the work and data.
+
+### Queues
 
 Set `QUEUE_CONNECTION=nats` in `.env` and start a worker with `go run . queue:work`. Dispatch a registered job as usual.
 
@@ -39,9 +39,15 @@ Set `QUEUE_CONNECTION=nats` in `.env` and start a worker with `go run . queue:wo
 _, err := queue.Delay(5*time.Second).Dispatch(ctx, Greet{Message: "hello"})
 ```
 
-The [basic example](examples/basic/main.go) shows how to define and register `Greet`. Jobs can run again if a worker stops before acknowledging them, so make them safe to retry.
+[Run the demo](examples/basic) to see how to define and register `Greet`. Jobs can run again if a worker stops before acknowledging them, so make them safe to retry.
 
-## Cache and locks
+[![A worker processes one job immediately and another after five seconds](examples/basic/demo/demo.gif)](examples/basic)
+
+### Workflows, queued listeners and scheduled jobs
+
+The same [queue driver](docs/queues.md#what-runs-on-the-queue) carries workflow steps, delayed jobs and work from queued listeners. Laravel still manages the workflow. The [workflow example](examples/workflow) keeps its progress in SQLite and sends jobs to workers through NATS.
+
+### Cache and locks
 
 Set `CACHE_STORE=nats` to [share values and locks across servers](examples/cache). You can keep using your existing queue driver.
 
@@ -55,27 +61,25 @@ Use a lock to keep two servers from generating the same report at once. Set the 
 ran, err := cache.Lock("report", time.Minute).Run(ctx, generateReport)
 ```
 
-## Sessions and feature flags
+### Sessions and feature flags
 
 Set `SESSION_DRIVER=nats` and `FEATURE_STORE=nats` to [share sessions and feature flags across servers](examples/sessions). Either works without the other. In production, set `SESSION_ENCRYPT=true` so that NATS stores encrypted session data.
 
-## Events and messaging
+## NATS messaging
 
-To expose one operation to another process, see [Call the same operation from HTTP and NATS](docs/application.md). The invoice example starts with a local Laravel call and moves the lookup behind a named service without changing the HTTP route. It then protects a credit write from a local route, a native client and a thin ingress, with idempotency keys, the outbox and durable consumers.
+### Publish and subscribe
 
-Add `PublishOn` to a Laravel event to send its JSON to other services.
+To tell a dashboard about a new order, choose a subject and publish the order. Any NATS client listening on `orders.created` can read `{"order_id":42}`.
 
 ```go
 type OrderCreated struct {
 	OrderID int64 `json:"order_id"`
 }
 
-func (OrderCreated) PublishOn() string { return "orders.created" }
-
-err := event.Dispatch(ctx, OrderCreated{OrderID: 42})
+err := laravelnats.Publish(ctx, "orders.created", OrderCreated{OrderID: 42})
 ```
 
-A NATS client listening on `orders.created` can read `{"order_id":42}`. To handle that message in another Laravel app, register a handler in its `Install` call.
+In the dashboard app, register `UpdateDashboard` in its `Install` call. The handler receives a context and the decoded `OrderCreated` value.
 
 ```go
 laravelnats.Install(func(cfg *laravelnats.Config) {
@@ -85,13 +89,13 @@ laravelnats.Install(func(cfg *laravelnats.Config) {
 })
 ```
 
-Point both apps at the same NATS server and run `go run . nats:listen` in a separate terminal. `laravel dev` doesn't start the listener. Every live subscriber receives each order. Add `.Queue("dashboard")` to share orders across dashboard replicas.
+Point both apps at the same NATS server. Start `go run . nats:listen` in the dashboard app **before** publishing. `laravel dev` doesn't start the listener. Every live subscriber receives each order. Add `.Queue("dashboard")` to share orders across replicas. This is a NATS subscription group, separate from Laravel's job queue.
 
 To scale a group of subscriptions on its own, [put it in a service](docs/messaging.md#run-services-separately) and run `nats:listen --service=billing`. Give the service a `Version` to see each instance in `nats micro ls` and `nats micro stats`.
 
 Live subscribers miss messages while offline. For work that needs to survive downtime, use [durable publishing and subscriptions](docs/messaging.md#durable-subscriptions). Durable handlers can receive a message more than once. Try the [stream example](examples/stream) to replay stored price changes.
 
-**Upgrading from v0.9.0?** Settings moved to native stream configurations, and old and new processes can't run together. [Read the upgrade notes](docs/configuration.md#upgrade-from-v090) first. From an earlier release, also [check your groups and consumer names](docs/messaging.md#upgrade-from-v080).
+### Request and reply
 
 To ask another service for an answer, use `Request`. The [events example](examples/events) gets a shipping quote from Python.
 
@@ -103,21 +107,23 @@ if err != nil {
 fmt.Println(reply.Value, reply.Header.Get("X-Carrier"))
 ```
 
-Use `RequestMany` to collect quotes from up to three carriers, each in a different queue group:
+Use [`RequestMany`](docs/messaging.md#collect-several-replies) to collect quotes from several carriers. To answer requests in Laravel, register a [`Reply` handler](docs/messaging.md#request-and-reply).
+
+## Events and messaging
+
+A Laravel event normally stays in your application. Even a queued listener uses NATS only to carry a Laravel job when you select the NATS queue. Use the [event bridge](docs/events.md) when you want other applications to receive the event itself.
+
+For example, if your shop already dispatches `OrderCreated`, add a publishing method to the event **instead of** calling `Publish` separately:
 
 ```go
-replies, err := laravelnats.RequestMany[ShippingQuote](ctx, "shipping.quote", map[string]int{"items": 3},
-	laravelnats.MaxReplies(3), laravelnats.Stall(250*time.Millisecond))
-if err != nil {
-	return err
-}
-for r, err := range replies {
-	if err != nil {
-		return err
-	}
-	fmt.Println(r.Value, r.Header.Get("X-Carrier"))
-}
+func (OrderCreated) PublishOn() string { return "orders.created" }
+
+err := event.Dispatch(ctx, OrderCreated{OrderID: 42})
 ```
+
+The dashboard can keep its `Subscribe` handler. If it already has Laravel listeners for `OrderCreated`, register `laravelnats.Event[OrderCreated]("orders.created")` instead. The listener process dispatches the message locally without sending it back to NATS.
+
+Use the [transactional outbox](docs/outbox.md) to save a message with the database change that caused it. It works with both explicit publishes and publishing events. [Test the exchange](docs/testing.md) against a real server inside your test.
 
 ## Examples
 
@@ -150,15 +156,12 @@ Review [permissions](docs/production.md#permissions) before granting access. Any
 
 ## Documentation
 
-- [Configuration](docs/configuration.md) — environment variables, embedded server and direct NATS access
-- [Queues](docs/queues.md) — durability, scheduling, leases and queue sizes
-- [Cache and locks](docs/cache.md) — key storage, expiry and lock behaviour
-- [Sessions](docs/sessions.md) — encryption, expiry, logout and limits
-- [Feature flags](docs/feature-flags.md) — stored values, bulk changes and limits
-- [Messaging](docs/messaging.md) — choosing a pattern, subscriptions, replay and request/reply
-- [Transactional outbox](docs/outbox.md) — retries, delivery and database requirements
-- [Testing](docs/testing.md) — a real NATS server inside your tests
-- [Production](docs/production.md) — clusters, authentication, permissions and listener deployment
+| Start here | Guides |
+| --- | --- |
+| Laravel drivers | [Queues and workflows](docs/queues.md), [cache and locks](docs/cache.md), [sessions](docs/sessions.md), [feature flags](docs/feature-flags.md) |
+| NATS messaging | [Choose a pattern](docs/messaging.md), [durable subscriptions](docs/messaging.md#durable-subscriptions), [request and reply](docs/messaging.md#request-and-reply), [native NATS and JetStream clients](docs/configuration.md#access-the-connection) |
+| Connect the two | [Laravel events](docs/events.md), [transactional outbox](docs/outbox.md), [testing](docs/testing.md), [call the same operation from HTTP and NATS](docs/application.md) |
+| Operations | [Configuration](docs/configuration.md), [clusters and credentials](docs/production.md#clusters), [permissions](docs/production.md#permissions), [tracing](docs/production.md#trace-listener-work), [deploy the listener](docs/production.md#deploy-the-listener) |
 
 ## License
 

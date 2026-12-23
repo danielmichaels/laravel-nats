@@ -2,6 +2,18 @@
 
 Set `QUEUE_CONNECTION=nats` and run `go run . queue:work`. Your jobs use Laravel’s usual queue API. Try [immediate and delayed jobs](../examples/basic), [deduplication](../examples/dedupe) or [workflows, queued listeners, queued email and scheduled jobs](../examples/workflow).
 
+## What runs on the queue
+
+Use a Laravel job when you want a worker to do something, such as print a receipt. Use a [NATS message](messaging.md) when you want to tell other services what happened, such as `orders.placed`. A service can receive that message and queue the receipt job. Other services don't need to know how Laravel encodes the job.
+
+| In the [workflow example](../examples/workflow/main.go) | What Laravel sends to the NATS queue |
+| --- | --- |
+| `workflow.OnConnection("nats").Start(...)` | Jobs that advance the workflow, including delayed jobs that wake it after a sleep. SQLite keeps the workflow state. |
+| `laravel.ListenQueued(QueueEmailEmployee).Connection("nats")` | The job that `QueueEmailEmployee` builds from a local event. This doesn't publish the event on a NATS subject for other apps. |
+| `s.Job(SendDigest{}).OnConnection("nats").EveryThirtySeconds()` | A digest job each time Laravel's scheduler says it's due. Keep `schedule:work` running alongside the worker. |
+
+`queue:work` processes Laravel jobs. `nats:listen` runs [subscriptions and reply handlers](messaging.md#handle-messages). Run both if your app uses both. A NATS queue group such as `.Queue("receipts")` shares incoming messages among subscribers and doesn't need a Laravel queue worker.
+
 ## Durability
 
 Jobs are delivered at least once, as with the `database` driver: a job whose worker dies or stops renewing its lease runs again. For production, review the [cluster configuration](production.md#clusters) and these storage settings.
