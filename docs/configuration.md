@@ -70,15 +70,6 @@ laravelnats.Install(func(cfg *laravelnats.Config) {
 })
 ```
 
-A standalone driver takes the same callbacks in `laravelnats.QueueOptions`. It has no `Config`, so set the replicas in both callbacks:
-
-```go
-driver := laravelnats.New(nc, laravelnats.QueueOptions{
-	ConfigureStream: func(s *jetstream.StreamConfig) { s.Replicas, s.MaxBytes = 3, 2*humanize.GiByte },
-	ConfigureLeases: func(kv *jetstream.KeyValueConfig) { kv.Replicas, kv.MaxBytes = 3, 256*humanize.MiByte },
-})
-```
-
 The package warns and ignores changes to required settings. Other callback settings still apply, including storage limits.
 
 | Resource | Required settings |
@@ -148,8 +139,6 @@ Check every future, because `PublishAsync` returns no error when the stream refu
 
 Native calls skip the outbox, and they also run in the application's tests.
 
-You can also build a driver yourself with `laravelnats.New(nc, laravelnats.QueueOptions{...})` and add it to `laravel.Options.QueueConnections`.
-
 ## Upgrade from v0.9.0
 
 **If you use the outbox, run the migration before you start updated processes.** It adds the `base64` column. Without that column, every publish through the outbox fails, including JSON. Follow the [outbox instructions](outbox.md#enable-the-outbox).
@@ -163,34 +152,28 @@ These settings have new names. The old names don't compile, and the streams and 
 | `cfg.EventsStream` | `s.Name` in `ConfigureEvents` |
 | `cfg.EventsMaxAge` | `s.MaxAge` in `ConfigureEvents` |
 | `laravelnats.Options` | `laravelnats.QueueOptions` |
-| `laravelnats.Options.Replicas` | `Replicas` in both `ConfigureStream` and `ConfigureLeases` |
-| `laravelnats.Connect(url, options)` | `laravelnats.New(nc, options)` with [your own connection](#replace-connect) |
+| `*laravelnats.Package` | `laravel.Package`, returned by `laravelnats.Install` |
 
 **Move `EventsMaxAge` rather than delete it.** Without `s.MaxAge`, the events stream has no age limit. If you already set `ConfigureEvents`, add the line to that callback, because a second one replaces it.
 
 Options that only `RequestMany` or `PublishDurable` accept no longer compile with `Request` or `Publish`. If you keep options in a slice, use `[]laravelnats.RequestManyOption` for `RequestMany` and `[]laravelnats.PublishDurableOption` for `PublishDurable`.
 
-### Replace Connect
+### Replace manual queue registration
 
-`Connect` dialed on first use, tried again on each later use, and reconnected without a limit. `nats.Connect` dials at once, and by default returns an error when no server answers. To start while the server is down and keep trying, set both of these options:
+`laravelnats.New`, `laravelnats.Connect` and the concrete `laravelnats.Driver` type are gone. Remove the driver from `laravel.Options.QueueConnections`. Register `laravelnats.Install` once in `bootstrap/app.go`, or update your existing registration:
 
 ```go
-nc, err := nats.Connect(url,
-	nats.RetryOnFailedConnect(true),
-	nats.MaxReconnects(-1),
-	// the options that you passed to laravelnats.Connect
-)
-if err != nil {
-	return err
-}
-defer nc.Close()
-driver := laravelnats.New(nc, laravelnats.QueueOptions{})
+Packages: []laravel.Package{
+	laravelnats.Install(func(cfg *laravelnats.Config) {
+		cfg.Queues.Stream = "JOBS"
+		cfg.Queues.Subject = "jobs"
+		cfg.Replicas = 3
+	}),
+},
 ```
 
-Pass the NATS options that you gave to `laravelnats.Connect` to `nats.Connect` instead. Close the connection yourself when the application stops, because the driver doesn't close it.
+Keep your existing stream name, subject prefix and replica count. Move queue settings to `cfg.Queues` and `Options.Replicas` to `cfg.Replicas`. That count applies to all managed resources. To change only the queue and its leases, set `Replicas` in `cfg.Queues.ConfigureStream` and `cfg.Queues.ConfigureLeases` instead.
 
-- **`nats.Connect` returns no error while the server is down.** Until the server answers, a queue call waits up to 5 seconds and then returns an error. Calls work again after the client connects, without a restart.
-- **`RetryOnFailedConnect` needs `MaxReconnects(-1)`.** With a limit, the client closes the connection after its last try, and the driver can't open it again.
-- **Wrong credentials still close the connection.** The client stops when the server refuses the same credentials twice, and `nats.Connect` may not return that error. Check `nc.Status()` and `nc.LastError()`, or set `nats.ClosedHandler`.
+Set `NATS_URL` to your servers and move client options to `cfg.NATSOptions`. Laravel opens the shared connection on first use and closes it on shutdown. Use `QUEUE_CONNECTION=nats` and replace any custom connection name with `nats`. The package no longer supports multiple independently configured NATS queue connections in one application.
 
 [Back to laravel-nats](../README.md)

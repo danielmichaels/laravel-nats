@@ -83,10 +83,11 @@ func TestTheDriverUsesTheConfiguredStreamAndBucket(t *testing.T) {
 			cfg.TTL = 30 * time.Minute
 		},
 	}
-	d := New(mustConnect(t, runServer(t).ClientURL()), options)
+	nc := mustConnect(t, runServer(t).ClientURL())
+	d := newDriver(&conn{nc: nc}, options, 0)
 	queuetest.TestDriver(t, d)
 
-	again := New(d.backend.nc, options)
+	again := newDriver(d.conn, options, 0)
 	if _, err := again.ready(t.Context()); err != nil {
 		t.Fatalf("a second start with the same configuration returned %v", err)
 	}
@@ -116,9 +117,9 @@ func TestTheDriverUsesTheConfiguredStreamAndBucket(t *testing.T) {
 func TestEachStartAppliesTheConfigurationWithoutReplacingTheStream(t *testing.T) {
 	limited := testDriver(t, queue.Lease, QueueOptions{ConfigureStream: func(cfg *jetstream.StreamConfig) { cfg.MaxBytes = 1 << 20 }})
 	push(t, limited, "q", "kept", 0)
-	nc, js := limited.backend.nc, limited.backend.js
+	js := limited.backend.js
 	start := func(options QueueOptions) error {
-		_, err := New(nc, options).ready(t.Context())
+		_, err := newDriver(limited.conn, options, 0).ready(t.Context())
 		return err
 	}
 	stream := func() jetstream.StreamConfig {

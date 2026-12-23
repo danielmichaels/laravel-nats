@@ -36,7 +36,7 @@ const duplicateWindow = 5 * time.Minute
 // requestTimeout bounds a request to the server when ctx has no deadline.
 const requestTimeout = 5 * time.Second
 
-// QueueOptions configures a [Driver].
+// QueueOptions configures the nats queue connection through [Config.Queues].
 type QueueOptions struct {
 	// Stream is the JetStream stream that keeps every queue's jobs. It
 	// defaults to LARAVEL_QUEUES with reservations in LARAVEL_LEASES.
@@ -60,7 +60,7 @@ type QueueOptions struct {
 	ConfigureLeases func(*jetstream.KeyValueConfig)
 }
 
-// Driver is a NATS JetStream [queue.Driver], [queue.BulkPusher], and
+// driver is a NATS JetStream [queue.Driver], [queue.BulkPusher], and
 // [queue.Sizer].
 //
 // One work-queue stream keeps the jobs of all queues. Each queue has a
@@ -69,7 +69,7 @@ type QueueOptions struct {
 // due. A key-value bucket records which delivery of each job holds its
 // reservation, because the server accepts an acknowledgement from any
 // delivery of a message.
-type Driver struct {
+type driver struct {
 	// stream and leases are the configurations of the stream and the lease
 	// bucket, after QueueOptions.ConfigureStream and
 	// QueueOptions.ConfigureLeases.
@@ -99,15 +99,6 @@ type backend struct {
 	consumers sync.Map
 }
 
-// New returns a [*Driver] that uses nc. The caller remains responsible for
-// closing nc. The driver creates or updates its stream, bucket, and
-// consumers on first use, and needs nats-server 2.14 or later. It keeps the
-// replicas of an existing stream or bucket, and gives a new one 1. To change
-// them, set Replicas in both ConfigureStream and ConfigureLeases.
-func New(nc *nats.Conn, options QueueOptions) *Driver {
-	return newDriver(&conn{connect: func() (*nats.Conn, error) { return nc, nil }}, options, 0)
-}
-
 // dial returns a conn that connects to the NATS servers at url and
 // reconnects without limit, unless natsOptions set nats.MaxReconnects. By
 // default the client closes the connection for good when a server rejects its
@@ -115,18 +106,18 @@ func New(nc *nats.Conn, options QueueOptions) *Driver {
 func dial(url string, natsOptions ...nats.Option) *conn {
 	natsOptions = append([]nats.Option{nats.MaxReconnects(-1), nats.IgnoreAuthErrorAbort()}, natsOptions...)
 
-	return &conn{connect: func() (*nats.Conn, error) { return nats.Connect(url, natsOptions...) }, options: natsOptions, owns: true}
+	return &conn{connect: func() (*nats.Conn, error) { return nats.Connect(url, natsOptions...) }, options: natsOptions}
 }
 
 // Close closes the connection that the package made, and stops the shared
 // embedded server if this process runs it. The application closes each
 // queue driver when it closes, so the driver closes the connection that the
 // package's other features share.
-func (d *Driver) Close() error {
+func (d *driver) Close() error {
 	return d.conn.Close()
 }
 
-func newDriver(c *conn, options QueueOptions, replicas int) *Driver {
+func newDriver(c *conn, options QueueOptions, replicas int) *driver {
 	if options.Stream == "" {
 		options.Stream = "LARAVEL_QUEUES"
 	}
@@ -174,12 +165,12 @@ func newDriver(c *conn, options QueueOptions, replicas int) *Driver {
 		}
 	}
 
-	return &Driver{stream: stream, leases: leases, subject: options.Subject, blockFor: options.BlockFor, lease: queue.Lease, conn: c}
+	return &driver{stream: stream, leases: leases, subject: options.Subject, blockFor: options.BlockFor, lease: queue.Lease, conn: c}
 }
 
 // ready connects and sets up the stream and the bucket the first time it
 // is called.
-func (d *Driver) ready(ctx context.Context) (*backend, error) {
+func (d *driver) ready(ctx context.Context) (*backend, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.backend != nil {
@@ -237,7 +228,7 @@ func (d *Driver) ready(ctx context.Context) (*backend, error) {
 // check makes the next call set up the stream and the bucket again when err
 // says that one no longer exists, such as after someone deleted it. A read
 // from a deleted bucket gets no responders.
-func (d *Driver) check(b *backend, err error) {
+func (d *driver) check(b *backend, err error) {
 	if !streamGone(err) && !errors.Is(err, nats.ErrNoResponders) {
 		return
 	}
@@ -367,7 +358,7 @@ func sameSubjects(a, b []string) bool {
 // The consumer that reserves a queue's jobs is named after the queue's
 // token, and the one Sizes counts delayed jobs with has the suffix
 // =delayed, which no token has.
-func (d *Driver) consumer(ctx context.Context, b *backend, durable, filter string) (jetstream.Consumer, error) {
+func (d *driver) consumer(ctx context.Context, b *backend, durable, filter string) (jetstream.Consumer, error) {
 	if c, ok := b.consumers.Load(durable); ok {
 		return c.(jetstream.Consumer), nil
 	}
@@ -390,7 +381,7 @@ func (d *Driver) consumer(ctx context.Context, b *backend, durable, filter strin
 // consumerInfo returns the state of a consumer that consumer creates. When
 // it fails, the next call creates the consumer again if the server deleted
 // it.
-func (d *Driver) consumerInfo(ctx context.Context, b *backend, durable, filter string) (*jetstream.ConsumerInfo, error) {
+func (d *driver) consumerInfo(ctx context.Context, b *backend, durable, filter string) (*jetstream.ConsumerInfo, error) {
 	c, err := d.consumer(ctx, b, durable, filter)
 	if err != nil {
 		return nil, err
@@ -407,7 +398,7 @@ func (d *Driver) consumerInfo(ctx context.Context, b *backend, durable, filter s
 // Push stores payload on queue so it becomes available after delay. A
 // delayed job is a message schedule that the server publishes to the queue
 // when it comes due, so it is never delivered early.
-func (d *Driver) Push(ctx context.Context, name string, payload []byte, delay time.Duration) (err error) {
+func (d *driver) Push(ctx context.Context, name string, payload []byte, delay time.Duration) (err error) {
 	b, err := d.ready(ctx)
 	if err != nil {
 		return err
@@ -430,7 +421,7 @@ func (d *Driver) Push(ctx context.Context, name string, payload []byte, delay ti
 // subject. It gives the job's deduplication ID to the stream, scoped to the
 // queue because one stream holds every queue. The server removes the ID
 // from a delayed job when the job comes due.
-func (d *Driver) jobMessage(queue, subject string, payload []byte) *nats.Msg {
+func (d *driver) jobMessage(queue, subject string, payload []byte) *nats.Msg {
 	msg := nats.NewMsg(subject)
 	msg.Data = payload
 	var p struct {
@@ -447,7 +438,7 @@ func (d *Driver) jobMessage(queue, subject string, payload []byte) *nats.Msg {
 // available to workers. If ctx has no deadline, PushBulk fails when the
 // server stops acknowledging jobs for 5 seconds. The server may have stored
 // some of the jobs when PushBulk returns an error.
-func (d *Driver) PushBulk(ctx context.Context, name string, payloads [][]byte) (err error) {
+func (d *driver) PushBulk(ctx context.Context, name string, payloads [][]byte) (err error) {
 	b, err := d.ready(ctx)
 	if err != nil {
 		return err
@@ -492,7 +483,7 @@ func stored(ctx context.Context, ack jetstream.PubAckFuture) error {
 // waits until a job is pushed to one of the queues, BlockFor elapses, or
 // ctx is canceled. A job that comes due from a delay or a release doesn't
 // end the wait early.
-func (d *Driver) Reserve(ctx context.Context, queues []string) (_ queue.Reserved, err error) {
+func (d *driver) Reserve(ctx context.Context, queues []string) (_ queue.Reserved, err error) {
 	if len(queues) == 0 {
 		return nil, nil
 	}
@@ -536,7 +527,7 @@ func (d *Driver) Reserve(ctx context.Context, queues []string) (_ queue.Reserved
 }
 
 // take claims a job from the first queue that has one, without waiting.
-func (d *Driver) take(ctx context.Context, b *backend, queues []string) (queue.Reserved, error) {
+func (d *driver) take(ctx context.Context, b *backend, queues []string) (queue.Reserved, error) {
 	for _, name := range queues {
 		c, err := d.consumer(ctx, b, token(name), d.jobs(name))
 		if err != nil {
@@ -598,7 +589,7 @@ func next(ctx context.Context, c jetstream.Consumer) (jetstream.Msg, error) {
 // claim records that this delivery of msg holds the job's reservation. It
 // returns nil when the delivery is stale: a later delivery holds the job,
 // or an earlier one deleted it before its lease ran out.
-func (d *Driver) claim(ctx context.Context, b *backend, name string, msg jetstream.Msg, fetched time.Time) (*job, error) {
+func (d *driver) claim(ctx context.Context, b *backend, name string, msg jetstream.Msg, fetched time.Time) (*job, error) {
 	meta, err := msg.Metadata()
 	if err != nil {
 		return nil, err
@@ -646,7 +637,7 @@ func (d *Driver) claim(ctx context.Context, b *backend, name string, msg jetstre
 // Clear deletes every pending, delayed, and reserved job on queue and
 // returns how many it deleted. Reservations of the deleted jobs end, so
 // their Renew, Delete, and Release return false.
-func (d *Driver) Clear(ctx context.Context, name string) (_ int64, err error) {
+func (d *driver) Clear(ctx context.Context, name string) (_ int64, err error) {
 	b, err := d.ready(ctx)
 	if err != nil {
 		return 0, err
@@ -671,7 +662,7 @@ func (d *Driver) Clear(ctx context.Context, name string) (_ int64, err error) {
 // jobs with expired leases count as Reserved while awaiting redelivery.
 // OldestPending excludes them, and Pending can be zero even when a worker
 // can reserve a job immediately.
-func (d *Driver) Sizes(ctx context.Context, name string) (_ queue.Sizes, err error) {
+func (d *driver) Sizes(ctx context.Context, name string) (_ queue.Sizes, err error) {
 	b, err := d.ready(ctx)
 	if err != nil {
 		return queue.Sizes{}, err
@@ -715,11 +706,11 @@ func (d *Driver) Sizes(ctx context.Context, name string) (_ queue.Sizes, err err
 	return sizes, nil
 }
 
-func (d *Driver) jobs(name string) string {
+func (d *driver) jobs(name string) string {
 	return d.subject + ".jobs." + escapeDotted(name)
 }
 
-func (d *Driver) delayed(name string) string {
+func (d *driver) delayed(name string) string {
 	return d.subject + ".delayed." + escapeDotted(name)
 }
 
@@ -731,7 +722,7 @@ func token(name string) string {
 
 // purge deletes the messages of stream on subject and returns how many it
 // deleted.
-func (d *Driver) purge(ctx context.Context, nc *nats.Conn, stream, subject string) (int64, error) {
+func (d *driver) purge(ctx context.Context, nc *nats.Conn, stream, subject string) (int64, error) {
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
 	req, err := json.Marshal(map[string]string{"filter": subject})

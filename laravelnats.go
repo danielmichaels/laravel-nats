@@ -179,22 +179,19 @@ type Config struct {
 // bucketName matches the names that a key-value bucket may have.
 var bucketName = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 
-// Package installs the nats queue connection.
-type Package struct {
+type natsPackage struct {
 	configure []func(cfg *Config)
 }
 
-// Install returns the package. Each configure function changes the
-// settings that the package read from the environment.
-func Install(configure ...func(cfg *Config)) *Package {
-	return &Package{configure: configure}
+// Install returns the Laravel package that registers the nats queue
+// connection, cache, session and feature stores. Each configure function
+// runs after the package reads the environment. The application connects
+// on first use and closes the shared connection on shutdown.
+func Install(configure ...func(cfg *Config)) laravel.Package {
+	return &natsPackage{configure: configure}
 }
 
-// Register adds the nats queue connection, and the cache, session, and
-// feature stores. It checks the
-// settings but doesn't connect: each connects when the application first
-// uses it.
-func (p *Package) Register(app *laravel.Registrar) error {
+func (p *natsPackage) Register(app *laravel.Registrar) error {
 	env := app.Env()
 	cfg := Config{
 		URL:           env.String("NATS_URL", ""),

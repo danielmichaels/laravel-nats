@@ -14,14 +14,14 @@ import (
 
 const shortLease = time.Second
 
-func push(t *testing.T, d *Driver, name, payload string, delay time.Duration) {
+func push(t *testing.T, d *driver, name, payload string, delay time.Duration) {
 	t.Helper()
 	if err := d.Push(t.Context(), name, []byte(payload), delay); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func reserve(t *testing.T, d *Driver, queues ...string) queue.Reserved {
+func reserve(t *testing.T, d *driver, queues ...string) queue.Reserved {
 	t.Helper()
 	job, err := d.Reserve(t.Context(), queues)
 	if err != nil {
@@ -32,7 +32,7 @@ func reserve(t *testing.T, d *Driver, queues ...string) queue.Reserved {
 }
 
 // eventually reserves a job from queues within four seconds.
-func eventually(t *testing.T, d *Driver, queues ...string) queue.Reserved {
+func eventually(t *testing.T, d *driver, queues ...string) queue.Reserved {
 	t.Helper()
 	for deadline := time.Now().Add(4 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
 		if job := reserve(t, d, queues...); job != nil {
