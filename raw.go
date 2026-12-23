@@ -13,9 +13,11 @@ import (
 //	laravelnats.Subscribe("sensors.{id}", func(ctx context.Context, body laravelnats.Raw) error { ... })
 //
 // [Publish], [PublishDurable], [Request], [RequestMany], [Subscribe], [Reply]
-// and [ReplyMany] take it wherever they take a JSON value. A Raw inside another
-// value is encoded as JSON, like any []byte. Strict has no effect on it. An
-// empty Raw from [ReplyMany] looks like the end marker to [UntilEmpty].
+// and [ReplyMany] take it wherever they take a JSON value. Only the type Raw
+// itself does this: a *Raw, or a Raw inside another value, is JSON, like any
+// []byte. Strict has no effect on it. An empty Raw from [ReplyMany] looks like
+// the end marker to [UntilEmpty], so to send one, mark the end with a header
+// and stop at it with [Sentinel].
 type Raw []byte
 
 func encodeBody(v any) ([]byte, error) {

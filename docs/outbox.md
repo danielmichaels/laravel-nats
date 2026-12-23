@@ -14,6 +14,12 @@ If you already use the outbox, run the migration with the new package before sta
 
 The release after v0.9.0 adds a `base64` column, for [`Raw`](messaging.md#send-and-receive-messages-that-arent-json) bodies that a text column can't hold. Run the migration before starting updated processes, and upgrade all relay processes before publishing such bodies in a transaction. An older relay sends their base64 text.
 
+**Before you roll back to a version that doesn't know the `base64` column, drain those rows.** An older relay publishes their base64 text and deletes them. Stop publishing binary bodies in transactions, keep the updated relays running, and wait until no such row is left. A row that failed to publish can wait up to an hour for its next try:
+
+```sql
+SELECT COUNT(*) FROM nats_outbox WHERE base64 = TRUE;
+```
+
 Try the [SQLite example](../examples/outbox) to place an order while NATS is down and watch the message arrive when NATS comes back.
 
 ## What happens on commit

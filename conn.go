@@ -169,6 +169,10 @@ func Connection(ctx context.Context) (*nats.Conn, error) {
 // stores, or asynchronous publishes. As with [Connection], its publishes skip
 // the outbox and also run in the application's tests. JetStream panics if the
 // application doesn't install the package.
+//
+// Each call returns a new client. After an asynchronous publish, call its
+// CleanupPublisher when you finish, or its subscription for acknowledgements
+// stays on the shared connection.
 func JetStream(ctx context.Context) (jetstream.JetStream, error) {
 	c := laravel.ServicesOf[*conn](ctx)
 	nc, err := c.get()

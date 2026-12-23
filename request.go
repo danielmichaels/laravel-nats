@@ -247,8 +247,8 @@ func Sentinel(match func(*nats.Msg) bool) RequestOption {
 	})
 }
 
-// RequestMany sends one JSON request and returns a single-use iterator over
-// replies in arrival order. Like [Request], it requires Config.PublishInTests
+// RequestMany sends one request, in JSON or as a [Raw], and returns a
+// single-use iterator over replies in arrival order. Like [Request], it requires Config.PublishInTests
 // in tests. A service or decoding error affects only that reply. Cancellation
 // and transport errors (including nats.ErrNoResponders) yield a final error.
 // [MaxReplies], [Stall] and [Sentinel] end iteration without an error. The
@@ -379,8 +379,8 @@ func Reply[Req, Resp any](subject string, handle func(ctx context.Context, req R
 	})}
 }
 
-// ReplyMany sends each value from handle as a separate JSON reply. The first
-// error ends the stream with a service error. An empty message follows even
+// ReplyMany sends each value from handle as a separate reply, in JSON or as
+// a [Raw]. The first error ends the stream with a service error. An empty message follows even
 // an empty or failed stream. Use [UntilEmpty] to stop reading at that marker.
 // Like [Reply], it defaults to the NATS micro group "q".
 // The caller's cancellation doesn't stop the handler.

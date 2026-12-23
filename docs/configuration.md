@@ -125,19 +125,27 @@ js, err := laravelnats.JetStream(ctx)
 if err != nil {
 	return err
 }
-for _, reading := range readings {
-	if _, err := js.PublishAsync("readings.imported", reading); err != nil {
+defer js.CleanupPublisher()
+acks := make([]jetstream.PubAckFuture, len(readings))
+for i, reading := range readings {
+	if acks[i], err = js.PublishAsync("readings.imported", reading); err != nil {
 		return err
 	}
 }
-select {
-case <-js.PublishAsyncComplete():
-case <-ctx.Done():
-	return ctx.Err()
+for _, ack := range acks {
+	select {
+	case <-ack.Ok():
+	case err := <-ack.Err():
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 ```
 
-Check each returned future if you need to know which messages the stream refused. Native calls skip the outbox, and they also run in the application's tests.
+Check every future, because `PublishAsync` returns no error when the stream refuses a message, and `PublishAsyncComplete` doesn't report one. Each call of `JetStream` returns a new client. After its first asynchronous publish, a client keeps a subscription for acknowledgements until you call `CleanupPublisher`. Call it when you finish, because it also fails publishes that are still waiting.
+
+Native calls skip the outbox, and they also run in the application's tests.
 
 You can also build a driver yourself with `laravelnats.New(nc, laravelnats.Options{...})` and add it to `laravel.Options.QueueConnections`.
 
