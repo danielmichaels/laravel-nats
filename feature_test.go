@@ -2,11 +2,13 @@ package laravelnats
 
 import (
 	"bytes"
+	"context"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
@@ -30,7 +32,8 @@ func featureStores(t *testing.T, n int) []*featureStore {
 }
 
 func TestFeatureNamesAfterDeletionBetweenPages(t *testing.T) {
-	ctx := t.Context()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
 	s := featureStores(t, 1)[0]
 	js, stream, err := s.ready(ctx)
 	if err != nil {

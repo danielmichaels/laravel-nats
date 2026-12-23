@@ -2,7 +2,6 @@ package laravelnats
 
 import (
 	"fmt"
-	"net"
 	"strings"
 	"testing"
 	"time"
@@ -18,41 +17,20 @@ import (
 // runCluster starts a three-node JetStream cluster for the test.
 func runCluster(t *testing.T) []*server.Server {
 	t.Helper()
-	ports := make([]int, 3)
-	var routes []string
-	for i := range ports {
-		l, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		ports[i] = l.Addr().(*net.TCPAddr).Port
-		_ = l.Close()
-		routes = append(routes, fmt.Sprintf("nats://127.0.0.1:%d", ports[i]))
-	}
 	var nodes []*server.Server
-	for i, port := range ports {
-		s, err := server.NewServer(&server.Options{
-			ServerName: fmt.Sprintf("n%d", i+1),
-			Host:       "127.0.0.1",
-			Port:       -1,
-			JetStream:  true,
-			StoreDir:   t.TempDir(),
-			NoLog:      true,
-			NoSigs:     true,
-			Cluster:    server.ClusterOpts{Name: "laravel", Host: "127.0.0.1", Port: port},
-			Routes:     server.RoutesFromStr(strings.Join(routes, ",")),
+	// A node needs a route to form a cluster. Nothing answers the first
+	// node's, and the others find each other through it.
+	route := "nats://127.0.0.1:1"
+	for i := range 3 {
+		s := runServer(t, func(opts *server.Options) {
+			opts.ServerName = fmt.Sprintf("n%d", i+1)
+			opts.Cluster = server.ClusterOpts{Name: "laravel", Host: "127.0.0.1", Port: -1}
+			opts.Routes = server.RoutesFromStr(route)
 		})
-		if err != nil {
-			t.Fatal(err)
+		if i == 0 {
+			route = "nats://" + s.ClusterAddr().String()
 		}
-		go s.Start()
-		t.Cleanup(s.Shutdown)
 		nodes = append(nodes, s)
-	}
-	for _, s := range nodes {
-		if !s.ReadyForConnections(20 * time.Second) {
-			t.Fatal("nats-server didn't start")
-		}
 	}
 
 	return nodes
