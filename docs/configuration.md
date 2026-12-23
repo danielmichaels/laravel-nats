@@ -2,9 +2,9 @@
 
 Register `laravelnats.Install()` in [bootstrap/app.go](../README.md#installation). Set `QUEUE_CONNECTION=nats` for jobs, `CACHE_STORE=nats` for the cache, `SESSION_DRIVER=nats` for sessions and `FEATURE_STORE=nats` for feature flags. Each works without the others, and messaging works with any of them or none.
 
-**Keep the `nats` queue connection registered, even if you only use messaging or a store.** Laravel calls the queue driver's `Close` method from `App.Close()` to close the shared NATS connection. If this process started the shared embedded server, the driver also stops it and releases the storage lock.
+`App.Close()` closes the shared NATS connection. If this process started the shared embedded server, it also stops the server and releases the storage lock. This works with any default queue, such as `QUEUE_CONNECTION=sync`, and when you replace the `nats` queue connection with your own.
 
-You can set `QUEUE_CONNECTION=sync` or choose another default. Give custom drivers a different connection name. Replacing `nats` in `laravel.Options.QueueConnections` or in `Options.Register` bypasses cleanup and can leave the embedded port and storage lock in use after `App.Close()`.
+**Don't use the queue connection name `nats-shutdown`.** The package registers it so that Laravel always closes the shared connection.
 
 ## Environment variables
 
