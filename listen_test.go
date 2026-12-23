@@ -2,7 +2,6 @@ package laravelnats
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -1193,10 +1192,18 @@ func TestDurablesReadAStreamThatWasDeletedAndCreatedAgain(t *testing.T) {
 func TestAListenerReadsAConsumerThatAnotherProcessCreatedAgain(t *testing.T) {
 	s := runServer(t)
 	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, eventSubjects("prices.>"))
-	var got atomic.Int64
-	listen(t, s, client, Subscribe("prices.changed", func(_ context.Context, o order) error { got.Add(int64(o.N)); return nil }).Durable("prices"))
-	nc := connect(t, s)
-	js, err := jetstream.New(nc)
+	release := make(chan struct{})
+	free := sync.OnceFunc(func() { close(release) })
+	var last atomic.Bool
+	listen(t, s, client, Subscribe("prices.changed", func(_ context.Context, o order) error {
+		<-release
+		if o.N == 100 {
+			last.Store(true)
+		}
+		return nil
+	}).Concurrency(2).Durable("prices"))
+	t.Cleanup(free)
+	js, err := jetstream.New(connect(t, s))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1204,19 +1211,22 @@ func TestAListenerReadsAConsumerThatAnotherProcessCreatedAgain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	create, err := json.Marshal(map[string]any{"stream_name": "LARAVEL_EVENTS", "config": consumer.CachedInfo().Config})
-	if err != nil {
+	// The third message waits for a free handler, so the listener learns of
+	// the deletion only after release.
+	send(t, s, "prices.changed", `{"n":1}`, `{"n":2}`, `{"n":3}`)
+	waitFor(t, func() bool {
+		info, err := consumer.Info(t.Context())
+		return err == nil && info.NumAckPending == 3 && info.NumWaiting == 1
+	})
+	if err := js.DeleteConsumer(t.Context(), "LARAVEL_EVENTS", "prices"); err != nil {
 		t.Fatal(err)
 	}
-	// Send both requests at once, so the listener can't check in between.
-	if err := nc.PublishRequest("$JS.API.CONSUMER.DELETE.LARAVEL_EVENTS.prices", nc.NewInbox(), nil); err != nil {
+	if _, err := js.CreateConsumer(t.Context(), "LARAVEL_EVENTS", consumer.CachedInfo().Config); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := nc.Request("$JS.API.CONSUMER.DURABLE.CREATE.LARAVEL_EVENTS.prices", create, 5*time.Second); err != nil {
-		t.Fatal(err)
-	}
-	send(t, s, "prices.changed", `{"n":1}`)
-	waitFor(t, func() bool { return got.Load() == 1 })
+	free()
+	send(t, s, "prices.changed", `{"n":100}`)
+	waitFor(t, last.Load)
 }
 
 func startAt(t time.Time) func(*jetstream.ConsumerConfig) {
