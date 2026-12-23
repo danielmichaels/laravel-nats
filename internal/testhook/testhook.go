@@ -26,3 +26,7 @@ var Listen func(ctx context.Context, services []string, ready func(), handled fu
 // Relaying reports whether the application carried by ctx is publishing
 // messages from its outbox.
 var Relaying func(ctx context.Context) bool
+
+// Disconnect sends what the application carried by ctx has buffered and closes
+// its connection.
+var Disconnect func(ctx context.Context)

@@ -347,3 +347,20 @@ func TestRecordedMessagesCanBeCountedAndFiltered(t *testing.T) {
 	s.wait = 20 * time.Millisecond
 	assertFails(t, s, "not 26:", func() { s.AssertPublishedTimes("orders", 26) })
 }
+
+type cancelsWhenEncoded struct{ cancel func() }
+
+func (c cancelsWhenEncoded) MarshalJSON() ([]byte, error) {
+	c.cancel()
+	return []byte("1"), nil
+}
+
+func TestARequestCancelledBeforeItIsSentIsNotRecorded(t *testing.T) {
+	client := shop(t)
+	s := New(t, client)
+	ctx, cancel := context.WithCancel(client.Context())
+	if _, err := laravelnats.Request[int](ctx, "cancelled", cancelsWhenEncoded{cancel}); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	s.AssertNotPublished[laravelnats.Raw]("cancelled")
+}

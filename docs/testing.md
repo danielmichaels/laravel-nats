@@ -24,7 +24,7 @@ func TestAPaidOrderIsShipped(t *testing.T) {
 Call `natstest.New` before the application uses NATS. It keeps your streams, subscriptions, outbox, inbox prefix and `NATSOptions`, with these differences:
 
 - Your server addresses, credentials, TLS, JetStream domain and API prefix don't apply. The application still checks them when it boots, so a missing credentials file fails before `natstest.New`.
-- Each stream, bucket and consumer has one replica, whatever `Replicas` says.
+- Each stream, bucket and consumer that the package manages has one replica, whatever `Replicas` says. So has one that you create directly on `laravelnats.JetStream(ctx)`. A consumer that you create on a `jetstream.Stream` keeps its `Replicas`, and more than one fails on the single server.
 
 Each test gets its own empty server, and the queue, cache and session stores use it too when the test selects the `nats` driver.
 

@@ -7,6 +7,7 @@ import (
 	"io"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
@@ -26,6 +27,15 @@ func init() {
 		c.outboxMu.Lock()
 		defer c.outboxMu.Unlock()
 		return c.relaying
+	}
+	testhook.Disconnect = func(ctx context.Context) {
+		c := laravel.ServicesOf[*conn](ctx)
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.nc != nil {
+			_ = c.nc.FlushTimeout(time.Second)
+			c.nc.Close()
+		}
 	}
 }
 

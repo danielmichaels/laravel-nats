@@ -120,9 +120,12 @@ func Request[T any](ctx context.Context, subject string, req any, opts ...Reques
 	}
 	ctx, cancel := requestContext(ctx)
 	defer cancel()
+	ended := ctx.Err()
 	reply, err := nc.RequestMsgWithContext(ctx, msg)
-	// Any other error means that the request didn't leave the client.
-	if o.sent != nil && (err == nil || errors.Is(err, nats.ErrNoResponders) || ctx.Err() != nil) {
+	// The request left the client if it got an answer, or if ctx ended while
+	// it waited for one.
+	if o.sent != nil && (err == nil || errors.Is(err, nats.ErrNoResponders) ||
+		ended == nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded))) {
 		o.sent(msg)
 	}
 	if err != nil {

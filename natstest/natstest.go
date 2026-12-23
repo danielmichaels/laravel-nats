@@ -69,7 +69,8 @@ type handled struct {
 //
 // The application keeps its streams, consumers, inbox prefix and connection
 // options. Its server addresses, credentials, TLS, JetStream domain and API
-// prefix don't apply, and each stream, bucket and consumer has one replica.
+// prefix don't apply. Each stream, bucket and consumer that the package manages,
+// or that is created directly on [laravelnats.JetStream], has one replica.
 //
 // Call New before the application uses NATS. Read or publish as another NATS
 // client would with [laravelnats.Connection] and [laravelnats.JetStream], which
@@ -93,6 +94,9 @@ func New(t testing.TB, client interface{ Context() context.Context }) *Server {
 		if !s.outboxIdle() {
 			t.Errorf("natstest: the outbox was still publishing %s after the test", s.wait)
 		}
+		// The application closes its connection only after the server stops,
+		// which would log a warning.
+		testhook.Disconnect(client.Context())
 		s.server.Shutdown()
 		s.server.WaitForShutdown()
 	})
