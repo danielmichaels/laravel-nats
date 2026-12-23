@@ -51,6 +51,8 @@ The outbox makes sure the message of a saved order is sent. It does not stop you
 | Retries without a unique reference | **2** | **2** |
 | Retries with the same unique reference, also used as the message ID | 1 | 1 |
 
+**Only retries need a unique reference.** Without a retry, the outbox does not save a second order. But retries are easy to miss: a user can click again, and a queued job or an HTTP client can try again on its own.
+
 To make a retry safe:
 
 1. Give each order a reference before the first attempt, such as an ID from the client. Reuse it on every attempt.
