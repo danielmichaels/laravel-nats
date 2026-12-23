@@ -104,7 +104,7 @@ func TestPublishInTestsNeedsANamedServer(t *testing.T) {
 		_, err := laravel.New(laravel.Options{Config: cfg, Env: config.NewEnv(env), Packages: packages})
 		return err
 	}
-	for _, url := range []string{"", ",", " , , ", " "} {
+	for _, url := range []string{"", ",", " , , ", " ", "nats://", ":4222", "nats://user:secret@:4222", "nats://127.0.0.1:1, nats://"} {
 		for name, err := range map[string]error{
 			"NATS_URL": start(config.Testing, map[string]string{"NATS_URL": url}),
 			"cfg.URL":  start(config.Testing, nil, func(cfg *Config) { cfg.URL = url }),
@@ -117,6 +117,7 @@ func TestPublishInTestsNeedsANamedServer(t *testing.T) {
 	for name, err := range map[string]error{
 		"NATS_URL":               start(config.Testing, map[string]string{"NATS_URL": "nats://127.0.0.1:1"}),
 		"cfg.URL":                start(config.Testing, nil, func(cfg *Config) { cfg.URL = "nats://127.0.0.1:1" }),
+		"no scheme":              start(config.Testing, map[string]string{"NATS_URL": "localhost:1"}),
 		"a blank and an address": start(config.Testing, map[string]string{"NATS_URL": ",nats://127.0.0.1:1"}),
 		"cfg.Embedded":           start(config.Testing, nil, func(cfg *Config) { cfg.Embedded = runServer(t) }),
 		"production":             start(config.Production, nil),

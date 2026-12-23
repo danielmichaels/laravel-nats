@@ -16,12 +16,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"regexp"
 	"slices"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
@@ -243,11 +243,8 @@ func (p *Package) Register(app *laravel.Registrar) error {
 	url := cfg.URL
 	shared := cfg.URL == "" && cfg.Embedded == nil
 	var e *embedded
-	// The client skips blank entries, and a list with no other entry means port
-	// 4222 on this machine.
-	named := cfg.Embedded != nil || strings.ContainsFunc(cfg.URL, func(r rune) bool { return r != ',' && !unicode.IsSpace(r) })
-	if cfg.PublishInTests && !named && app.Config().App.Env == config.Testing {
-		return errors.New("laravelnats: Config.PublishInTests needs a server, or tests could publish to a development server: remove it and use natstest, or set NATS_URL or Config.Embedded")
+	if cfg.PublishInTests && !cfg.namesServer() && app.Config().App.Env == config.Testing {
+		return errors.New("laravelnats: Config.PublishInTests needs a server, or tests could publish to a development server: remove it and use natstest, or set Config.Embedded, or NATS_URL with a host in each address")
 	}
 	if shared {
 		if cfg.authenticates() {
@@ -374,6 +371,32 @@ func (cfg Config) apiPrefix() (string, error) {
 	}
 
 	return prefix, nil
+}
+
+// namesServer reports whether cfg names each server that the client can
+// connect to. For an address without a host, and for a list with only blank
+// entries, the client connects to this machine, on port 4222 by default.
+func (cfg Config) namesServer() bool {
+	if cfg.Embedded != nil {
+		return true
+	}
+	named := false
+	for address := range strings.SplitSeq(cfg.URL, ",") {
+		address = strings.TrimSpace(address)
+		if address == "" {
+			continue
+		}
+		if !strings.Contains(address, "://") {
+			address = "nats://" + address
+		}
+		// The client refuses an address that doesn't parse.
+		if u, err := url.Parse(address); err == nil && u.Hostname() == "" {
+			return false
+		}
+		named = true
+	}
+
+	return named
 }
 
 // authenticates reports whether cfg sets credentials or TLS.
