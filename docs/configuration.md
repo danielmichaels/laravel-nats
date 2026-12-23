@@ -143,6 +143,11 @@ Native calls skip the outbox, and they also run in the application's tests.
 
 **If you use the outbox, run the migration before you start updated processes.** It adds the `base64` column. Without that column, every publish through the outbox fails, including JSON. Follow the [outbox instructions](outbox.md#enable-the-outbox).
 
+**Stop every old process before you start updated ones.** Two changes don't work across versions:
+
+- Old and new queue workers don't see each other's reservations. A job whose lease runs out while both run can run twice.
+- With the [embedded server](#embedded-server), an updated process refuses to connect to a server that an old process runs, even with the same directory. It also refuses another application's server and your own `nats-server`. Set `NATS_EMBEDDED_PORT` or `NATS_URL` for those.
+
 These settings have new names. The old names don't compile, and the streams and buckets don't change.
 
 | v0.9.0 | Now |
@@ -157,6 +162,12 @@ These settings have new names. The old names don't compile, and the streams and 
 **Move `EventsMaxAge` rather than delete it.** Without `s.MaxAge`, the events stream has no age limit. If you already set `ConfigureEvents`, add the line to that callback, because a second one replaces it.
 
 Options that only `RequestMany` or `PublishDurable` accept no longer compile with `Request` or `Publish`. If you keep options in a slice, use `[]laravelnats.RequestManyOption` for `RequestMany` and `[]laravelnats.PublishDurableOption` for `PublishDurable`.
+
+### Check your events and tests
+
+- **An event's message is fixed at dispatch.** In a transaction without the outbox, v0.9.0 built the message after the commit, so it included changes that listeners made to the event. Make those changes before you dispatch.
+- **Tests that don't send messages still check them.** An invalid subject, or a value that can't be encoded, now returns an error instead of `nil`.
+- **`PublishInTests` needs a server.** The application refuses to start its tests unless you set `NATS_URL`, `cfg.URL` or `cfg.Embedded`. To test messaging without a server of your own, use [`natstest`](testing.md) instead.
 
 ### Replace Subject and Params
 
@@ -178,7 +189,7 @@ subject, err := invoices.Build(InvoiceSubject{Account: "7"})
 
 To publish a message that holds the values, tag its fields and [let the publish fill the subject](messaging.md#put-event-fields-in-the-subject).
 
-**Patterns whose names are known only at run time have no replacement.** Build that subject yourself, and refuse a value that is empty or contains a dot. A value such as `7.eu` adds a token, and the subject is still valid.
+**Patterns whose names are known only at run time have no replacement.** Build that subject yourself, and check each value first. Refuse an empty value, and one that contains a dot, `*`, `>`, a brace, whitespace or a control character. The package can't find every bad value for you. `7.eu` adds a token, and a publish fills `{account}` from the message's own field.
 
 ### Replace manual queue registration
 
@@ -187,6 +198,7 @@ To publish a message that holds the values, tag its fields and [let the publish 
 ```go
 Packages: []laravel.Package{
 	laravelnats.Install(func(cfg *laravelnats.Config) {
+		cfg.Queue = "billing"
 		cfg.Queues.Stream = "JOBS"
 		cfg.Queues.Subject = "jobs"
 		cfg.Replicas = 3
@@ -194,8 +206,15 @@ Packages: []laravel.Package{
 },
 ```
 
-Keep your existing stream name, subject prefix and replica count. Move queue settings to `cfg.Queues` and `Options.Replicas` to `cfg.Replicas`. That count applies to all managed resources. To change only the queue and its leases, set `Replicas` in `cfg.Queues.ConfigureStream` and `cfg.Queues.ConfigureLeases` instead.
+Keep your existing default queue, stream name, subject prefix and replica count. **Set `cfg.Queue` or `NATS_QUEUE` to the `Queue` of your old connection.** Otherwise, jobs without a queue name go to `default`. Move queue settings to `cfg.Queues` and `Options.Replicas` to `cfg.Replicas`. That count applies to all managed resources. To change only the queue and its leases, set `Replicas` in `cfg.Queues.ConfigureStream` and `cfg.Queues.ConfigureLeases` instead.
 
-Set `NATS_URL` to your servers and move client options to `cfg.NATSOptions`. Laravel opens the shared connection on first use and closes it on shutdown. Use `QUEUE_CONNECTION=nats` and replace any custom connection name with `nats`. The package no longer supports multiple independently configured NATS queue connections in one application.
+Set `NATS_URL` to your servers and move client options to `cfg.NATSOptions`. Laravel opens the shared connection on first use and closes it on shutdown. Use `QUEUE_CONNECTION=nats` and replace any custom connection name with `nats`.
+
+`Install` does more than the driver did, and allows less:
+
+- **It publishes your events.** If you registered only the driver before, dispatching an event with `PublishOn` or `PublishDurableOn` now sends it to NATS.
+- It always makes its own connection, so you can't pass one that you opened. To use its connection, call `laravelnats.Connection(ctx)`.
+- You can't call the driver's methods, such as `Push` or `Clear`. Use Laravel's queue API instead.
+- An application can have only one NATS queue connection.
 
 [Back to laravel-nats](../README.md)
