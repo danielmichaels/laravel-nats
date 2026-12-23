@@ -17,7 +17,7 @@ curl 'localhost:8000/price?sku=pen&cents=250'
 go run . nats:listen
 ```
 
-The cache subscription is `Durable("prices").Fanout().ReplayFrom(t)`, where `t` is a minute before the process started. So each process logs `cached the price` for the two newer prices, but not for the first one. The history subscription is `Durable("price-history").ReplayAll()`, and one consumer serves both processes, so only the first process logs `recorded the price in the history`, for all three prices. Then change a price:
+The cache subscription is `Durable("prices").Fanout()`, and `Configure` starts its consumer a minute before the process started. So each process logs `cached the price` for the two newer prices, but not for the first one. The history subscription is `Durable("price-history")`, which starts with the first stored price, and one consumer serves both processes, so only the first process logs `recorded the price in the history`, for all three prices. Then change a price:
 
 ```shell
 curl 'localhost:8000/price?sku=mug&cents=1400'
@@ -43,7 +43,7 @@ Last, see how long the stream keeps messages:
 curl 'localhost:8000/stream'
 ```
 
-It keeps them for `168h0m0s`, the default of 7 days. Stop everything and add `cfg.EventsMaxAge = time.Minute` after `cfg.EventsSubjects` in `main.go`. Restart the web server and change a price:
+It keeps them for `168h0m0s`, the 7 days that `cfg.EventsMaxAge` sets in `main.go`. Without it, the stream has no age limit. Stop everything and change it to `time.Minute`. Restart the web server and change a price:
 
 ```shell
 go run . serve

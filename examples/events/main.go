@@ -101,7 +101,7 @@ func main() {
 			cfg.Subscriptions = []laravelnats.Subscription{
 				laravelnats.Event[OrderProcessed]("orders.processed"),
 				laravelnats.Event[PaymentReceived]("payments.received").Durable("payments"),
-				laravelnats.Subscribe("prices.changed", forgetPrice).Fanout(),
+				laravelnats.Subscribe("prices.changed", forgetPrice),
 				laravelnats.Reply("pricing.quote", quotePrice),
 			}
 		})},
