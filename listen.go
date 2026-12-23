@@ -28,6 +28,8 @@ import (
 	"go.laravel.com/tracing"
 )
 
+type eventFilters func(context.Context, string) (bool, error)
+
 // subscription holds the settings of every kind of [Subscription].
 type subscription struct {
 	pattern *subjectPattern
@@ -38,12 +40,12 @@ type subscription struct {
 	fanout      bool
 	concurrency int
 	strict      bool
-	handle      func(ctx context.Context, data []byte, strict bool, filters []string) error
+	handle      func(ctx context.Context, data []byte, strict bool, filters eventFilters) error
 	// reply passes each encoded value to send.
 	reply        func(ctx context.Context, msg *nats.Msg, strict bool, send func([]byte) error) error
 	streaming    bool
 	eventZero    any
-	eventFilters []string
+	eventFilters eventFilters
 	// durable names the JetStream consumer of a durable subscription.
 	durable string
 	// stream names the stream of a durable subscription. When it is empty,
@@ -124,12 +126,12 @@ func MessageFrom(ctx context.Context) (Message, bool) {
 // listener's does. A message that doesn't decode, and an error that handle
 // returns, are reported, and the message isn't delivered again.
 func Subscribe[T any](subject string, handle func(ctx context.Context, msg T) error) LiveSubscription {
-	return subscribeJSON(subject, func(ctx context.Context, msg T, _ []string) error { return handle(ctx, msg) })
+	return subscribeJSON(subject, func(ctx context.Context, msg T, _ eventFilters) error { return handle(ctx, msg) })
 }
 
-func subscribeJSON[T any](subject string, handle func(context.Context, T, []string) error) LiveSubscription {
+func subscribeJSON[T any](subject string, handle func(context.Context, T, eventFilters) error) LiveSubscription {
 	s := subscriptionFor(subject)
-	s.handle = func(ctx context.Context, data []byte, strict bool, filters []string) error {
+	s.handle = func(ctx context.Context, data []byte, strict bool, filters eventFilters) error {
 		msg, err := decodeBody[T](data, strict)
 		if err != nil {
 			return permanent{err}
@@ -148,14 +150,13 @@ func subscribeJSON[T any](subject string, handle func(context.Context, T, []stri
 // The listener refuses to start if T's zero value publishes to a subject
 // it receives, or to a pattern such as orders.{id}.shipped when it receives
 // every subject of the pattern. It also checks each decoded event against the
-// same filters before dispatch, because the publishing subject can depend on
+// current filters before dispatch, because the publishing subject can depend on
 // the data, and rejects one whose values don't fit the pattern.
 func Event[T any](subject string) LiveSubscription {
-	s := subscribeJSON(subject, func(ctx context.Context, e T, filters []string) error {
-		// Another reader can change a shared consumer's filters while we run.
+	s := subscribeJSON(subject, func(ctx context.Context, e T, current eventFilters) error {
 		m, _ := MessageFrom(ctx)
-		if err := checkEventLoop(e, filters, m.Subject); err != nil {
-			return permanent{err}
+		if err := checkEventLoop(ctx, e, current, m.Subject); err != nil {
+			return err
 		}
 		return event.Dispatch(ctx, e)
 	}).s
@@ -173,12 +174,12 @@ func Event[T any](subject string) LiveSubscription {
 	return LiveSubscription{s}
 }
 
-func checkEventLoop(e any, filters []string, incoming string) error {
-	on := eventSubject(e)
-	if on == "" {
-		return nil
+func checkEventLoop(ctx context.Context, e any, receives eventFilters, incoming string) error {
+	on, err := eventSubject(e)
+	if err != nil || on == "" {
+		return Reject(err)
 	}
-	subject, receives := on, server.SubjectsCollide
+	subject := on
 	if strings.ContainsAny(on, "{}") {
 		if incoming == "" {
 			p, err := compilePattern(on)
@@ -187,18 +188,21 @@ func checkEventLoop(e any, filters []string, incoming string) error {
 			}
 			// The zero value has no tokens yet. When the filters cover only
 			// some of the pattern's subjects, each message decides.
-			subject, receives = p.filter, server.SubjectMatchesFilter
+			subject = p.filter
 		} else {
-			var err error
 			if subject, err = expandSubject(on, e); err != nil {
-				return err
+				return Reject(err)
 			}
 		}
 	}
-	if subject == incoming || slices.ContainsFunc(filters, func(filter string) bool {
-		return receives(subject, filter)
-	}) {
-		return fmt.Errorf("laravelnats: the event %T publishes to %s, which the subscription receives: publish it to another subject", e, on)
+	loop := subject == incoming
+	if !loop {
+		if loop, err = receives(ctx, subject); err != nil {
+			return err
+		}
+	}
+	if loop {
+		return Reject(fmt.Errorf("laravelnats: the event %T publishes to %s, which the subscription receives: publish it to another subject", e, subject))
 	}
 	return nil
 }
@@ -421,15 +425,13 @@ func newListen(c *conn, subscriptions []Subscription, services []Service) (*list
 		case s.reply != nil && !s.fanout && s.queue == "":
 			s.queue = micro.DefaultQueueGroup
 		}
-		if s.eventZero != nil && !s.bound {
-			s.eventFilters = consumerFilters(s.consumer)
-			if s.durable == "" {
-				s.eventFilters = []string{s.subject}
+		if s.eventZero != nil && s.durable == "" {
+			filter := s.subject
+			s.eventFilters = func(_ context.Context, subject string) (bool, error) {
+				return server.SubjectMatchesFilter(subject, filter), nil
 			}
-			if len(s.eventFilters) > 0 {
-				if err := checkEventLoop(s.eventZero, s.eventFilters, ""); err != nil {
-					return nil, err
-				}
+			if err := checkEventLoop(context.Background(), s.eventZero, s.eventFilters, ""); err != nil {
+				return nil, err
 			}
 		}
 		if s.queue != "" {
@@ -712,11 +714,15 @@ func (c *conn) prepareReaders(ctx context.Context, nc *nats.Conn, subs []subscri
 			if err := r.s.deliverySettings(cfg); err != nil {
 				return nil, err
 			}
-		}
-		if s.bound || s.eventZero != nil && len(s.eventFilters) == 0 {
-			if err := r.resolveFilters(ctx); err != nil {
+			if err := r.checkBinding(ctx); err != nil {
 				return nil, err
 			}
+		}
+		if s.eventZero != nil {
+			if err := checkEventLoop(ctx, s.eventZero, r.startupFilters, ""); err != nil {
+				return nil, err
+			}
+			r.s.eventFilters = r.currentFilters
 		}
 		readers[i] = r
 	}
@@ -888,25 +894,56 @@ func consumerFilters(cfg jetstream.ConsumerConfig) []string {
 	return cfg.FilterSubjects
 }
 
-// Bound consumers and unfiltered events need the server's configuration.
-func (r *reader) resolveFilters(ctx context.Context) error {
+func (r *reader) startupFilters(ctx context.Context, subject string) (bool, error) {
+	return r.receives(ctx, subject, consumerFilters(r.s.consumer))
+}
+
+// Another reader can change the consumer's filters while we run.
+func (r *reader) currentFilters(ctx context.Context, subject string) (bool, error) {
+	consumer, err := r.js.Consumer(ctx, r.stream, r.name)
+	if err != nil {
+		return false, fmt.Errorf("laravelnats: read the filters of consumer %s on stream %s: %w", r.name, r.stream, err)
+	}
+	return r.receives(ctx, subject, consumerFilters(consumer.CachedInfo().Config))
+}
+
+func (r *reader) receives(ctx context.Context, subject string, filters []string) (bool, error) {
+	matches := func(filter string) bool { return server.SubjectMatchesFilter(subject, filter) }
+	if len(filters) > 0 && !slices.ContainsFunc(filters, matches) {
+		return false, nil
+	}
+	stored, err := r.streamSubjects(ctx)
+	if err != nil {
+		return false, err
+	}
+	if len(stored) == 0 {
+		return len(filters) > 0, nil
+	}
+	return slices.ContainsFunc(stored, matches), nil
+}
+
+func (r *reader) streamSubjects(ctx context.Context) ([]string, error) {
+	stream, err := r.js.Stream(ctx, r.stream)
+	if err != nil {
+		return nil, fmt.Errorf("laravelnats: read the subjects of stream %s for consumer %s: %w", r.stream, r.name, err)
+	}
+	return listedSubjects(stream.CachedInfo().Config), nil
+}
+
+func (r *reader) checkBinding(ctx context.Context) error {
 	subjects := consumerFilters(r.s.consumer)
 	if len(subjects) == 0 {
-		stream, err := r.js.Stream(ctx, r.stream)
-		if err != nil {
-			return fmt.Errorf("laravelnats: read the subjects of stream %s, because consumer %s has no filter: %w", r.stream, r.name, err)
-		}
-		subjects = listedSubjects(stream.CachedInfo().Config)
-	}
-	if r.s.bound {
-		for _, subject := range subjects {
-			if !server.SubjectMatchesFilter(subject, r.s.subject) {
-				return fmt.Errorf("laravelnats: consumer %s on stream %s delivers %s, which the subscription to %s doesn't cover: subscribe to a wider subject", r.name, r.stream, subject, r.s.subject)
-			}
+		var err error
+		if subjects, err = r.streamSubjects(ctx); err != nil {
+			return err
 		}
 	}
-	r.s.eventFilters = subjects
-	return checkEventLoop(r.s.eventZero, subjects, "")
+	for _, subject := range subjects {
+		if !server.SubjectMatchesFilter(subject, r.s.subject) {
+			return fmt.Errorf("laravelnats: consumer %s on stream %s delivers %s, which the subscription to %s doesn't cover: subscribe to a wider subject", r.name, r.stream, subject, r.s.subject)
+		}
+	}
+	return nil
 }
 
 // shared creates the consumer that the application's processes share, or

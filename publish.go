@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 	"strconv"
 	"strings"
 
@@ -45,8 +46,8 @@ import (
 //
 // The package publishes as a listener, so an event dispatched in a database
 // transaction publishes after the transaction commits, and a rollback
-// discards it. The dispatch checks the subject before the commit. A failed
-// publish fails the dispatch, and the event's later listeners don't run.
+// discards it. The listener builds the subject and encodes the body at
+// dispatch, so later changes to the event cannot change the message.
 // With Config.Outbox, an event dispatched in a transaction is written to the
 // nats_outbox table in that transaction instead, so a crash after the commit
 // can't lose it.
@@ -81,8 +82,10 @@ type PublishOption interface {
 }
 
 type publishOptions struct {
-	header nats.Header
-	ack    *jetstream.PubAck
+	durable     bool
+	afterCommit bool
+	header      nats.Header
+	ack         *jetstream.PubAck
 }
 
 type publishOption func(*publishOptions) error
@@ -280,7 +283,7 @@ func addHeader(h nats.Header, name, value string) error {
 // the subject and encodes v, but sends nothing, unless the test uses natstest,
 // which is recommended, or Config.PublishInTests is set.
 func Publish(ctx context.Context, subject string, v any, opts ...PublishOption) error {
-	return laravel.ServicesOf[*conn](ctx).publish(ctx, subject, v, false, opts...)
+	return laravel.ServicesOf[*conn](ctx).publish(ctx, subject, v, publishOptions{}, opts...)
 }
 
 // PublishDurable publishes the JSON encoding of v, or the bytes of a [Raw],
@@ -295,49 +298,42 @@ func Publish(ctx context.Context, subject string, v any, opts ...PublishOption) 
 // last message ID checks require a direct publish and return [ErrConflict]
 // on a mismatch. In tests, PublishDurable sends only when [Publish] does.
 func PublishDurable(ctx context.Context, subject string, v any, opts ...PublishOption) error {
-	return laravel.ServicesOf[*conn](ctx).publish(ctx, subject, v, true, opts...)
+	return laravel.ServicesOf[*conn](ctx).publish(ctx, subject, v, publishOptions{durable: true}, opts...)
 }
 
 // publishEvent publishes e to the subject it names with a core publish.
 func (c *conn) publishEvent(ctx context.Context, e Publishable) error {
-	return c.publishEventOn(ctx, e, e.PublishOn(), false)
+	return c.publishEventOn(ctx, e, false)
 }
 
 // publishDurableEvent publishes e to the stream that stores the subject it
 // names.
 func (c *conn) publishDurableEvent(ctx context.Context, e DurablePublishable) error {
-	return c.publishEventOn(ctx, e, e.PublishDurableOn(), true)
+	return c.publishEventOn(ctx, e, true)
 }
 
-// Check the event before the transaction commits, even when publication waits.
-func checkEvent[E any](_ context.Context, e E) error {
-	if _, both := any(e).(interface {
+func eventSubject(e any) (string, error) {
+	if v := reflect.ValueOf(e); v.Kind() == reflect.Pointer && v.IsNil() {
+		return "", fmt.Errorf("laravelnats: nil event %T: %w", e, nats.ErrBadSubject)
+	}
+	switch p := e.(type) {
+	case interface {
 		Publishable
 		DurablePublishable
-	}); both {
-		return fmt.Errorf("laravelnats: the event %T has both PublishOn and PublishDurableOn, so it isn't published: keep one", e)
-	}
-	subject := eventSubject(e)
-	if subject == "" {
-		return nil
-	}
-	_, err := expandSubject(subject, e)
-	return err
-}
-
-func eventSubject(e any) string {
-	switch p := e.(type) {
+	}:
+		return "", fmt.Errorf("laravelnats: the event %T has both PublishOn and PublishDurableOn, so it isn't published: keep one", e)
 	case Publishable:
-		return p.PublishOn()
+		return p.PublishOn(), nil
 	case DurablePublishable:
-		return p.PublishDurableOn()
+		return p.PublishDurableOn(), nil
 	}
-	return ""
+	return "", nil
 }
 
-func (c *conn) publishEventOn(ctx context.Context, e any, subject string, durable bool) error {
-	if subject == "" {
-		return nil
+func (c *conn) publishEventOn(ctx context.Context, e any, durable bool) error {
+	subject, err := eventSubject(e)
+	if err != nil || subject == "" {
+		return err
 	}
 	var opts []PublishOption
 	if identified, ok := e.(interface{ MessageID() string }); ok {
@@ -346,26 +342,31 @@ func (c *conn) publishEventOn(ctx context.Context, e any, subject string, durabl
 		}
 	}
 
-	return c.publish(ctx, subject, e, durable, opts...)
+	o := publishOptions{durable: durable}
+	if !c.outbox && db.InTransaction(ctx) {
+		immediate, ok := e.(interface{ AtDispatch() bool })
+		o.afterCommit = !ok || !immediate.AtDispatch()
+	}
+	return c.publish(ctx, subject, e, o, opts...)
 }
 
-func (c *conn) publish(ctx context.Context, subject string, v any, durable bool, opts ...PublishOption) error {
+func (c *conn) publish(ctx context.Context, subject string, v any, o publishOptions, opts ...PublishOption) error {
 	subject, err := expandSubject(subject, v)
 	if err != nil {
 		return err
 	}
 	msg := nats.NewMsg(subject)
-	o := publishOptions{header: msg.Header}
+	o.header = msg.Header
 	for _, opt := range opts {
 		if err := opt.applyPublish(&o); err != nil {
 			return err
 		}
 	}
 	outbox := c.outbox && db.InTransaction(ctx)
-	if err := checkExpectations(msg.Header, durable, outbox); err != nil {
+	if err := checkExpectations(msg.Header, o.durable, outbox); err != nil {
 		return err
 	}
-	if o.ack != nil && (!durable || outbox) {
+	if o.ack != nil && (!o.durable || outbox) {
 		return fmt.Errorf("laravelnats: WithAck requires PublishDurable outside an outbox transaction: %w", nats.ErrInvalidArg)
 	}
 	msg.Data, err = encodeBody(v)
@@ -379,9 +380,15 @@ func (c *conn) publish(ctx context.Context, subject string, v any, durable bool,
 		if err := c.checkManagedStream(msg); err != nil {
 			return err
 		}
-		return c.store(ctx, msg, durable)
+		return c.store(ctx, msg, o.durable)
 	}
-	ack, err := c.send(ctx, msg, durable)
+	if o.afterCommit {
+		return db.AfterCommit(ctx, func(ctx context.Context) error {
+			_, err := c.send(ctx, msg, o.durable)
+			return err
+		})
+	}
+	ack, err := c.send(ctx, msg, o.durable)
 	if err == nil && o.ack != nil {
 		*o.ack = *ack
 	}

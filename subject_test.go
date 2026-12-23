@@ -112,6 +112,36 @@ func TestAPatternTakesTheTaggedFieldsOfAMessage(t *testing.T) {
 	}
 }
 
+func TestSubjectTagsAreIndependentOfGoFieldNames(t *testing.T) {
+	type shipment struct {
+		parcel
+		ID string `json:"shipment"`
+	}
+	type duplicate struct {
+		parcel
+		ID string `json:"shipment" nats:"id"`
+	}
+	const pattern = "parcels.{id}"
+	ctx := newApp(t, nil).Context()
+	if _, err := NewPattern[duplicate](pattern); err == nil {
+		t.Error("accepted duplicate id tags")
+	}
+	if err := Publish(ctx, pattern, duplicate{parcel{"7"}, "8"}); !errors.Is(err, nats.ErrBadSubject) {
+		t.Errorf("duplicate id tags returned %v, want nats.ErrBadSubject", err)
+	}
+	p, err := NewPattern[shipment](pattern)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := p.Build(shipment{parcel{"7"}, "8"}); err != nil || got != "parcels.7" {
+		t.Fatalf("Build returned %q, %v", got, err)
+	}
+	delivery := subscriptionFor(pattern).withMessage(ctx, Message{Subject: "parcels.7"})
+	if got, err := p.Params(delivery); err != nil || got != (shipment{parcel{"7"}, ""}) {
+		t.Fatalf("Params returned %+v, %v", got, err)
+	}
+}
+
 func TestTheEventsStreamRefusesANamedToken(t *testing.T) {
 	for _, configure := range []func(*Config){
 		func(cfg *Config) { cfg.EventsSubjects = []string{"orders.{id}.paid"} },

@@ -191,9 +191,40 @@ func taggedField(v any, name string) (reflect.Value, error) {
 	return f, nil
 }
 
+// Go field names can shadow each other without hiding a NATS tag.
+func taggedFields(t reflect.Type) []reflect.StructField {
+	var fields []reflect.StructField
+	var walk func(reflect.Type, []int, []reflect.Type)
+	walk = func(t reflect.Type, path []int, parents []reflect.Type) {
+		if slices.Contains(parents, t) {
+			return
+		}
+		parents = append(parents, t)
+		for i := range t.NumField() {
+			f := t.Field(i)
+			if _, ok := f.Tag.Lookup("nats"); ok {
+				f.Index = slices.Concat(path, f.Index)
+				fields = append(fields, f)
+			}
+			if !f.Anonymous {
+				continue
+			}
+			embedded := f.Type
+			if embedded.Kind() == reflect.Pointer {
+				embedded = embedded.Elem()
+			}
+			if embedded.Kind() == reflect.Struct {
+				walk(embedded, append(path, i), parents)
+			}
+		}
+	}
+	walk(t, nil, nil)
+	return fields
+}
+
 func fieldIndex(t reflect.Type, name string) ([]int, error) {
 	var index []int
-	for _, f := range reflect.VisibleFields(t) {
+	for _, f := range taggedFields(t) {
 		if !f.IsExported() || f.Tag.Get("nats") != name {
 			continue
 		}
@@ -256,9 +287,9 @@ func NewPattern[T any](pattern string) (Pattern[T], error) {
 			return zero, fmt.Errorf("laravelnats: %s: %w", c.name, err)
 		}
 	}
-	for _, f := range reflect.VisibleFields(t) {
-		name, tagged := f.Tag.Lookup("nats")
-		if tagged && !slices.ContainsFunc(p.params, func(c capture) bool { return c.name == name }) {
+	for _, f := range taggedFields(t) {
+		name := f.Tag.Get("nats")
+		if !slices.ContainsFunc(p.params, func(c capture) bool { return c.name == name }) {
 			return zero, fmt.Errorf("laravelnats: %q doesn't name %q, the tag of %s.%s", pattern, name, t, f.Name)
 		}
 	}

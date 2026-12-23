@@ -337,13 +337,10 @@ func (p *Package) Register(app *laravel.Registrar) error {
 	}
 	app.FeatureStore("nats", newFeatureStore(c, cfg.FeatureBucket, features))
 	app.Services(c)
-	app.Listeners(laravel.ListenAtDispatch(checkEvent[Publishable]), laravel.ListenAtDispatch(checkEvent[DurablePublishable]))
+	app.Listeners(laravel.ListenAtDispatch(c.publishEvent), laravel.ListenAtDispatch(c.publishDurableEvent))
 	if cfg.Outbox {
-		app.Listeners(laravel.ListenAtDispatch(c.publishEvent), laravel.ListenAtDispatch(c.publishDurableEvent))
 		app.Migrations(outboxMigration, outboxHeadersMigration, outboxBase64Migration)
 		app.Ticks(c.outboxTick())
-	} else {
-		app.Listeners(laravel.Listen(c.publishEvent), laravel.Listen(c.publishDurableEvent))
 	}
 	listen, err := newListen(c, cfg.Subscriptions, cfg.Services)
 	if err != nil {

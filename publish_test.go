@@ -235,6 +235,11 @@ func TestADispatchedEventReachesAnotherNATSClient(t *testing.T) {
 func TestAPublishFillsItsSubjectFromTheMessage(t *testing.T) {
 	s := runServer(t)
 	ctx := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests, eventSubjects("parcels.*.stored")).Context()
+	for _, e := range []any{(*parcelShipped)(nil), (*parcelStored)(nil)} {
+		if err := event.Dispatch(ctx, e); !errors.Is(err, nats.ErrBadSubject) {
+			t.Errorf("dispatching nil %T returned %v, want nats.ErrBadSubject", e, err)
+		}
+	}
 	got := subscribe(t, s, "parcels.>")
 	seven := parcel{ID: "7"}
 	for want, publish := range map[string]func() error{
@@ -388,6 +393,40 @@ func TestAnEventThatCantPublishFailsBeforeTheCommit(t *testing.T) {
 	})
 	if !errors.Is(err, nats.ErrBadSubject) {
 		t.Errorf("an event that can't fill its subject returned %v, want nats.ErrBadSubject before the commit", err)
+	}
+}
+
+func TestAnEventKeepsItsMessageUntilCommit(t *testing.T) {
+	s := runServer(t)
+	got := subscribe(t, s, "regions.>")
+	client := laraveltest.New(t, laravel.Options{
+		Packages: []laravel.Package{Install(publishInTests)},
+		Drivers:  []db.Driver{sqlite.Driver},
+		Listeners: []laravel.Listener{laravel.ListenAtDispatch(func(_ context.Context, e *regionMoved) error {
+			e.Region = "bad.id"
+			return nil
+		})},
+	}, laraveltest.Env(map[string]string{"NATS_URL": s.ClientURL(), "DATABASE_URL": "sqlite::memory:"}))
+	dispatch := func(ctx context.Context) error { return event.Dispatch(ctx, &regionMoved{"eu"}) }
+	rollback := errors.New("rollback")
+	if err := db.Transaction(client.Context(), func(ctx context.Context) error {
+		if err := event.Dispatch(ctx, &regionMoved{"us"}); err != nil {
+			return err
+		}
+		return rollback
+	}); !errors.Is(err, rollback) {
+		t.Fatal(err)
+	}
+	if err := db.Transaction(client.Context(), dispatch); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case m := <-got:
+		if m.Subject != "regions.eu.moved" || string(m.Data) != `{"region":"eu"}` {
+			t.Fatalf("got %s on %s, want the committed event as dispatched", m.Data, m.Subject)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("no message after commit")
 	}
 }
 

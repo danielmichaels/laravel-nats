@@ -39,7 +39,9 @@ func (OrderCreated) PublishOn() string { return "orders.created" }
 err := event.Dispatch(ctx, OrderCreated{OrderID: 42})
 ```
 
-The message is the event's JSON, `{"order_id":42}`, with no Laravel envelope, so any NATS client can read it. An event dispatched in a database transaction publishes after the commit, and a rollback discards it. The publish doesn't need the queue, so it works with any `QUEUE_CONNECTION`.
+The message is the event's JSON, `{"order_id":42}`, with no Laravel envelope, so any NATS client can read it. The publish doesn't need the queue, so it works with any `QUEUE_CONNECTION`.
+
+The NATS listener builds the subject and encodes the message at dispatch. Changes that later listeners make to the event don't change the message. In a database transaction, the message waits for the commit and a rollback discards it. Without the outbox, an event whose `AtDispatch()` returns `true` publishes immediately, even if the transaction later rolls back.
 
 A core publish doesn't wait for anyone, so clients that aren't connected miss the message. A matching stream can still store the message.
 
@@ -77,7 +79,9 @@ err := event.Dispatch(ctx, Shipped{ID: "7", Grams: 300}) // publishes to orders.
 
 **`MustPattern` checks the tags when the app starts**, and panics when `Shipped` has no field for a token. You can also return the string `"orders.{id}.shipped"` from `PublishOn`, but then a missing tag fails only when you dispatch the event. The values are always checked when you publish.
 
-The field must be an exported string or integer, and an embedded struct can hold it. A field with `json:"-"` fills the subject and stays out of the body. The publish fails with an error that wraps `nats.ErrBadSubject` when no field has the tag, or when the value isn't one valid token, such as `""`, `7.eu` or `7 8`. Joining strings instead would send the ID `7.eu` to `orders.7.eu.shipped`. In a database transaction, the dispatch checks the subject before the commit, so the transaction can roll back. Return `""` from `PublishOn` only to skip the publish on purpose.
+Exactly one exported string or integer field must have the tag. An embedded struct can hold it, even if the outer struct has a field with the same Go name. A field with `json:"-"` fills the subject and stays out of the body. Publishing can read a field through an embedded pointer if it isn't nil. `NewPattern` and `MustPattern` require an embedded value instead, so `Params` can fill the field in a zero value.
+
+The publish fails with an error that wraps `nats.ErrBadSubject` for a nil event pointer, a missing or duplicate tag, or an invalid token such as `""`, `7.eu` or `7 8`. Joining strings instead would send the ID `7.eu` to `orders.7.eu.shipped`. Return `""` from `PublishOn` only to skip the publish on purpose.
 
 `PublishDurableOn`, `Publish` and `PublishDurable` fill tokens in the same way:
 
@@ -91,7 +95,9 @@ When the value isn't in the message, [build the subject](#name-subject-tokens) f
 
 ### Handle failures and publish without an event
 
-A failed publish fails the dispatch, and the event's later listeners don't run. To publish a message that isn't an event, call `laravelnats.Publish(ctx, "audit.login", v)` for a core publish, or `laravelnats.PublishDurable(ctx, "payments.refunded", v)` for a JetStream publish.
+A subject or encoding error fails the dispatch before commit and stops later listeners. A send error also fails the dispatch if the message goes out immediately. If the send fails after commit, Laravel reports the error but cannot roll back the transaction. Use the [outbox](outbox.md) for retries.
+
+To publish a message that isn't an event, call `laravelnats.Publish(ctx, "audit.login", v)` for a core publish, or `laravelnats.PublishDurable(ctx, "payments.refunded", v)` for a JetStream publish.
 
 `Publish`, `PublishDurable`, `Request` and `RequestMany` accept `WithHeader` for one value or `WithHeaders` for a `nats.Header`. `WithHeaders` copies the values when you create the option, so you can reuse it even if the original map changes. Both publish functions also accept `WithMessageID`:
 
@@ -202,7 +208,9 @@ func ForgetPrice(ctx context.Context, e PriceUpdated) error {
 }
 ```
 
-An event that `Event` dispatches must not publish to a subject the subscription receives, or it would receive itself forever. The listener checks the event's zero value at startup and each decoded event before dispatch. For JetStream it checks the consumer's filters, including any you set in `Configure`. For a consumer without filters it uses the stream's subjects when available. It also checks the incoming subject on every delivery.
+An event that `Event` dispatches must not publish to a subject the subscription receives, or it would receive itself forever. The listener checks the event's zero value at startup and each decoded event against the incoming subject before dispatch.
+
+Another reader can change a JetStream consumer's filters while the listener runs. Before dispatching an event that would publish to a different subject, the listener asks JetStream for the current filters. If a filter matches or the consumer has no filters, the listener also checks the stream's subjects when available. For example, a consumer filtered to `regions.>` can safely publish to `regions.eu.moved` if its stream stores only `regions.*.planned`. If either request fails, the listener follows the consumer's retry policy instead of dispatching the event.
 
 An event with a [named token](#put-event-fields-in-the-subject), such as `orders.{id}.shipped`, is refused at startup when the subscription receives every subject of the pattern. When it receives only some, such as `orders.7.*`, the listener rejects each message that would publish back to it. It also rejects a message whose fields can't fill the subject.
 
