@@ -16,4 +16,4 @@ Run the same checks as CI. Each command ends on its own.
 
 Always pass `-race`, as CI does. Orb setup builds the dependencies with and without the race detector, so `go test -race`, `go vet`, and `go build` start warm.
 
-The outbox tests also run against Postgres and MySQL when `LARAVEL_NATS_TEST_POSTGRES_URL` and `LARAVEL_NATS_TEST_MYSQL_URL` are set. Without them, those subtests skip and only SQLite runs. CI sets both.
+The outbox tests also run against Postgres, MySQL and MariaDB when `LARAVEL_NATS_TEST_POSTGRES_URL`, `LARAVEL_NATS_TEST_MYSQL_URL` and `LARAVEL_NATS_TEST_MARIADB_URL` are set. Without them, those subtests skip and only SQLite runs. CI sets all three.
