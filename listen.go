@@ -546,30 +546,26 @@ func (l *listenCommand) Run(ctx context.Context, c *console.Console) error {
 			}
 		})
 	}
+	if len(discoveries) > 0 {
+		stop, err := listenDiscovery(work, nc, discoveries)
+		if err != nil {
+			return err
+		}
+		defer stop()
+	}
 	if err := nc.Flush(); err != nil {
 		return fmt.Errorf("laravelnats: subscribe: %w", err)
 	}
 	// NATS sends subscription denials before the flush reply. The client
 	// records them on the shared connection, not in QueueSubscribe's error.
 	if err := nc.LastError(); errors.Is(err, nats.ErrPermissionViolation) && err != before {
+		if len(discoveries) > 0 && strings.Contains(err.Error(), "$SRV") {
+			return fmt.Errorf("laravelnats: subscribe to service discovery: allow $SRV.> or remove the service's Version: %w", err)
+		}
 		for _, s := range subscriptions {
 			if s.durable == "" && strings.Contains(err.Error(), fmt.Sprintf("Subscription to %q", s.subject)) {
 				return fmt.Errorf("laravelnats: subscribe: %w", err)
 			}
-		}
-	}
-	if len(discoveries) > 0 {
-		before := nc.LastError()
-		stop, err := listenDiscovery(work, nc, discoveries)
-		if err != nil {
-			return err
-		}
-		defer stop()
-		if err := nc.Flush(); err != nil {
-			return fmt.Errorf("laravelnats: subscribe to service discovery: %w", err)
-		}
-		if err := nc.LastError(); errors.Is(err, nats.ErrPermissionViolation) && err != before && strings.Contains(err.Error(), "$SRV") {
-			return fmt.Errorf("laravelnats: subscribe to service discovery: allow $SRV.> or remove the service's Version: %w", err)
 		}
 	}
 	if len(l.selected) > 0 {
