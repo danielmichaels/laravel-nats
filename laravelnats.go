@@ -328,7 +328,7 @@ func (p *Package) Register(app *laravel.Registrar) error {
 	app.Listeners(laravel.ListenAtDispatch(checkEvent[Publishable]), laravel.ListenAtDispatch(checkEvent[DurablePublishable]))
 	if cfg.Outbox {
 		app.Listeners(laravel.ListenAtDispatch(c.publishEvent), laravel.ListenAtDispatch(c.publishDurableEvent))
-		app.Migrations(outboxMigration, outboxHeadersMigration)
+		app.Migrations(outboxMigration, outboxHeadersMigration, outboxBase64Migration)
 		app.Ticks(c.outboxTick())
 	} else {
 		app.Listeners(laravel.Listen(c.publishEvent), laravel.Listen(c.publishDurableEvent))

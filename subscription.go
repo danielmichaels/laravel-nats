@@ -10,7 +10,7 @@ import (
 )
 
 // Subscription handles the messages on a subject. Create one with
-// [Subscribe], [SubscribeRaw], [Event], [Reply] or [ReplyMany] and list it in
+// [Subscribe], [Event], [Reply] or [ReplyMany] and list it in
 // Config.Subscriptions or a [Service]. The nats:listen command runs every
 // subscription, or with --service only those of the named services.
 //
@@ -34,7 +34,7 @@ func specs(subs []Subscription) []subscription {
 }
 
 // LiveSubscription receives every matching Core NATS message while it is
-// connected. [Subscribe], [SubscribeRaw] and [Event] return one.
+// connected. [Subscribe] and [Event] return one.
 type LiveSubscription struct{ s subscription }
 
 func (l LiveSubscription) spec() subscription { return l.s }

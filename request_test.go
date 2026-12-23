@@ -1090,3 +1090,57 @@ func TestServiceMiddlewareKeepsTheFirstFailure(t *testing.T) {
 		t.Errorf("got reports:\n%s\nwant the replacement, the skip, the panic, the second call, both audit failures and the invalid quantity once each", text)
 	}
 }
+
+// The bytes on the wire are what a client in another language sends and gets.
+func TestRawBodiesCrossTheWireUnchanged(t *testing.T) {
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests)
+	ctx := client.Context()
+	var empty Raw
+	listen(t, s, client,
+		Reply("echo", func(_ context.Context, body Raw) (Raw, error) { return body, nil }),
+		Reply("nothing", func(context.Context, Raw) (Raw, error) { return empty, nil }),
+		ReplyMany("lines", func(_ context.Context, body Raw) iter.Seq2[Raw, error] {
+			return func(yield func(Raw, error) bool) {
+				for line := range strings.Lines(string(body)) {
+					if !yield(Raw(line), nil) {
+						return
+					}
+				}
+			}
+		}))
+
+	got := subscribe(t, s, "sensors.7")
+	if err := Publish(ctx, "sensors.7", Raw("\x00\xff")); err != nil {
+		t.Fatal(err)
+	}
+	if msg := <-got; string(msg.Data) != "\x00\xff" {
+		t.Errorf("published %q", msg.Data)
+	}
+
+	msg, err := connect(t, s).Request("echo", []byte("not json"), time.Second)
+	if err != nil || string(msg.Data) != "not json" {
+		t.Errorf("a native client got %v, %v", msg, err)
+	}
+	for subject, want := range map[string]string{"echo": "ping\xff", "nothing": ""} {
+		reply, err := Request[Raw](ctx, subject, Raw("ping\xff"))
+		if err != nil || string(reply.Value) != want {
+			t.Errorf("%s answered %q, %v, want %q", subject, reply.Value, err, want)
+		}
+	}
+
+	replies, err := RequestMany[Raw](ctx, "lines", Raw("a\nb\n"), UntilEmpty())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lines string
+	for r, err := range replies {
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines += string(r.Value) + "|"
+	}
+	if lines != "a\n|b\n|" {
+		t.Errorf("got the lines %q", lines)
+	}
+}

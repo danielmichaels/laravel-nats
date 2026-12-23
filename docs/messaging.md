@@ -13,7 +13,7 @@ Use Core NATS for live updates that can be missed. Use JetStream when subscriber
 | Send each live message to one member of a group | `Subscribe(...).Queue("workers")` | No |
 | Turn each message into a Laravel event | `Event[T]` | No |
 | Update state that every process keeps | `Subscribe` | No |
-| Handle messages that aren't JSON | `SubscribeRaw` | No |
+| Send or receive messages that aren't JSON | [`Raw`](#send-and-receive-messages-that-arent-json) | No |
 | Handle slow messages in parallel | `Subscribe(...).Concurrency(n)` | No |
 | Share work across processes with retries after downtime | `Subscribe(...).Durable("name")` or `Event[T](...).Durable("name")` | Yes |
 | Read a consumer managed by another team | `Subscribe(...).Bind("STREAM", "name")` or `Event[T](...).Bind("STREAM", "name")` | Yes |
@@ -188,23 +188,31 @@ laravelnats.Subscribe("orders.created", SendReceipt).Queue("receipts"),
 laravelnats.Subscribe("orders.created", RecordAudit).Queue("audit"),
 ```
 
-### Handle messages that aren't JSON
+### Send and receive messages that aren't JSON
 
-`SubscribeRaw` calls the handler with the message body as it arrived, such as text, Protobuf or a sensor's binary format:
+Use `laravelnats.Raw` in place of a JSON type to send or receive a body as it is, such as text, Protobuf or a sensor's binary format:
 
 ```go
-laravelnats.SubscribeRaw("sensors.{id}", RecordReading).Queue("readings"),
+laravelnats.Subscribe("sensors.{id}", RecordReading).Queue("readings"),
+laravelnats.Reply("device.{id}.command", RunCommand),
 
-func RecordReading(ctx context.Context, data []byte) error {
-	return readings.Store(ctx, laravelnats.Param(ctx, "id"), data)
+func RecordReading(ctx context.Context, body laravelnats.Raw) error {
+	return readings.Store(ctx, laravelnats.Param(ctx, "id"), body)
 }
+
+err := laravelnats.Publish(ctx, "sensors.7", laravelnats.Raw(frame))
+reply, err := laravelnats.Request[laravelnats.Raw](ctx, "device.7.command", laravelnats.Raw("status"))
 ```
 
-It takes the same settings as `Subscribe`, including `Queue`, `Durable` and `Bind`, and runs in services with their middleware. The listener still acknowledges and retries a durable message by the error that the handler returns. Return [`Reject`](#retries) for a body that you can't parse. `Strict` has no effect.
+`Publish`, `PublishDurable`, `Request`, `RequestMany`, `Subscribe`, `Reply` and `ReplyMany` all take `Raw`. Everything else stays the same, including `Durable`, middleware, retries and the [outbox](outbox.md). You can mix the two, such as a JSON request with a `Raw` reply. To accept an empty reply, request a `Raw`.
+
+- **`Raw` is the whole message.** A plain `[]byte`, a `*Raw`, or a `Raw` inside a struct, is sent as JSON, which encodes the bytes in base64.
+- Return [`Reject`](#retries) for a body that you can't parse. `Strict` has no effect.
+- An empty `Raw` from `ReplyMany` looks like the end marker to `UntilEmpty`. If an empty value means something, set a header on the values with `ReplyHeaders(ctx)`. The end marker has no headers, so the caller can stop at the first message without that header, using `Sentinel`.
 
 ### Name subject tokens
 
-`Subscribe`, `SubscribeRaw`, `Event`, `Reply` and `ReplyMany` accept a name in braces for a single token. For example, `billing.{account}.invoice` registers `billing.*.invoice` with NATS. A durable consumer uses that filter unless you override it in `Configure`. Keep native `*` and `>` when you don't need a name. Use a unique name starting with a letter or underscore, followed by letters, digits or underscores (ASCII).
+`Subscribe`, `Event`, `Reply` and `ReplyMany` accept a name in braces for a single token. For example, `billing.{account}.invoice` registers `billing.*.invoice` with NATS. A durable consumer uses that filter unless you override it in `Configure`. Keep native `*` and `>` when you don't need a name. Use a unique name starting with a letter or underscore, followed by letters, digits or underscores (ASCII).
 
 **Before upgrading to v0.8**, check subscriptions for literal braces. A literal `orders.{id}` now receives every subject matching `orders.*`. Other uses of braces, such as `orders.prefix{id}`, fail registration. Rename literal tokens in producers and consumers before upgrading. Update permissions, stream filters and stored-message handling to match. There is no escape syntax.
 
@@ -694,7 +702,7 @@ Call `RequestMany` with `laravelnats.UntilEmpty()`. Each value arrives as a sepa
 
 ## Payloads and framework limits
 
-- **Messages are JSON, except in `SubscribeRaw`.** The handler's type sets what decodes: unknown fields are ignored unless the subscription uses [`Strict`](#strict-decoding), missing fields are zero, and a message that doesn't decode is reported and dropped.
+- **Messages are JSON, except for [`Raw`](#send-and-receive-messages-that-arent-json).** The handler's type sets what decodes: unknown fields are ignored unless the subscription uses [`Strict`](#strict-decoding), missing fields are zero, and a message that doesn't decode is reported and dropped.
 - **A message holds at most the server's `max_payload`, 1 MB by default.** A larger publish fails. Put large data, such as images, somewhere else and send a reference.
 - **NATS can't be a broadcasting connection.** Laravel for Go v0.5.0 accepts only `reverb`, `log`, and `discard` for WebSockets.
 

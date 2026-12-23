@@ -2,7 +2,6 @@ package laravelnats
 
 import (
 	"context"
-	"encoding/json/v2"
 	"errors"
 	"flag"
 	"fmt"
@@ -110,16 +109,17 @@ type Message struct {
 
 type messageKey struct{}
 
-// MessageFrom returns the incoming message in a [Subscribe], [SubscribeRaw],
-// [Reply] or [ReplyMany] handler, or in a listener for an [Event]. It reports
-// false outside a handler.
+// MessageFrom returns the incoming message in a [Subscribe], [Reply]
+// or [ReplyMany] handler, or in a listener for an [Event]. It reports false
+// outside a handler.
 func MessageFrom(ctx context.Context) (Message, bool) {
 	m, ok := ctx.Value(messageKey{}).(Message)
 	return m, ok
 }
 
 // Subscribe returns a [Subscription] that decodes each message on subject
-// from JSON into a T and calls handle with it. subject may have wildcards,
+// from JSON into a T and calls handle with it. Use [Raw] as T for a payload
+// that isn't JSON. subject may have wildcards,
 // such as orders.>. The handler's ctx carries the application, as a
 // listener's does. A message that doesn't decode, and an error that handle
 // returns, are reported, and the message isn't delivered again.
@@ -130,23 +130,12 @@ func Subscribe[T any](subject string, handle func(ctx context.Context, msg T) er
 func subscribeJSON[T any](subject string, handle func(context.Context, T, []string) error) LiveSubscription {
 	s := subscriptionFor(subject)
 	s.handle = func(ctx context.Context, data []byte, strict bool, filters []string) error {
-		var msg T
-		if err := json.Unmarshal(data, &msg, json.RejectUnknownMembers(strict)); err != nil {
-			return permanent{fmt.Errorf("decode it into %T: %w", msg, err)}
+		msg, err := decodeBody[T](data, strict)
+		if err != nil {
+			return permanent{err}
 		}
 		return handle(ctx, msg, filters)
 	}
-	return LiveSubscription{s}
-}
-
-// SubscribeRaw works as [Subscribe] does, but calls handle with the message
-// body as it arrived, for a payload that isn't JSON. Read the subject and
-// headers from [MessageFrom]. The listener still settles a durable message by
-// the error that handle returns. Strict has no effect, because nothing is
-// decoded.
-func SubscribeRaw(subject string, handle func(ctx context.Context, data []byte) error) LiveSubscription {
-	s := subscriptionFor(subject)
-	s.handle = func(ctx context.Context, data []byte, _ bool, _ []string) error { return handle(ctx, data) }
 	return LiveSubscription{s}
 }
 

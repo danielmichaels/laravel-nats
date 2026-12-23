@@ -2,7 +2,6 @@ package laravelnats
 
 import (
 	"context"
-	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"net/http"
@@ -258,7 +257,8 @@ func addHeader(h nats.Header, name, value string) error {
 	return nil
 }
 
-// Publish publishes the JSON encoding of v to subject with a core publish,
+// Publish publishes the JSON encoding of v, or the bytes of a [Raw], to
+// subject with a core publish,
 // on the connection of the application carried by ctx. It doesn't wait for
 // an acknowledgement, and subscribers that aren't connected miss the
 // message. With Config.Outbox, Publish in a database transaction writes
@@ -269,7 +269,8 @@ func Publish(ctx context.Context, subject string, v any, opts ...PublishOption) 
 	return laravel.ServicesOf[*conn](ctx).publish(ctx, subject, v, false, opts...)
 }
 
-// PublishDurable publishes the JSON encoding of v to the JetStream stream
+// PublishDurable publishes the JSON encoding of v, or the bytes of a [Raw],
+// to the JetStream stream
 // that stores subject, and waits for the stream to acknowledge it. It fails
 // when no stream stores subject. For a managed event subject, it
 // creates the events stream first, and again when the stream is gone. With
@@ -337,7 +338,7 @@ func (c *conn) publish(ctx context.Context, subject string, v any, durable bool,
 	if c.muted {
 		return nil
 	}
-	data, err := json.Marshal(v)
+	data, err := encodeBody(v)
 	if err != nil {
 		return fmt.Errorf("laravelnats: encode the message to %s: %w", subject, err)
 	}
