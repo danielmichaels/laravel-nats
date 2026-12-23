@@ -61,3 +61,9 @@ Up
 Enter
 Wait+Screen@30s /shipping the order.*order_id=2/
 Sleep 4s
+
+# nats-server reloads its configuration on the SIGHUP that ends the tmux
+# session, so it keeps running and holds port 4222 unless the tape stops it.
+Hide
+Ctrl+C
+Wait+Screen@10s /Server Exiting/
