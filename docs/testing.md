@@ -33,13 +33,15 @@ Each test gets its own empty server, and the queue, cache and session stores use
 | Run your subscriptions, or only some services | `Listen()`, `Listen("billing")` |
 | Stand in for another service | `Serve(laravelnats.Reply(...))`. Return a `*laravelnats.ReplyError` to test a failure |
 | Test an offline service | Don't serve its subject. `Request` fails with `nats.ErrNoResponders` |
-| Check a message or request that the application sent | `AssertPublished`, `AssertNotPublished` |
+| Check a message or request that the application sent | `AssertPublished`, `AssertPublishedTimes` |
+| Check that it didn't send one | `AssertNotPublished[OrderPaid]("orders.paid")`, or pass a match function to rule out only some messages |
+| Read the messages that it sent, such as to check their order | `Published[OrderPaid]("orders.paid")` |
 | Wait for a handler to succeed | `AssertHandled`, `AssertHandledAtLeast` |
 | Wait for a handler to fail | `AssertFailed(subject, target)`, or a `nil` target for any failure |
 | Send a message to your handlers | `laravelnats.Publish(client.Context(), ...)` |
 
 - **Handlers run in the background.** The positive assertions wait up to 5 seconds. Before you check the database, wait with `AssertHandled` or `AssertHandledAtLeast`. `AssertPublished` isn't enough, because a handler can publish before it finishes.
-- **`AssertNotPublished` waits only for the outbox.** If a handler could publish, wait for that handler first.
+- **`AssertPublishedTimes`, `AssertNotPublished` and `Published` can miss a message that a handler publishes later.** They wait for the outbox, not for handlers. If a handler could publish, wait for that handler first.
 - **A published message isn't always a stored one.** A stream drops a repeated message ID, and `AssertPublished` still sees the publish. To check, pass `WithAck(&ack)` and read `ack.Duplicate`, or read the stream with `laravelnats.JetStream(client.Context())`.
 - **A handled request isn't always an answered one.** A reply larger than the server's limit fails after the handler succeeds. Send the request with `laravelnats.Request` and check its result.
 - **Retries take real time.** `client.Travel` doesn't move the server's clock, so the default first retry comes after 1 second and the second after 10. A `Reject` and the last try aren't retried.

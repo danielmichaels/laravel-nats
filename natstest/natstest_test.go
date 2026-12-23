@@ -113,7 +113,7 @@ func TestAnOrderGoesThroughARealServer(t *testing.T) {
 	nats.AssertHandled("orders.paid")
 	client.AssertDatabaseHas("shipments", db.Values{"order_id": 42})
 	nats.AssertPublished("labels.print", func(b laravelnats.Raw) bool { return string(b) == "LABEL 42\xff" })
-	nats.AssertNotPublished("orders.refunded")
+	nats.AssertNotPublished[orderPaid]("orders.refunded")
 }
 
 func TestAFailedHandlerIsRetriedByTheServer(t *testing.T) {
@@ -136,7 +136,7 @@ func TestTheApplicationSeesRealServiceFailures(t *testing.T) {
 
 	nats.Serve(quoted(0, &laravelnats.ReplyError{Code: "sold_out", Description: "Sold out"}))
 	client.Post("/orders/1/pay", nil).AssertStatus(409)
-	nats.AssertNotPublished("orders.paid")
+	nats.AssertNotPublished[orderPaid]("orders.paid")
 
 	if err := laravelnats.Publish(client.Context(), "orders.{id}", 1); err == nil {
 		t.Error("published to an unexpanded subject")
@@ -166,7 +166,7 @@ func TestAssertionsFailWithWhatHappened(t *testing.T) {
 	for want, assert := range map[string]func(){
 		`"order_id":13`:             func() { s.AssertPublished("orders.paid", func(o orderPaid) bool { return o.OrderID == 7 }) },
 		"published to: orders.paid": func() { s.AssertPublished[orderPaid]("orders.refunded") },
-		"was published to":          func() { s.AssertNotPublished("orders.paid") },
+		"was published to":          func() { s.AssertNotPublished[orderPaid]("orders.paid") },
 		"failed: the carrier":       func() { s.AssertHandled("orders.paid") },
 		"0 times, not at least 1":   func() { s.AssertHandledAtLeast("orders.paid", 1) },
 		"with EOF-like":             func() { s.AssertFailed("orders.paid", errors.New("EOF-like")) },
@@ -236,8 +236,8 @@ func TestOnlySentRequestsAreRecorded(t *testing.T) {
 	if _, err := laravelnats.RequestMany[laravelnats.Raw](ctx, "many", big); !errors.Is(err, nats.ErrMaxPayload) {
 		t.Fatal(err)
 	}
-	s.AssertNotPublished("one")
-	s.AssertNotPublished("many")
+	s.AssertNotPublished[laravelnats.Raw]("one")
+	s.AssertNotPublished[laravelnats.Raw]("many")
 
 	if _, err := laravelnats.Request[int](ctx, "nobody", 1); !errors.Is(err, nats.ErrNoResponders) {
 		t.Fatal(err)
@@ -265,7 +265,7 @@ func TestANegativeCheckWaitsForTheOutbox(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	assertFails(t, s, "was published to last", func() { s.AssertNotPublished("last") })
+	assertFails(t, s, "was published to last", func() { s.AssertNotPublished[int]("last") })
 }
 
 func TestMatchersCanAssertAndChangeTheBody(t *testing.T) {
@@ -275,7 +275,7 @@ func TestMatchersCanAssertAndChangeTheBody(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.AssertPublished("raw", func(b laravelnats.Raw) bool {
-		s.AssertNotPublished("other")
+		s.AssertNotPublished[laravelnats.Raw]("other")
 		b[0] = 'x'
 		return true
 	})
@@ -315,4 +315,35 @@ func TestProductionSettingsWorkOnOneServer(t *testing.T) {
 	if !nc.Opts.NoEcho || !strings.HasPrefix(nc.NewInbox(), "_INBOX.shop.") {
 		t.Errorf("lost the connection options: NoEcho %v, inbox %s", nc.Opts.NoEcho, nc.NewInbox())
 	}
+}
+
+func TestRecordedMessagesCanBeCountedAndFiltered(t *testing.T) {
+	client := outbox(t, func(*laravelnats.Config) {})
+	s := New(t, client)
+	if err := db.Transaction(client.Context(), func(ctx context.Context) error {
+		for id := 1; id <= 25; id++ {
+			if err := laravelnats.Publish(ctx, "orders", orderPaid{OrderID: id}); err != nil {
+				return err
+			}
+		}
+		return laravelnats.Publish(ctx, "text", laravelnats.Raw("not json"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	is := func(id int) func(orderPaid) bool { return func(o orderPaid) bool { return o.OrderID == id } }
+
+	assertFails(t, s, "25 messages were published to orders, not 1:", func() { s.AssertPublishedTimes("orders", 1) })
+	s.AssertPublishedTimes("orders", 25)
+	s.AssertPublishedTimes("nothing", 0)
+	orders := s.Published[orderPaid]("orders")
+	if len(orders) != 25 || orders[0].OrderID != 1 || orders[24].OrderID != 25 {
+		t.Errorf("got the orders %v", orders)
+	}
+	s.AssertNotPublished("orders", is(26))
+	assertFails(t, s, `"order_id":25`, func() { s.AssertNotPublished("orders", is(25)) })
+
+	assertFails(t, s, "can't match", func() { s.AssertNotPublished("text", is(1)) })
+	assertFails(t, s, "doesn't decode", func() { s.Published[orderPaid]("text") })
+	s.wait = 20 * time.Millisecond
+	assertFails(t, s, "not 26:", func() { s.AssertPublishedTimes("orders", 26) })
 }

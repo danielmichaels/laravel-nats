@@ -184,11 +184,10 @@ func (s *Server) listen(client client, services []string, handled func(string, e
 //	nats.AssertPublished[OrderPaid]("orders.paid")
 func (s *Server) AssertPublished[T any](subject string, match ...func(T) bool) {
 	s.t.Helper()
-	var bodies []string
+	var seen []testhook.Message
 	if s.eventually(func() bool {
-		bodies = nil
-		for _, m := range s.published(subject) {
-			bodies = append(bodies, string(m.Data))
+		seen = s.published(subject)
+		for _, m := range seen {
 			v, err := decode[T](m.Data)
 			if err == nil && !slices.ContainsFunc(match, func(ok func(T) bool) bool { return !ok(v) }) {
 				return true
@@ -198,8 +197,8 @@ func (s *Server) AssertPublished[T any](subject string, match ...func(T) bool) {
 	}) {
 		return
 	}
-	if len(bodies) > 0 {
-		s.t.Errorf("natstest: no %T published to %s matches; its messages were: %#q", *new(T), subject, bodies)
+	if len(seen) > 0 {
+		s.t.Errorf("natstest: no %T published to %s matches; its messages were: %#q", *new(T), subject, bodies(seen))
 		return
 	}
 	s.mu.Lock()
@@ -211,17 +210,72 @@ func (s *Server) AssertPublished[T any](subject string, match ...func(T) bool) {
 	s.t.Errorf("natstest: nothing was published to %s; the application published to: %s", subject, list(subjects))
 }
 
+// AssertPublishedTimes fails the test unless the application has published to
+// subject exactly times times. It waits up to 5 seconds for that many and for
+// the outbox to publish what it holds, but not for handlers that could publish
+// more, so wait for those with [Server.AssertHandled].
+func (s *Server) AssertPublishedTimes(subject string, times int) {
+	s.t.Helper()
+	s.eventually(func() bool { return len(s.published(subject)) >= times })
+	if got := s.settled(subject); len(got) != times {
+		s.t.Errorf("natstest: %d messages were published to %s, not %d: %#q", len(got), subject, times, bodies(got))
+	}
+}
+
 // AssertNotPublished fails the test if the application has published to
-// subject. It first waits for the outbox to publish what it holds, but not for
-// handlers, so wait for those with [Server.AssertHandled].
-func (s *Server) AssertNotPublished(subject string) {
+// subject. With match functions, it fails only for a message that satisfies all
+// of them, or that doesn't decode into a T. It first waits for the outbox to
+// publish what it holds, but not for handlers, so wait for those with
+// [Server.AssertHandled]:
+//
+//	nats.AssertNotPublished[OrderPaid]("orders.paid")
+//	nats.AssertNotPublished("orders.paid", func(o OrderPaid) bool { return o.OrderID == 13 })
+func (s *Server) AssertNotPublished[T any](subject string, match ...func(T) bool) {
+	s.t.Helper()
+	for _, m := range s.settled(subject) {
+		v, err := decode[T](m.Data)
+		switch {
+		case len(match) > 0 && err != nil:
+			s.t.Errorf("natstest: can't match %#q on %s, which doesn't decode into %T: %v", m.Data, subject, v, err)
+		case !slices.ContainsFunc(match, func(ok func(T) bool) bool { return !ok(v) }):
+			s.t.Errorf("natstest: %#q was published to %s", m.Data, subject)
+		}
+	}
+}
+
+// Published returns the messages that the application has published to subject,
+// oldest first, and fails the test for one that doesn't decode into a T. It
+// waits as [Server.AssertNotPublished] does. Use it for checks that the
+// assertions don't cover, such as order.
+func (s *Server) Published[T any](subject string) []T {
+	s.t.Helper()
+	var values []T
+	for _, m := range s.settled(subject) {
+		v, err := decode[T](m.Data)
+		if err != nil {
+			s.t.Errorf("natstest: %#q on %s doesn't decode into %T: %v", m.Data, subject, v, err)
+			continue
+		}
+		values = append(values, v)
+	}
+	return values
+}
+
+// settled returns the messages on subject once the outbox is idle.
+func (s *Server) settled(subject string) []testhook.Message {
 	s.t.Helper()
 	if !s.outboxIdle() {
 		s.t.Errorf("natstest: the outbox was still publishing after %s", s.wait)
 	}
-	for _, m := range s.published(subject) {
-		s.t.Errorf("natstest: %q was published to %s", m.Data, subject)
+	return s.published(subject)
+}
+
+func bodies(messages []testhook.Message) []string {
+	all := make([]string, len(messages))
+	for i, m := range messages {
+		all[i] = string(m.Data)
 	}
+	return all
 }
 
 func (s *Server) outboxIdle() bool {
