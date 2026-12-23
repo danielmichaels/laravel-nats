@@ -288,7 +288,7 @@ func TestMatchersCanAssertAndChangeTheBody(t *testing.T) {
 // connection options still change what the application sees.
 func TestProductionSettingsWorkOnOneServer(t *testing.T) {
 	client := outbox(t, func(cfg *laravelnats.Config) {
-		cfg.Driver.Replicas = 3
+		cfg.Replicas = 3
 		cfg.InboxPrefix = "_INBOX.shop"
 		cfg.NATSOptions = []nats.Option{nats.NoEcho(), nats.Secure(), nats.UserInfo("a", "b")}
 		cfg.EventsSubjects = []string{"orders.>"}

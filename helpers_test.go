@@ -38,14 +38,14 @@ func runServer(t testing.TB, configure ...func(*server.Options)) *server.Server 
 
 // testDriver returns a driver on a new embedded server whose leases last
 // lease.
-func testDriver(t testing.TB, lease time.Duration, options Options) *Driver {
+func testDriver(t testing.TB, lease time.Duration, options QueueOptions) *driver {
 	t.Helper()
 	nc, err := nats.Connect(runServer(t).ClientURL())
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(nc.Close)
-	d := New(nc, options)
+	d := newDriver(&conn{nc: nc}, options, 0)
 	d.lease = lease
 	d.leases.TTL = 5 * lease
 

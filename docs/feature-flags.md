@@ -28,6 +28,6 @@ nats kv get LARAVEL_FEATURES new_api.User.42
 - **A max age on the bucket removes stored values**, so the feature's function runs again, and a lottery draws again. Each start replaces one set by hand, and the store logs a warning about one set by `ConfigureFeatures`. Leave it unset.
 - **A full bucket refuses new values** rather than delete the oldest ones. The store sets up the bucket as the [cache](cache.md#how-it-maps-to-kv) does, and `ConfigureFeatures` changes its configuration, such as to set a size limit.
 - **Purging or deleting the bucket forgets every stored value**, as `feature:purge` does.
-- **One replica can lose recent writes**, as the queue can. Set `cfg.Driver.Replicas = 3` in production.
+- **One replica can lose recent writes**, as the queue can. Set `cfg.Replicas = 3` in production.
 
 [Back to laravel-nats](../README.md)

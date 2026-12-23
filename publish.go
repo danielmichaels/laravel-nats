@@ -76,9 +76,16 @@ type DurablePublishable interface {
 	PublishDurableOn() string
 }
 
+// PublishDurableOption configures [PublishDurable]. It is a [PublishOption],
+// [WithAck], or an expectation such as [WithExpectStream].
+type PublishDurableOption interface {
+	applyPublish(*publishOptions) error
+}
+
 // PublishOption configures [Publish] or [PublishDurable].
 type PublishOption interface {
-	applyPublish(*publishOptions) error
+	PublishDurableOption
+	publishOption()
 }
 
 type publishOptions struct {
@@ -88,9 +95,9 @@ type publishOptions struct {
 	ack         *jetstream.PubAck
 }
 
-type publishOption func(*publishOptions) error
+type publishDurableOption func(*publishOptions) error
 
-func (opt publishOption) applyPublish(o *publishOptions) error { return opt(o) }
+func (opt publishDurableOption) applyPublish(o *publishOptions) error { return opt(o) }
 
 // HeaderOption configures headers on both publishes and requests.
 type HeaderOption interface {
@@ -102,6 +109,8 @@ type headerOption func(nats.Header) error
 
 func (opt headerOption) applyPublish(o *publishOptions) error { return opt(o.header) }
 func (opt headerOption) applyRequest(o *requestOptions) error { return opt(o.header) }
+func (headerOption) publishOption()                           {}
+func (headerOption) requestOption()                           {}
 
 // WithHeader appends a value to a case-sensitive NATS header.
 // Nats-Msg-Id accepts a single non-empty value without spaces around it.
@@ -134,11 +143,11 @@ func WithMessageID(id string) PublishOption {
 
 // WithAck makes [PublishDurable] store the stream's acknowledgement in ack.
 // Pass ack.Sequence to [WithExpectLastSequencePerSubject] to chain the
-// next publish to the subject. WithAck fails with [Publish], and in an
-// outbox transaction, which publishes nothing before the commit. When a
-// test sends nothing, ack stays unchanged.
-func WithAck(ack *jetstream.PubAck) PublishOption {
-	return publishOption(func(o *publishOptions) error {
+// next publish to the subject. WithAck fails in an outbox transaction, which
+// publishes nothing before the commit. When a test sends
+// nothing, ack stays unchanged.
+func WithAck(ack *jetstream.PubAck) PublishDurableOption {
+	return publishDurableOption(func(o *publishOptions) error {
 		if ack == nil {
 			return fmt.Errorf("laravelnats: WithAck needs a PubAck to fill: %w", nats.ErrInvalidArg)
 		}
@@ -200,24 +209,24 @@ func (c *conn) lastSequence(ctx context.Context, subject string) (uint64, error)
 var ErrConflict = errors.New("laravelnats: publish expectation failed")
 
 // WithExpectStream requires [PublishDurable] to publish to stream.
-func WithExpectStream(stream string) PublishOption {
+func WithExpectStream(stream string) PublishDurableOption {
 	return WithHeader(jetstream.ExpectedStreamHeader, stream)
 }
 
 // WithExpectLastSequence requires the stream's last sequence to equal seq.
-func WithExpectLastSequence(seq uint64) PublishOption {
+func WithExpectLastSequence(seq uint64) PublishDurableOption {
 	return WithHeader(jetstream.ExpectedLastSeqHeader, strconv.FormatUint(seq, 10))
 }
 
 // WithExpectLastSequencePerSubject checks the last stream sequence on the
 // publish subject. Zero requires that the subject has no messages.
-func WithExpectLastSequencePerSubject(seq uint64) PublishOption {
+func WithExpectLastSequencePerSubject(seq uint64) PublishDurableOption {
 	return WithHeader(jetstream.ExpectedLastSubjSeqHeader, strconv.FormatUint(seq, 10))
 }
 
 // WithExpectLastSequenceForSubject checks the last stream sequence on
 // subject instead of the publish subject, in the same stream.
-func WithExpectLastSequenceForSubject(seq uint64, subject string) PublishOption {
+func WithExpectLastSequenceForSubject(seq uint64, subject string) PublishDurableOption {
 	return WithHeaders(nats.Header{
 		jetstream.ExpectedLastSubjSeqHeader:     {strconv.FormatUint(seq, 10)},
 		jetstream.ExpectedLastSubjSeqSubjHeader: {subject},
@@ -225,7 +234,7 @@ func WithExpectLastSequenceForSubject(seq uint64, subject string) PublishOption 
 }
 
 // WithExpectLastMsgID requires the last message in the stream to have id.
-func WithExpectLastMsgID(id string) PublishOption {
+func WithExpectLastMsgID(id string) PublishDurableOption {
 	return WithHeader(jetstream.ExpectedLastMsgIDHeader, id)
 }
 
@@ -283,7 +292,7 @@ func addHeader(h nats.Header, name, value string) error {
 // the subject and encodes v, but sends nothing, unless the test uses natstest,
 // which is recommended, or Config.PublishInTests is set.
 func Publish(ctx context.Context, subject string, v any, opts ...PublishOption) error {
-	return laravel.ServicesOf[*conn](ctx).publish(ctx, subject, v, publishOptions{}, opts...)
+	return publish(ctx, laravel.ServicesOf[*conn](ctx), subject, v, publishOptions{}, opts)
 }
 
 // PublishDurable publishes the JSON encoding of v, or the bytes of a [Raw],
@@ -297,8 +306,8 @@ func Publish(ctx context.Context, subject string, v any, opts ...PublishOption) 
 // [WithExpectStream] can be checked through the outbox. Sequence and
 // last message ID checks require a direct publish and return [ErrConflict]
 // on a mismatch. In tests, PublishDurable sends only when [Publish] does.
-func PublishDurable(ctx context.Context, subject string, v any, opts ...PublishOption) error {
-	return laravel.ServicesOf[*conn](ctx).publish(ctx, subject, v, publishOptions{durable: true}, opts...)
+func PublishDurable(ctx context.Context, subject string, v any, opts ...PublishDurableOption) error {
+	return publish(ctx, laravel.ServicesOf[*conn](ctx), subject, v, publishOptions{durable: true}, opts)
 }
 
 // publishEvent publishes e to the subject it names with a core publish.
@@ -347,10 +356,10 @@ func (c *conn) publishEventOn(ctx context.Context, e any, durable bool) error {
 		immediate, ok := e.(interface{ AtDispatch() bool })
 		o.afterCommit = !ok || !immediate.AtDispatch()
 	}
-	return c.publish(ctx, subject, e, o, opts...)
+	return publish(ctx, c, subject, e, o, opts)
 }
 
-func (c *conn) publish(ctx context.Context, subject string, v any, o publishOptions, opts ...PublishOption) error {
+func publish[O PublishDurableOption](ctx context.Context, c *conn, subject string, v any, o publishOptions, opts []O) error {
 	subject, err := expandSubject(subject, v)
 	if err != nil {
 		return err
@@ -366,8 +375,8 @@ func (c *conn) publish(ctx context.Context, subject string, v any, o publishOpti
 	if err := checkExpectations(msg.Header, o.durable, outbox); err != nil {
 		return err
 	}
-	if o.ack != nil && (!o.durable || outbox) {
-		return fmt.Errorf("laravelnats: WithAck requires PublishDurable outside an outbox transaction: %w", nats.ErrInvalidArg)
+	if o.ack != nil && outbox {
+		return fmt.Errorf("laravelnats: WithAck can't be used in an outbox transaction: %w", nats.ErrInvalidArg)
 	}
 	msg.Data, err = encodeBody(v)
 	if err != nil {

@@ -112,13 +112,14 @@ func TestSubscribersReceivePublishHeaders(t *testing.T) {
 	}
 	listen(t, s, client, Subscribe("audit.login", read), Subscribe("payments.received", read).Durable("payments"))
 	headers := nats.Header{"X-Tag": {"second", "third"}, "X-Trace": {"trace"}}
-	opts := []PublishOption{WithHeader("X-Tag", "first"), WithHeaders(headers), WithMessageID("msg-1")}
+	tag, copied, id := WithHeader("X-Tag", "first"), WithHeaders(headers), WithMessageID("msg-1")
 	headers["X-Tag"][0] = "changed"
 	delete(headers, "X-Trace")
-	for subject, publish := range map[string]func(context.Context, string, any, ...PublishOption) error{
-		"audit.login": Publish, "payments.received": PublishDurable,
+	for subject, publish := range map[string]func() error{
+		"audit.login":       func() error { return Publish(client.Context(), "audit.login", 1, tag, copied, id) },
+		"payments.received": func() error { return PublishDurable(client.Context(), "payments.received", 1, tag, copied, id) },
 	} {
-		if err := publish(client.Context(), subject, 1, opts...); err != nil {
+		if err := publish(); err != nil {
 			t.Fatal(err)
 		}
 		select {
@@ -153,16 +154,21 @@ func TestDurablePublishExpectations(t *testing.T) {
 	if err := PublishDurable(ctx, "orders.b", 2, WithExpectLastSequencePerSubject(0), WithExpectLastMsgID("a"), WithMessageID("b")); err != nil {
 		t.Fatal(err)
 	}
-	for name, opt := range map[string]PublishOption{
+	for _, name := range []string{
+		jetstream.ExpectedStreamHeader, jetstream.ExpectedLastMsgIDHeader,
+		jetstream.ExpectedLastSeqHeader, jetstream.ExpectedLastSubjSeqHeader, jetstream.ExpectedLastSubjSeqSubjHeader,
+	} {
+		if err := Publish(ctx, "orders.a", 3, WithHeader(name, "1")); !errors.Is(err, nats.ErrInvalidArg) {
+			t.Errorf("a core publish with %s returned %v", name, err)
+		}
+	}
+	for name, opt := range map[string]PublishDurableOption{
 		"stream":        WithExpectStream("OTHER"),
 		"sequence":      WithExpectLastSequence(1),
 		"subject":       WithExpectLastSequencePerSubject(2),
 		"other subject": WithExpectLastSequenceForSubject(1, "orders.b"),
 		"message ID":    WithExpectLastMsgID("a"),
 	} {
-		if err := Publish(ctx, "orders.a", 3, opt); !errors.Is(err, nats.ErrInvalidArg) {
-			t.Errorf("%s: Core publish returned %v", name, err)
-		}
 		err := PublishDurable(ctx, "orders.a", 3, opt)
 		var apiErr *jetstream.APIError
 		if !errors.Is(err, ErrConflict) || !errors.As(err, &apiErr) {
@@ -171,9 +177,6 @@ func TestDurablePublishExpectations(t *testing.T) {
 	}
 	if err := PublishDurable(ctx, "orders.a", 3, WithExpectLastSequence(2), WithExpectLastSequenceForSubject(2, "orders.b")); err != nil {
 		t.Fatal(err)
-	}
-	if err := Publish(ctx, "orders.a", 4, WithAck(new(jetstream.PubAck))); !errors.Is(err, nats.ErrInvalidArg) {
-		t.Errorf("WithAck on a core publish returned %v", err)
 	}
 	for _, subject := range []string{"orders.a", "orders.c"} {
 		seq, err := LastSequence(ctx, subject)
@@ -430,16 +433,17 @@ func TestAnEventKeepsItsMessageUntilCommit(t *testing.T) {
 	}
 }
 
-func TestEventsStreamUsesTheServerDefaultsUnlessEventsMaxAgeIsSet(t *testing.T) {
+func TestEventsStreamUsesTheServerDefaultsUnlessMaxAgeIsSet(t *testing.T) {
 	for name, want := range map[string]struct{ maxAge, duplicates time.Duration }{
 		"default": {0, 2 * time.Minute},
 		"short":   {time.Minute, time.Minute},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := runServer(t)
-			client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests, eventSubjects("payments.>"), func(cfg *Config) {
+			client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests, func(cfg *Config) {
+				cfg.EventsSubjects = []string{"payments.>"}
 				if want.maxAge > 0 {
-					cfg.EventsMaxAge = want.maxAge
+					cfg.ConfigureEvents = func(s *jetstream.StreamConfig) { s.MaxAge = want.maxAge }
 				}
 			})
 			if err := PublishDurable(client.Context(), "payments.received", order{N: 1}); err != nil {

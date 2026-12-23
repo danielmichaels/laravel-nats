@@ -296,7 +296,7 @@ func TestOutboxPreservesHeadersThroughCommitAndRetry(t *testing.T) {
 	}
 	waitForRelay(t, ctx)
 	if err := db.Transaction(ctx, func(ctx context.Context) error {
-		for _, opt := range []PublishOption{
+		for _, opt := range []PublishDurableOption{
 			WithExpectLastSequence(0), WithExpectLastSequencePerSubject(0),
 			WithExpectLastSequenceForSubject(0, "orders.created"), WithExpectLastMsgID("previous"),
 			WithAck(new(jetstream.PubAck)),

@@ -138,7 +138,7 @@ Run one example at a time. They all use port 8000. To reset an example's NATS da
 
 ## Production
 
-The embedded server is local to one host. For multiple hosts, connect every process to the same cluster. We recommend setting `cfg.Driver.Replicas = 3` in `Install` for production.
+The embedded server is local to one host. For multiple hosts, connect every process to the same cluster. We recommend setting `cfg.Replicas = 3` in `Install` for production.
 
 ```dotenv
 NATS_URL=nats://nats-1:4222,nats://nats-2:4222,nats://nats-3:4222

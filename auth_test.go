@@ -185,8 +185,8 @@ func TestAnAccountThatRequiresMaxBytesTakesTheConfiguredLimits(t *testing.T) {
 	}
 	limited := func(cfg *Config) {
 		cfg.PublishInTests = true
-		cfg.Driver.ConfigureStream = limit("LARAVEL_QUEUES")
-		cfg.Driver.ConfigureLeases = func(kv *jetstream.KeyValueConfig) { kv.MaxBytes = limits["KV_LARAVEL_LEASES"] }
+		cfg.Queues.ConfigureStream = limit("LARAVEL_QUEUES")
+		cfg.Queues.ConfigureLeases = func(kv *jetstream.KeyValueConfig) { kv.MaxBytes = limits["KV_LARAVEL_LEASES"] }
 		cfg.ConfigureEvents = func(s *jetstream.StreamConfig) {
 			s.Subjects = []string{"payments.>"}
 			s.MaxBytes = limits[s.Name]
@@ -199,8 +199,8 @@ func TestAnAccountThatRequiresMaxBytesTakesTheConfiguredLimits(t *testing.T) {
 	}
 
 	for name, unlimited := range map[string]func(*Config){
-		"the stream": func(cfg *Config) { cfg.Driver.ConfigureStream = nil },
-		"the leases": func(cfg *Config) { cfg.Driver.ConfigureLeases = nil },
+		"the stream": func(cfg *Config) { cfg.Queues.ConfigureStream = nil },
+		"the leases": func(cfg *Config) { cfg.Queues.ConfigureLeases = nil },
 	} {
 		client := newApp(t, env, limited, unlimited)
 		_, err := queue.Dispatch(client.Context(), recordJob{Key: t.Name() + ":" + name})

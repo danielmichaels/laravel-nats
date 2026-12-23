@@ -19,8 +19,6 @@ import (
 // it succeeds.
 type conn struct {
 	connect func() (*nats.Conn, error)
-	// owns reports whether conn made its connection and so closes it.
-	owns bool
 	// shared is the embedded server that the application's processes share.
 	shared *embedded
 	// muted makes a publish check its message and send nothing, as it does in
@@ -138,12 +136,12 @@ func (c *conn) storesEvents(subject string) bool {
 	})
 }
 
-// Close closes the connection if conn made it, and stops the shared
+// Close closes the connection and stops the shared
 // embedded server if this process runs it.
 func (c *conn) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.nc != nil && c.owns {
+	if c.nc != nil {
 		c.nc.Close()
 	}
 	if c.shared != nil {

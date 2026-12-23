@@ -2,6 +2,7 @@ package laravelnats
 
 import (
 	"net"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,6 +36,41 @@ func TestTheWebServerAndWorkerShareOneEmbeddedServer(t *testing.T) {
 	assertWorkerRunsFrom(t, web, worker)
 }
 
+func TestAppCloseReleasesTheEmbeddedServerWithSyncAsTheDefaultQueue(t *testing.T) {
+	dir, port := t.TempDir(), strconv.Itoa(freePort(t))
+	cfg := laraveltest.Config()
+	cfg.Queue.Default = "sync"
+	app, err := laravel.New(laravel.Options{
+		Config:   cfg,
+		Env:      config.NewEnv(map[string]string{"NATS_EMBEDDED_DIR": dir, "NATS_EMBEDDED_PORT": port}),
+		Packages: []laravel.Package{Install()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nc, err := Connection(app.Context(t.Context()))
+	if err != nil {
+		_ = app.Close()
+		t.Fatal(err)
+	}
+	if err := app.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !nc.IsClosed() {
+		t.Error("the NATS connection is still open after App.Close")
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:"+port)
+	if err != nil {
+		t.Fatalf("the embedded server didn't release its port: %v", err)
+	}
+	defer listener.Close()
+	lock, err := lockFile(filepath.Join(dir, "lock"))
+	if err != nil {
+		t.Fatalf("the embedded server didn't release its storage lock: %v", err)
+	}
+	_ = lock.Close()
+}
+
 // When the process that runs the server stops, as laravel dev's restarts
 // do, another process takes the server over with the jobs it kept.
 func TestAnotherProcessTakesTheEmbeddedServerOver(t *testing.T) {
@@ -45,7 +81,7 @@ func TestAnotherProcessTakesTheEmbeddedServerOver(t *testing.T) {
 	}
 	t.Cleanup(func() { owner.server.Shutdown() })
 
-	d := Connect(owner.url(), Options{}, nats.SetCustomDialer(&embedded{dir: dir, port: port}), nats.ReconnectWait(100*time.Millisecond))
+	d := newDriver(dial(owner.url(), nats.SetCustomDialer(&embedded{dir: dir, port: port}), nats.ReconnectWait(100*time.Millisecond)), QueueOptions{}, 0)
 	push(t, d, "q", "kept", 0)
 	owner.server.Shutdown()
 	owner.server.WaitForShutdown()

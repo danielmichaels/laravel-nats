@@ -60,7 +60,7 @@ func runCluster(t *testing.T) []*server.Server {
 
 // clusterDriver returns a driver with three replicas on a new cluster,
 // once the cluster can create its stream.
-func clusterDriver(t *testing.T, lease time.Duration, nodes []*server.Server) (*Driver, *nats.Conn) {
+func clusterDriver(t *testing.T, lease time.Duration, nodes []*server.Server) (*driver, *nats.Conn) {
 	t.Helper()
 	var urls []string
 	for _, s := range nodes {
@@ -71,7 +71,7 @@ func clusterDriver(t *testing.T, lease time.Duration, nodes []*server.Server) (*
 		t.Fatal(err)
 	}
 	t.Cleanup(nc.Close)
-	d := New(nc, Options{Replicas: 3})
+	d := newDriver(&conn{nc: nc}, QueueOptions{}, 3)
 	d.lease = lease
 	d.leases.TTL = 5 * lease
 	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(250 * time.Millisecond) {
@@ -155,14 +155,15 @@ func TestOnlyAnExplicitReplicaCountChangesTheReplicas(t *testing.T) {
 	}
 	for _, c := range []struct {
 		name           string
-		options        Options
+		replicas       int
+		options        QueueOptions
 		stream, leases int
 	}{
-		{"no replicas", Options{}, 3, 3},
-		{"1 replica, and 3 for the leases", Options{Replicas: 1, ConfigureLeases: leases(3)}, 1, 3},
-		{"1 replica for the leases", Options{ConfigureLeases: leases(1)}, 1, 1},
+		{"no replicas", 0, QueueOptions{}, 3, 3},
+		{"1 replica, and 3 for the leases", 1, QueueOptions{ConfigureLeases: leases(3)}, 1, 3},
+		{"1 replica for the leases", 0, QueueOptions{ConfigureLeases: leases(1)}, 1, 1},
 	} {
-		d := New(nc, c.options)
+		d := newDriver(&conn{nc: nc}, c.options, c.replicas)
 		for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(250 * time.Millisecond) {
 			_, err := d.ready(t.Context())
 			if err == nil {

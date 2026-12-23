@@ -6,12 +6,21 @@ Set `QUEUE_CONNECTION=nats` and run `go run . queue:work`. Your jobs use Laravel
 
 Jobs are delivered at least once, as with the `database` driver: a job whose worker dies or stops renewing its lease runs again. For production, review the [cluster configuration](production.md#clusters) and these storage settings.
 
-- **Run three replicas in production** with `cfg.Driver.Replicas = 3`. By default nats-server writes to disk every 2 minutes, rather than on each write as Postgres does. On a single-replica server, a power cut or kernel crash can lose jobs that `Dispatch` already returned for. With three replicas, a loss needs a majority of the servers to fail at once. The server's `sync_interval` setting trades throughput for durability if you need it on a single node.
+- **Run three replicas in production** with `cfg.Replicas = 3`. By default nats-server writes to disk every 2 minutes, rather than on each write as Postgres does. On a single-replica server, a power cut or kernel crash can lose jobs that `Dispatch` already returned for. With three replicas, a loss needs a majority of the servers to fail at once. The server's `sync_interval` setting trades throughput for durability if you need it on a single node.
 - **Leave stream limits off when you can.** Message schedules rule out the discard-new policy, so a `max_msgs`, `max_bytes`, or `max_age` on the stream silently deletes the oldest jobs when the stream is full. By default the driver sets no limits, and each start applies its configuration, so it removes limits that someone added by hand. Bound the account's JetStream storage instead: a full account then refuses new jobs with an error, rather than dropping old ones.
 - **An account that requires `max_bytes`**, as some hosted accounts do, refuses a stream without it. Set a limit for the stream and the lease bucket with the [callbacks](configuration.md#configure-the-streams), and size it well above your largest backlog.
 - **Keep payloads under the server's `max_payload`**, 1 MB by default. A larger job fails at `Dispatch` with an error.
 
-Zero preserves the replica count of an existing stream or bucket. An explicit `cfg.Driver.Replicas = 1` lowers three replicas to one. Set the same value in every process.
+Zero preserves the replica count of an existing stream or bucket. An explicit `cfg.Replicas = 1` lowers three replicas to one. Set the same value in every process.
+
+**Raising the count on an existing stream takes time.** The configuration shows the new count at once, but the servers still have to copy the data. Until they finish, the stream can have only one live copy, and creating a consumer, such as for a queue that no worker has read yet, can fail with a 503 (error code 10023). Before you rely on the new count, check the live copies of each stream:
+
+```sh
+nats stream info LARAVEL_QUEUES
+nats stream info KV_LARAVEL_LEASES
+```
+
+With three replicas, `Cluster Information` must show a leader and two replicas that are `current`. The `Replicas` line only shows the configured count.
 
 ### Failure cases
 
