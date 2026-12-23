@@ -215,7 +215,7 @@ If you call `jetstream.New` on `laravelnats.Connection(ctx)`, call `laravelnats.
 
 - **An event's message is fixed at dispatch.** In a transaction without the outbox, v0.9.0 built the message after the commit, so it included changes that listeners made to the event. Make those changes before you dispatch.
 - **Tests that don't send messages still check them.** An invalid subject, or a value that can't be encoded, now returns an error instead of `nil`.
-- **An event that came from NATS isn't published again.** v0.9.0 published it if its type names another subject than the one it arrived on. To forward it, call `laravelnats.Publish` in a listener.
+- **An event that came from NATS isn't published again.** v0.9.0 published it if its type named a different subject. Dispatching another event of the same Go type with the listener's context now runs only local listeners. To send it to NATS, [call `Publish` or `PublishDurable` explicitly](messaging.md#handle-messages).
 - **An application can now receive an event type that it also publishes.** v0.9.0 refused to start. If the application both dispatches and receives the event, its listeners [run twice](messaging.md#handle-messages).
 - **`nats:listen` exits with an error when its connection closes for good**, such as after `nats.MaxReconnects` attempts. Run it under a supervisor that restarts it. It still reconnects without limit by default.
 

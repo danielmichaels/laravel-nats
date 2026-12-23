@@ -284,42 +284,66 @@ type regionMoved struct {
 
 func (regionMoved) PublishOn() string { return "regions.{region}.moved" }
 
-// A received event runs its listeners once and isn't published again, even
-// when the subscription receives the subject that it publishes to. What its
-// listeners dispatch is published, also another event of the same type.
+type regionListeners []laravel.Listener
+
+func (listeners regionListeners) Register(app *laravel.Registrar) error {
+	app.Listeners(listeners...)
+	return nil
+}
+
 func TestAReceivedEventIsNotPublishedAgain(t *testing.T) {
-	for name, sub := range map[string]Subscription{
-		"live":    Event[regionMoved]("regions.eu.*"),
-		"durable": Event[regionMoved]("regions.eu.*").Durable("moves"),
-		"pointer": Event[*regionMoved]("regions.eu.*"),
+	for _, tc := range []struct {
+		name      string
+		sub       Subscription
+		natsFirst bool
+	}{
+		{"live", Event[regionMoved]("regions.eu.*"), false},
+		{"durable", Event[regionMoved]("regions.eu.*").Durable("moves"), false},
+		{"NATS first", Event[regionMoved]("regions.eu.*"), true},
+		{"pointer", Event[*regionMoved]("regions.eu.*"), true},
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			s := runServer(t)
 			var ran atomic.Int64
-			forward := func(ctx context.Context, region string) error {
-				ran.Add(1)
-				if region != "eu" {
+			forward := func(ctx context.Context, region string, next any) error {
+				if ran.Add(1) != 1 || region != "eu" {
 					return nil
 				}
-				return event.Dispatch(ctx, regionMoved{"us"})
+				if err := event.Dispatch(ctx, next); err != nil {
+					return err
+				}
+				if err := event.Dispatch(ctx, tenantEvent{"shop"}); err != nil {
+					return err
+				}
+				return Publish(ctx, "regions.ca.moved", regionMoved{"ca"})
+			}
+			listeners := regionListeners{
+				laravel.Listen(func(ctx context.Context, e regionMoved) error { return forward(ctx, e.Region, regionMoved{"us"}) }),
+				laravel.Listen(func(ctx context.Context, e *regionMoved) error { return forward(ctx, e.Region, &regionMoved{"us"}) }),
+			}
+			packages := []laravel.Package{listeners, Install(eventSubjects("regions.>"))}
+			if tc.natsFirst {
+				slices.Reverse(packages)
 			}
 			client := laraveltest.New(t, laravel.Options{
-				Packages: []laravel.Package{Install(eventSubjects("regions.>"))},
-				Listeners: []laravel.Listener{
-					laravel.Listen(func(ctx context.Context, e regionMoved) error { return forward(ctx, e.Region) }),
-					laravel.Listen(func(ctx context.Context, e *regionMoved) error { return forward(ctx, e.Region) }),
-				},
+				Packages: packages,
 			}, laraveltest.Env(map[string]string{"APP_ENV": "local", "NATS_URL": s.ClientURL()}))
-			listen(t, s, client, sub)
+			listen(t, s, client, tc.sub)
 			got := subscribe(t, s, "regions.*.moved")
+			tenant := subscribe(t, s, "tenants.shop")
 			send(t, s, "regions.eu.moved", `{"region":"eu"}`)
+			select {
+			case <-tenant:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the listener's event of another type wasn't published")
+			}
 			var subjects []string
 			for range 2 {
 				select {
 				case msg := <-got:
 					subjects = append(subjects, msg.Subject)
 				case <-time.After(5 * time.Second):
-					t.Fatalf("got messages on %q, want the received event and the one its listener dispatched", subjects)
+					t.Fatalf("got messages on %q, want the received event and the explicit publish", subjects)
 				}
 			}
 			select {
@@ -327,8 +351,8 @@ func TestAReceivedEventIsNotPublishedAgain(t *testing.T) {
 				t.Errorf("got another message on %s after %q", msg.Subject, subjects)
 			case <-time.After(200 * time.Millisecond):
 			}
-			if !slices.Equal(subjects, []string{"regions.eu.moved", "regions.us.moved"}) || ran.Load() != 2 {
-				t.Errorf("got messages on %q and %d listener runs, want the received event and the dispatched one, each once", subjects, ran.Load())
+			if !slices.Equal(subjects, []string{"regions.eu.moved", "regions.ca.moved"}) || ran.Load() != 2 {
+				t.Errorf("got messages on %q and %d listener runs, want only EU and CA on NATS and two local runs", subjects, ran.Load())
 			}
 		})
 	}
