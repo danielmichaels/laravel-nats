@@ -1,13 +1,17 @@
 package laravelnats
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,6 +33,7 @@ import (
 var servers = []struct{ name, variable string }{
 	{"postgres", "LARAVEL_NATS_TEST_POSTGRES_URL"},
 	{"mysql", "LARAVEL_NATS_TEST_MYSQL_URL"},
+	{"mariadb", "LARAVEL_NATS_TEST_MARIADB_URL"},
 }
 
 // eachServer runs test once for each database server in servers.
@@ -404,6 +409,109 @@ func testRelayAfterCommit(t *testing.T, databaseURL string) {
 		t.Errorf("the message was published %d times, want once", n)
 	}
 }
+
+// The caller gets an error for a transaction that the database committed, and
+// the relay still publishes its message.
+func TestTheOutboxPublishesWhenTheCommitReplyIsLost(t *testing.T) {
+	eachServer(t, func(t *testing.T, databaseURL string) {
+		s := runServer(t)
+		direct := outboxApp(t, s.ClientURL(), databaseURL)
+		direct.Command("migrate").AssertSuccessful()
+		if _, err := db.Table(outboxTable).Delete(direct.Context()); err != nil {
+			t.Fatal(err)
+		}
+		app := outboxApp(t, s.ClientURL(), loseFirstCommitReply(t, databaseURL))
+		got := subscribe(t, s, "orders.created")
+
+		err := db.Transaction(app.Context(), func(ctx context.Context) error {
+			return event.Dispatch(ctx, orderCreated{OrderID: 1})
+		})
+		if err == nil {
+			t.Fatal("the transaction returned no error, want one for the lost commit reply")
+		}
+		if n, err := db.Table(outboxTable).Count(direct.Context()); err != nil || n != 1 {
+			t.Fatalf("the outbox has %d rows (%v) after the transaction returned an error, want the committed one", n, err)
+		}
+
+		if err := app.Tick("laravelnats:outbox"); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case msg := <-got:
+			if id := msg.Header.Get(nats.MsgIdHdr); id != "order-created-1" {
+				t.Errorf("got the message %s, want order-created-1", id)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("the committed message wasn't published")
+		}
+		select {
+		case <-got:
+			t.Error("the message was published twice, want once")
+		case <-time.After(100 * time.Millisecond):
+		}
+		if n, err := db.Table(outboxTable).Count(direct.Context()); err != nil || n != 0 {
+			t.Errorf("the outbox has %d rows (%v) after the publish, want 0", n, err)
+		}
+	})
+}
+
+// loseFirstCommitReply returns the URL of a proxy to the database. The proxy
+// waits for the reply to the first COMMIT, and then drops the client's
+// connection instead of passing the reply on.
+func loseFirstCommitReply(t *testing.T, databaseURL string) string {
+	t.Helper()
+	u, err := url.Parse(databaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := u.Host
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	u.Host = l.Addr().String()
+
+	var lost atomic.Bool
+	go func() {
+		for {
+			client, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer client.Close()
+				database, err := net.Dial("tcp", target)
+				if err != nil {
+					return
+				}
+				defer database.Close()
+				var losing atomic.Bool
+				go func() {
+					defer database.Close()
+					_, _ = io.Copy(writerFunc(func(p []byte) (int, error) {
+						if bytes.Contains(bytes.ToLower(p), []byte("commit")) && lost.CompareAndSwap(false, true) {
+							losing.Store(true)
+						}
+						return database.Write(p)
+					}), client)
+				}()
+				_, _ = io.Copy(writerFunc(func(p []byte) (int, error) {
+					if losing.Load() {
+						return 0, io.ErrClosedPipe
+					}
+					return client.Write(p)
+				}), database)
+			}()
+		}
+	}()
+
+	return u.String()
+}
+
+type writerFunc func(p []byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
 
 // longEvent has a MessageID longer than a database's default string column.
 type longEvent struct{}
