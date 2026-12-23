@@ -34,6 +34,7 @@ import (
 	"github.com/nats-io/nats-server/v2/server"
 
 	laravel "go.laravel.com"
+	"go.laravel.com/config"
 	"go.laravel.com/laraveltest"
 
 	laravelnats "github.com/danielmichaels/laravel-nats"
@@ -145,12 +146,17 @@ func (s *Server) Listen(services ...string) {
 //	}))
 //
 // The handlers' ctx carries that other application, so they don't share the
-// database or services of the one under test. The assertions don't see them.
+// database or services of the one under test. It has no database and doesn't
+// read .env or the process environment. The assertions don't see its messages.
 func (s *Server) Serve(subscriptions ...laravelnats.Subscription) {
 	s.t.Helper()
-	other := laraveltest.New(s.t, laravel.Options{Packages: []laravel.Package{
-		laravelnats.Install(func(cfg *laravelnats.Config) { cfg.Subscriptions = subscriptions }),
-	}})
+	other := laraveltest.New(s.t, laravel.Options{
+		Env:    config.NewEnv(nil),
+		Config: laraveltest.Config(),
+		Packages: []laravel.Package{
+			laravelnats.Install(func(cfg *laravelnats.Config) { cfg.Subscriptions = subscriptions }),
+		},
+	})
 	if err := testhook.Connect(other.Context(), s.server, func(testhook.Message) {}); err != nil {
 		s.t.Fatalf("natstest: %v", err)
 	}

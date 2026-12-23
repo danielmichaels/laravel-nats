@@ -44,6 +44,7 @@ Each test gets its own empty server, and the queue, cache and session stores use
 - **`AssertPublishedTimes`, `AssertNotPublished` and `Published` can miss a message that a handler publishes later.** They wait for the outbox, not for handlers. If handlers could publish, wait for all of them first. For example, call `AssertHandledAtLeast("orders.paid", 2)` before `AssertPublishedTimes("labels.print", 2)`.
 - **A request is recorded when it ends.** One that still waits for a reply isn't there yet. `Published` gives the order in which calls finished, so check order only for messages that one goroutine sends.
 - **A filtered `AssertNotPublished` fails for a message that doesn't decode**, because it can't tell whether the message matches. Use `laravelnats.Raw` when a subject carries several formats.
+- **`Serve` runs another application.** It doesn't read `.env` or the process environment, and it has no database. Give its handlers the values they need in the test.
 - **Call `Serve` before `Listen`.** When the test ends, running handlers finish before the services they call stop.
 - **A published message isn't always a stored one.** A stream drops a repeated message ID, and `AssertPublished` still sees the publish. To check, read the stream with `laravelnats.JetStream(client.Context())`.
 - **A handled request isn't always an answered one.** A reply larger than the server's limit fails after the handler succeeds. Send the request with `laravelnats.Request` and check its result.

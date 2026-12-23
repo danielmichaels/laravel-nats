@@ -179,7 +179,7 @@ Each stream and bucket now has its [native configuration](#configure-the-streams
 
 **Move `EventsMaxAge` rather than delete it.** Without `MaxAge`, the events stream has no age limit.
 
-**Settings that the package ignored with a warning now stop the application.** The error names the field to remove.
+**Settings that the package ignored with a warning now stop the application.** The error names the field to remove. Laravel can print more errors after it, such as `CACHE_STORE is set to "nats", which isn't a cache store`, because the package didn't register. Fix the first error, and the others go away.
 
 The fields for credentials, TLS files and the inbox prefix are gone. Their [environment variables](production.md#authentication) stay. If you set them in code, use the client's options:
 
@@ -206,6 +206,10 @@ The fields for credentials, TLS files and the inbox prefix are gone. Their [envi
 | `LastSequence(ctx, subject)` | `GetLastMsgForSubject` on the native client's stream |
 
 Options that only `RequestMany` accepts no longer compile with `Request`. If you keep them in a slice, use `[]laravelnats.RequestManyOption`.
+
+### Check your JetStream clients
+
+If you call `jetstream.New` on `laravelnats.Connection(ctx)`, call `laravelnats.JetStream(ctx)` instead. The old call still compiles, but its client ignores `NATS_JETSTREAM_DOMAIN` and `NATS_JETSTREAM_API_PREFIX`. See [Access the connection](#access-the-connection).
 
 ### Check your events and tests
 
