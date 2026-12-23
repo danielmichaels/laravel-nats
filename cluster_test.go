@@ -73,7 +73,7 @@ func clusterDriver(t *testing.T, lease time.Duration, nodes []*server.Server) (*
 	t.Cleanup(nc.Close)
 	d := newDriver(&conn{nc: nc}, testConfig(t, func(cfg *Config) { cfg.Replicas = 3 }))
 	d.lease = lease
-	d.leases.TTL = 5 * lease
+	d.leases.cfg.MaxAge = 5 * lease
 	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(250 * time.Millisecond) {
 		_, err := d.ready(t.Context())
 		if err == nil {

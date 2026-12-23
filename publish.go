@@ -349,13 +349,10 @@ func (c *conn) publishDurable(ctx context.Context, msg *nats.Msg) error {
 		}
 		_, err = js.PublishMsg(ctx, msg, opts...)
 	}
-	var apiErr *jetstream.APIError
-	if errors.As(err, &apiErr) {
-		switch server.ErrorIdentifier(apiErr.ErrorCode) {
-		case server.JSStreamNotMatchErr, server.JSStreamWrongLastMsgIDErrF,
-			server.JSStreamWrongLastSequenceErrF, server.JSStreamWrongLastSequenceConstantErr:
-			return fmt.Errorf("%w: %w", ErrConflict, err)
-		}
+	apiErr, ok := errors.AsType[*jetstream.APIError](err)
+	if conflicts(err) || ok && (apiErr.ErrorCode == jetstream.ErrorCode(server.JSStreamNotMatchErr) ||
+		apiErr.ErrorCode == jetstream.ErrorCode(server.JSStreamWrongLastMsgIDErrF)) {
+		return fmt.Errorf("%w: %w", ErrConflict, err)
 	}
 
 	return err

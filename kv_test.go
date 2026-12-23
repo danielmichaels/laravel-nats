@@ -212,8 +212,8 @@ func TestIncompatibleStreamSettingsStopTheApp(t *testing.T) {
 	for want, configure := range map[string]func(*Config){
 		"LARAVEL_QUEUES needs Retention":           func(cfg *Config) { cfg.QueueStream.Retention = jetstream.InterestPolicy },
 		"LARAVEL_QUEUES needs AllowMsgSchedules":   func(cfg *Config) { cfg.QueueStream.AllowMsgSchedules = false },
-		"LARAVEL_LEASES needs TTL":                 func(cfg *Config) { cfg.QueueLeases.TTL = time.Minute },
-		"SHARED needs Bucket":                      func(cfg *Config) { cfg.QueueLeases.Bucket = "SHARED" },
+		"KV_LARAVEL_LEASES needs MaxAge":           func(cfg *Config) { cfg.QueueLeases.MaxAge = time.Minute },
+		"KV_SHARED needs Name":                     func(cfg *Config) { cfg.QueueLeases.Name = "KV_SHARED" },
 		"LARAVEL_EVENTS needs NoAck":               func(cfg *Config) { cfg.EventsStream.NoAck = true },
 		"KV_LARAVEL_LOCKS needs Discard":           func(cfg *Config) { cfg.LocksStream.Discard = jetstream.DiscardOld },
 		"KV_LARAVEL_LOCKS needs Retention":         func(cfg *Config) { cfg.LocksStream.Retention = jetstream.InterestPolicy },
@@ -234,12 +234,12 @@ func TestIncompatibleStreamSettingsStopTheApp(t *testing.T) {
 
 func TestReplicasReachesEveryStreamAndBucket(t *testing.T) {
 	cfg := testConfig(t, func(cfg *Config) { cfg.Replicas = 3 })
-	got := map[string]int{cfg.QueueLeases.Bucket: cfg.QueueLeases.Replicas}
+	got := map[string]int{cfg.QueueLeases.Name: cfg.QueueLeases.Replicas}
 	for _, s := range []jetstream.StreamConfig{cfg.QueueStream, cfg.EventsStream, cfg.CacheStream, cfg.LocksStream, cfg.SessionsStream, cfg.FeaturesStream} {
 		got[s.Name] = s.Replicas
 	}
 	want := map[string]int{
-		"LARAVEL_QUEUES": 3, "LARAVEL_LEASES": 3, "LARAVEL_EVENTS": 3, "KV_LARAVEL_CACHE": 3,
+		"LARAVEL_QUEUES": 3, "KV_LARAVEL_LEASES": 3, "LARAVEL_EVENTS": 3, "KV_LARAVEL_CACHE": 3,
 		"KV_LARAVEL_LOCKS": 3, "KV_LARAVEL_SESSIONS": 3, "KV_LARAVEL_FEATURES": 3,
 	}
 	if !maps.Equal(got, want) {

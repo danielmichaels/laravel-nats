@@ -46,9 +46,9 @@ const requestTimeout = 5 * time.Second
 // reservation, because the server accepts an acknowledgement from any
 // delivery of a message.
 type driver struct {
-	// stream and leases are Config.QueueStream and Config.QueueLeases.
+	// stream is Config.QueueStream.
 	stream   jetstream.StreamConfig
-	leases   jetstream.KeyValueConfig
+	leases   *bucket
 	subject  string
 	blockFor time.Duration
 	lease    time.Duration
@@ -68,7 +68,7 @@ type backend struct {
 	nc        *nats.Conn
 	js        jetstream.JetStream
 	stream    jetstream.Stream
-	leases    jetstream.KeyValue
+	leases    *bucket
 	lease     time.Duration
 	consumers sync.Map
 }
@@ -92,7 +92,7 @@ func (d *driver) Close() error {
 }
 
 func newDriver(c *conn, cfg Config) *driver {
-	return &driver{stream: cfg.QueueStream, leases: cfg.QueueLeases, subject: cfg.QueueSubject, blockFor: cfg.QueueBlockFor, lease: queue.Lease, conn: c}
+	return &driver{stream: cfg.QueueStream, leases: newBucket(c, "lease", cfg.QueueLeases), subject: cfg.QueueSubject, blockFor: cfg.QueueBlockFor, lease: queue.Lease, conn: c}
 }
 
 // ready connects and sets up the stream and the bucket the first time it
@@ -116,26 +116,10 @@ func (d *driver) ready(ctx context.Context) (*backend, error) {
 	if !stream.CachedInfo().Config.AllowMsgSchedules {
 		return nil, fmt.Errorf("laravelnats: the server didn't enable message schedules on the stream %s, which delayed jobs need: use nats-server 2.14 or later", d.stream.Name)
 	}
-	cfg := d.leases
-	var leases jetstream.KeyValue
-	err = adopt(ctx, js, jetstream.StreamConfig{
-		Name:      "KV_" + cfg.Bucket,
-		Subjects:  []string{"$KV." + cfg.Bucket + ".>"},
-		Retention: jetstream.LimitsPolicy,
-		Replicas:  cfg.Replicas,
-	}, true, func(stream jetstream.StreamConfig, exists bool) (err error) {
-		cfg.Replicas = stream.Replicas
-		if exists {
-			leases, err = js.UpdateKeyValue(ctx, cfg)
-		} else {
-			leases, err = js.CreateKeyValue(ctx, cfg)
-		}
-		return err
-	})
-	if err != nil {
-		return nil, fmt.Errorf("laravelnats: set up the bucket %s: %w", cfg.Bucket, err)
+	if _, _, err := d.leases.ready(ctx); err != nil {
+		return nil, err
 	}
-	d.backend = &backend{nc: nc, js: js, stream: stream, leases: leases, lease: d.lease}
+	d.backend = &backend{nc: nc, js: js, stream: stream, leases: d.leases, lease: d.lease}
 	server := "embedded"
 	if !d.embedded {
 		server = nc.ConnectedUrlRedacted()
@@ -150,10 +134,9 @@ func (d *driver) ready(ctx context.Context) (*backend, error) {
 }
 
 // check makes the next call set up the stream and the bucket again when err
-// says that one no longer exists, such as after someone deleted it. A read
-// from a deleted bucket gets no responders.
+// says that one no longer exists, such as after someone deleted it.
 func (d *driver) check(b *backend, err error) {
-	if !streamGone(err) && !errors.Is(err, nats.ErrNoResponders) {
+	if !streamGone(err) {
 		return
 	}
 	d.mu.Lock()
@@ -163,42 +146,27 @@ func (d *driver) check(b *backend, err error) {
 	}
 }
 
-// provision creates the stream of cfg, or updates the existing stream of
-// that name to cfg when [owned] accepts it. It never deletes a stream.
-func provision(ctx context.Context, js jetstream.JetStream, cfg jetstream.StreamConfig, subjects bool) (jetstream.Stream, error) {
-	var stream jetstream.Stream
-	err := adopt(ctx, js, cfg, subjects, func(cfg jetstream.StreamConfig, exists bool) (err error) {
+// provision checks the stream of want with [owned], then creates or updates
+// it. When another process creates or deletes the stream between the two,
+// provision checks it again and applies once more, so it never updates a
+// stream it didn't check. It never deletes a stream.
+func provision(ctx context.Context, js jetstream.JetStream, want jetstream.StreamConfig, subjects bool) (stream jetstream.Stream, err error) {
+	for range 2 {
+		cfg, exists, checkErr := owned(ctx, js, want, subjects)
+		if checkErr != nil {
+			return nil, checkErr
+		}
 		if exists {
 			stream, err = js.UpdateStream(ctx, cfg)
 		} else {
 			stream, err = js.CreateStream(ctx, cfg)
 		}
-		return err
-	})
-
-	return stream, err
-}
-
-// adopt checks the stream of want with [owned], then creates or updates
-// it with apply. When another process creates or deletes the stream
-// between the check and apply, adopt checks it again and applies once
-// more, so it never updates a stream it didn't check.
-func adopt(ctx context.Context, js jetstream.JetStream, want jetstream.StreamConfig, subjects bool, apply func(cfg jetstream.StreamConfig, exists bool) error) error {
-	var err error
-	for range 2 {
-		var cfg jetstream.StreamConfig
-		var exists bool
-		if cfg, exists, err = owned(ctx, js, want, subjects); err != nil {
-			return err
-		}
-		err = apply(cfg, exists)
-		if !errors.Is(err, jetstream.ErrStreamNameAlreadyInUse) && !errors.Is(err, jetstream.ErrStreamNotFound) &&
-			!errors.Is(err, jetstream.ErrBucketNotFound) {
-			return err
+		if !errors.Is(err, jetstream.ErrStreamNameAlreadyInUse) && !errors.Is(err, jetstream.ErrStreamNotFound) {
+			break
 		}
 	}
 
-	return err
+	return stream, err
 }
 
 // owned returns an error when a stream named want.Name exists with other
@@ -504,31 +472,35 @@ func (d *driver) claim(ctx context.Context, b *backend, name string, msg jetstre
 	j := &job{
 		b:        b,
 		queue:    name,
-		key:      fmt.Sprintf("%s.%d-%d", escapeDotted(name), meta.Sequence.Stream, meta.Timestamp.UnixNano()),
+		key:      b.leases.key(escapeDotted(name), fmt.Sprintf("%d-%d", meta.Sequence.Stream, meta.Timestamp.UnixNano())),
 		reply:    msg.Reply(),
 		attempts: meta.NumDelivered,
 		payload:  msg.Data(),
 		until:    fetched.Add(b.lease),
 	}
-	// A replica may answer Get with an older value, which makes Update
+	// A first delivery has no record yet, so it writes without a read. A
+	// replica may answer a read with an older value, which makes the write
 	// conflict and the loop read again. It can't show a newer one.
-	for {
-		entry, err := b.leases.Get(ctx, j.key)
-		if errors.Is(err, jetstream.ErrKeyNotFound) {
-			j.rev, err = b.leases.Create(ctx, j.key, lease{state: held, attempts: j.attempts}.encode())
-		} else if err == nil {
-			current := decode(entry.Value())
+	var current entry
+	for read := j.attempts > 1; ; read = true {
+		if read {
+			if current, err = b.leases.read(ctx, j.key); err != nil {
+				return nil, fmt.Errorf("laravelnats: claim a job of the queue %s: %w", name, err)
+			}
+		}
+		if current.live {
+			l := decode(current.value)
 			switch {
-			case current.attempts >= j.attempts:
+			case l.attempts >= j.attempts:
 				return nil, nil
-			case current.state == deleted:
+			case l.state == deleted:
 				_, err := j.request(ctx, "+ACK")
 				return nil, err
 			}
-			j.rev, err = b.leases.Update(ctx, j.key, lease{state: held, attempts: j.attempts}.encode(), entry.Revision())
 		}
+		j.rev, err = j.write(ctx, held, current.seq)
 		switch {
-		case conflict(err):
+		case conflicts(err):
 			continue
 		case err != nil:
 			return nil, fmt.Errorf("laravelnats: claim a job of the queue %s: %w", name, err)
@@ -555,8 +527,7 @@ func (d *driver) Clear(ctx context.Context, name string) (_ int64, err error) {
 	if err != nil {
 		return 0, err
 	}
-	leases := jetstream.StreamPurgeRequest{Subject: "$KV." + d.leases.Bucket + "." + escapeDotted(name) + ".*"}
-	if _, err := d.conn.purge(ctx, "KV_"+d.leases.Bucket, leases); err != nil {
+	if err := d.leases.purge(ctx, d.leases.key(escapeDotted(name), "*")); err != nil {
 		return 0, err
 	}
 
@@ -718,13 +689,13 @@ func (j *job) Release(ctx context.Context, delay time.Duration) (bool, error) {
 // answer a read with an older value. Any later write, such as another
 // delivery's claim or Clear, makes the update conflict.
 func (j *job) settle(ctx context.Context, next state, ack string) (bool, error) {
-	rev, err := j.b.leases.Update(ctx, j.key, lease{state: next, attempts: j.attempts}.encode(), j.rev)
+	rev, err := j.write(ctx, next, j.rev)
 	switch {
-	case conflict(err) && next == deleted && j.deleting:
+	case conflicts(err) && next == deleted && j.deleting:
 		if ok, err := j.deletedHere(ctx); !ok || err != nil {
 			return false, err
 		}
-	case conflict(err):
+	case conflicts(err):
 		return false, nil
 	case err != nil:
 		if next == deleted {
@@ -745,6 +716,12 @@ func (j *job) settle(ctx context.Context, next state, ack string) (bool, error) 
 	return ok, err
 }
 
+// write records state as this delivery's, if seq is still the record's last
+// revision.
+func (j *job) write(ctx context.Context, state state, seq uint64) (uint64, error) {
+	return j.b.leases.write(ctx, message(j.key, lease{state, j.attempts}.encode(), time.Time{}), &seq)
+}
+
 // deletedHere reports whether the lease record is the deleted record that
 // this delivery wrote. No other delivery writes this delivery's attempts,
 // and a later delivery that finds the record deleted acks the job without
@@ -752,17 +729,15 @@ func (j *job) settle(ctx context.Context, next state, ack string) (bool, error) 
 // that answers with the revision this delivery last held, or an older one,
 // is behind the update that conflicted.
 func (j *job) deletedHere(ctx context.Context) (bool, error) {
-	entry, err := j.b.leases.Get(ctx, j.key)
+	entry, err := j.b.leases.read(ctx, j.key)
 	switch {
-	case errors.Is(err, jetstream.ErrKeyNotFound):
-		return false, nil
-	case err != nil:
+	case err != nil || !entry.live:
 		return false, err
-	case entry.Revision() <= j.rev:
+	case entry.seq <= j.rev:
 		return false, fmt.Errorf("laravelnats: a replica answered with an older lease of %s", j.key)
 	}
 
-	return decode(entry.Value()) == lease{state: deleted, attempts: j.attempts}, nil
+	return decode(entry.value) == lease{state: deleted, attempts: j.attempts}, nil
 }
 
 // request sends ack on the delivery's reply subject and waits for the
@@ -775,12 +750,4 @@ func (j *job) request(ctx context.Context, ack string) (bool, error) {
 	}
 
 	return true, nil
-}
-
-// conflict reports whether a compare-and-set on the leases bucket lost to
-// another writer. Create reports it as ErrKeyExists and Update as
-// ErrKeyRevisionMismatch, with a different server code on replicated
-// buckets.
-func conflict(err error) bool {
-	return errors.Is(err, jetstream.ErrKeyExists) || errors.Is(err, jetstream.ErrKeyRevisionMismatch)
 }

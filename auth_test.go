@@ -93,7 +93,7 @@ func TestEachWayToAuthenticateRunsAJob(t *testing.T) {
 			o.Users = []*server.User{{Username: "laravel", Password: "s3cret", Permissions: &server.Permissions{
 				Publish: &server.SubjectPermission{Allow: []string{
 					"laravel.queues.>", "$KV.LARAVEL_LEASES.>", "$JS.ACK.LARAVEL_QUEUES.>",
-					"$JS.API.INFO", "$JS.API.STREAM.*.LARAVEL_QUEUES", "$JS.API.STREAM.*.KV_LARAVEL_LEASES",
+					"$JS.API.STREAM.*.LARAVEL_QUEUES", "$JS.API.STREAM.*.KV_LARAVEL_LEASES",
 					"$JS.API.STREAM.MSG.GET.LARAVEL_QUEUES", "$JS.API.CONSUMER.*.LARAVEL_QUEUES.>",
 					"$JS.API.CONSUMER.MSG.NEXT.LARAVEL_QUEUES.*",
 					"$JS.API.DIRECT.GET.KV_LARAVEL_LEASES.>",

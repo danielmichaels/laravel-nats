@@ -70,23 +70,23 @@ laravelnats.Install(func(cfg *laravelnats.Config) {
 | --- | --- | --- |
 | `EventsStream` | The events stream. Without `Subjects`, the package creates none | `LARAVEL_EVENTS` |
 | `QueueStream` | The stream of every queue. If you set `Subjects`, they must cover the `QueueSubject` prefix, `laravel.queues` by default | `LARAVEL_QUEUES` |
-| `QueueLeases` | The queue's lease bucket, for settings such as storage limits and replicas | `LARAVEL_LEASES` |
+| `QueueLeases` | The stream behind the queue's lease bucket, for settings such as storage limits and replicas | `KV_LARAVEL_LEASES` |
 | `CacheStream` | The stream behind the [value bucket](cache.md#how-it-maps-to-kv) | `KV_LARAVEL_CACHE` |
 | `LocksStream` | The stream behind the lock bucket. Its limits are independent of `CacheStream` | `KV_LARAVEL_LOCKS` |
 | `SessionsStream`, `FeaturesStream` | The streams behind the session and feature buckets | `KV_LARAVEL_SESSIONS`, `KV_LARAVEL_FEATURES` |
 
 `cfg.Replicas` sets the replicas of every resource whose own `Replicas` is zero. When both are zero, an existing resource keeps its count and a new one gets one replica.
 
-To rename a bucket, set its [environment variable](#environment-variables), or set the stream's `Name` to `KV_` and the bucket. Leave `Subjects` empty on the four store streams, because the package derives them from the name.
+To rename a bucket, set its [environment variable](#environment-variables), or set the stream's `Name` to `KV_` and the bucket. The lease bucket takes its name from the queue stream instead. Leave `Subjects` empty on the lease and store streams, because the package derives them from the name.
 
 **The application refuses to start when a setting can't work.** The error names the stream, the field and the value it needs.
 
 | Resource | Required settings |
 | --- | --- |
-| Queue, events and stores | `NoAck = false` and `Sealed = false` so writes can succeed and receive an acknowledgement |
-| Queue and stores | No `SubjectTransform`, `DenyPurge` or `DiscardNewPerSubject`. Consumers and keys use their original subjects, clear operations need purge access and stores must replace keys. |
+| Queue, leases, events and stores | `NoAck = false` and `Sealed = false` so writes can succeed and receive an acknowledgement |
+| Queue, leases and stores | No `SubjectTransform`, `DenyPurge` or `DiscardNewPerSubject`. Consumers and keys use their original subjects, clear operations need purge access and stores must replace keys. |
 | Queue | `WorkQueuePolicy`, `AllowMsgSchedules` and `AllowRollup` so jobs can wait for workers and delayed jobs can run. JetStream rejects `DiscardNew` with schedules. |
-| Queue leases | The package's `Bucket` and `TTL` |
+| Queue leases | The package's `Name` and `MaxAge`, `MaxMsgsPerSubject = 1` and `LimitsPolicy`, so each job has one current reservation |
 | Stores | `LimitsPolicy` so keys stay readable without a consumer |
 | Cache, locks and sessions | `AllowMsgTTL` so the server can expire each key |
 | Cache and locks | `MaxMsgsPerSubject = 1` so only the current revision is visible |
@@ -151,6 +151,18 @@ for _, ack := range acks {
 Check every future, because `PublishAsync` returns no error when the stream refuses a message, and `PublishAsyncComplete` doesn't report one. Each call of `JetStream` returns a new client. After its first asynchronous publish, a client keeps a subscription for acknowledgements until you call `CleanupPublisher`. Call it when you finish, because it also fails publishes that are still waiting.
 
 Native calls skip the outbox, and they also run in the application's tests.
+
+## Upgrade from v0.10.0
+
+`cfg.QueueLeases` is now a `jetstream.StreamConfig`, like the settings of the other buckets. `MaxBytes`, `Replicas`, `Storage` and `Placement` keep their names. The bucket on the server doesn't change.
+
+| v0.10.0 | Now |
+| --- | --- |
+| `cfg.QueueLeases.Bucket`, `TTL` | `Name` and `MaxAge`, which the package sets |
+| `cfg.QueueLeases.MaxValueSize` | `MaxMsgSize` |
+| `cfg.QueueLeases.Compression = true` | `Compression = jetstream.S2Compression` |
+
+The queue no longer needs permission to publish `$JS.API.INFO`. Remove it once no v0.10.0 process runs, unless your own code calls `AccountInfo` or creates key-value buckets.
 
 ## Upgrade from v0.9.0
 

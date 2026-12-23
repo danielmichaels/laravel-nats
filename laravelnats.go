@@ -83,11 +83,11 @@ type Config struct {
 	// needs work queue retention, original subjects, acknowledgements,
 	// purges, rollups and schedules.
 	QueueStream jetstream.StreamConfig
-	// QueueLeases is the bucket that keeps the reservations of jobs. The
-	// package sets its Bucket and TTL, because each queue stream needs its own
-	// reservations for 5 times queue.Lease. The bucket is LARAVEL_LEASES, or
-	// LEASES_<stream> for a QueueStream with another name.
-	QueueLeases jetstream.KeyValueConfig
+	// QueueLeases is the stream behind the bucket that keeps the reservations
+	// of jobs. The package sets its Name and MaxAge, because each queue stream
+	// needs its own reservations for 5 times queue.Lease. The bucket is
+	// LARAVEL_LEASES, or LEASES_<stream> for a QueueStream with another name.
+	QueueLeases jetstream.StreamConfig
 	// QueueSubject prefixes the subjects of every queue. It defaults to
 	// laravel.queues, so the default queue's jobs are on
 	// laravel.queues.jobs.default.
@@ -190,7 +190,7 @@ func defaults(env *config.Env, dir string) Config {
 			AllowRollup:       true,
 			AllowMsgSchedules: true,
 		},
-		QueueLeases:    jetstream.KeyValueConfig{TTL: 5 * queue.Lease, Storage: jetstream.FileStorage},
+		QueueLeases:    leaseStream(),
 		QueueSubject:   "laravel.queues",
 		QueueBlockFor:  time.Duration(env.Int("NATS_QUEUE_BLOCK_FOR", 0)) * time.Second,
 		CacheStream:    storeStream(env.String("NATS_CACHE_BUCKET", "LARAVEL_CACHE")),
@@ -280,14 +280,14 @@ func (p *natsPackage) Register(app *laravel.Registrar) error {
 // complete fills in the names, subjects and replicas that follow from other
 // settings, and refuses streams that the package can't work with.
 func (cfg *Config) complete() error {
-	leases, locks := "LEASES_"+cfg.QueueStream.Name, "KV_LOCKS_"+strings.TrimPrefix(cfg.CacheStream.Name, "KV_")
+	leases, locks := "KV_LEASES_"+cfg.QueueStream.Name, "KV_LOCKS_"+strings.TrimPrefix(cfg.CacheStream.Name, "KV_")
 	if cfg.QueueStream.Name == "LARAVEL_QUEUES" {
-		leases = "LARAVEL_LEASES"
+		leases = "KV_LARAVEL_LEASES"
 	}
 	if cfg.CacheStream.Name == "KV_LARAVEL_CACHE" {
 		locks = "KV_LARAVEL_LOCKS"
 	}
-	cfg.QueueLeases.Bucket = cmp.Or(cfg.QueueLeases.Bucket, leases)
+	cfg.QueueLeases.Name = cmp.Or(cfg.QueueLeases.Name, leases)
 	cfg.LocksStream.Name = cmp.Or(cfg.LocksStream.Name, locks)
 	if cfg.QueueStream.Subjects == nil {
 		cfg.QueueStream.Subjects = []string{cfg.QueueSubject + ".>"}
@@ -311,8 +311,9 @@ func (cfg *Config) complete() error {
 		require(q.Name, "Retention", q.Retention, jetstream.WorkQueuePolicy),
 		require(q.Name, "AllowMsgSchedules", q.AllowMsgSchedules, true),
 		require(q.Name, "AllowRollup", q.AllowRollup, true),
-		require(l.Bucket, "Bucket", l.Bucket, leases),
-		require(l.Bucket, "TTL", l.TTL, 5*queue.Lease),
+		require(l.Name, "Name", l.Name, leases),
+		require(l.Name, "MaxAge", l.MaxAge, 5*queue.Lease),
+		require(l.Name, "MaxMsgsPerSubject", l.MaxMsgsPerSubject, 1),
 		require(cfg.LocksStream.Name, "Discard", cfg.LocksStream.Discard, jetstream.DiscardNew),
 	}
 	used := map[string]string{}
@@ -322,7 +323,7 @@ func (cfg *Config) complete() error {
 	}{
 		{"EventsStream", cfg.EventsStream},
 		{"QueueStream", q},
-		{"QueueLeases", jetstream.StreamConfig{Name: "KV_" + l.Bucket}},
+		{"QueueLeases", l},
 		{"CacheStream (NATS_CACHE_BUCKET)", cfg.CacheStream},
 		{"LocksStream", cfg.LocksStream},
 		{"SessionsStream (NATS_SESSION_BUCKET)", cfg.SessionsStream},
@@ -333,7 +334,7 @@ func (cfg *Config) complete() error {
 		}
 		used[s.stream.Name] = s.setting
 	}
-	for i, s := range []jetstream.StreamConfig{cfg.CacheStream, cfg.LocksStream, cfg.SessionsStream, cfg.FeaturesStream} {
+	for i, s := range []jetstream.StreamConfig{cfg.CacheStream, cfg.LocksStream, cfg.SessionsStream, cfg.FeaturesStream, l} {
 		if name, ok := strings.CutPrefix(s.Name, "KV_"); !ok || !bucketName.MatchString(name) {
 			errs = append(errs, fmt.Errorf("laravelnats: %q can't be the stream of a bucket: use KV_ and a name of letters, digits, - and _", s.Name))
 		}
