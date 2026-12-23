@@ -143,7 +143,10 @@ func (b *bucket) read(ctx context.Context, subject string) (entry, error) {
 	if err != nil {
 		return entry{}, b.gone(err)
 	}
-	e := entry{value: msg.Data, seq: msg.Sequence, live: msg.Header.Get(operationHeader) == ""}
+	// The server leaves a marker for an expired key when the application's
+	// callback sets SubjectDeleteMarkerTTL.
+	removed := msg.Header.Get(operationHeader) != "" || msg.Header.Get(jetstream.MarkerReasonHeader) != ""
+	e := entry{value: msg.Data, seq: msg.Sequence, live: !removed}
 	if expires := msg.Header.Get(expiresHeader); expires != "" {
 		ms, err := strconv.ParseInt(expires, 10, 64)
 		e.expires = time.UnixMilli(ms)
