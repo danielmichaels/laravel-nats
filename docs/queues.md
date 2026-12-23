@@ -13,6 +13,15 @@ Jobs are delivered at least once, as with the `database` driver: a job whose wor
 
 Zero preserves the replica count of an existing stream or bucket. An explicit `cfg.Replicas = 1` lowers three replicas to one. Set the same value in every process.
 
+**Raising the count on an existing stream takes time.** The configuration shows the new count at once, but the servers still have to copy the data. Until they finish, the stream can have only one live copy, and creating a consumer, such as for a queue that no worker has read yet, can fail with a 503 (error code 10023). Before you rely on the new count, check the live copies of each stream:
+
+```sh
+nats stream info LARAVEL_QUEUES
+nats stream info KV_LARAVEL_LEASES
+```
+
+With three replicas, `Cluster Information` must show a leader and two replicas that are `current`. The `Replicas` line only shows the configured count.
+
 ### Failure cases
 
 - If `Push` times out waiting for the server, the job may still be stored, so dispatching it again can queue it twice. The `database` driver has the same ambiguity when a commit's connection drops.

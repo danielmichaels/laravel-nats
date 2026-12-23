@@ -152,6 +152,8 @@ You can also build a driver yourself with `laravelnats.New(nc, laravelnats.Queue
 
 ## Upgrade from v0.9.0
 
+**If you use the outbox, run the migration before you start updated processes.** It adds the `base64` column. Without that column, every publish through the outbox fails, including JSON. Follow the [outbox instructions](outbox.md#enable-the-outbox).
+
 These settings have new names. The old names don't compile, and the streams and buckets don't change.
 
 | v0.9.0 | Now |
@@ -162,10 +164,33 @@ These settings have new names. The old names don't compile, and the streams and 
 | `cfg.EventsMaxAge` | `s.MaxAge` in `ConfigureEvents` |
 | `laravelnats.Options` | `laravelnats.QueueOptions` |
 | `laravelnats.Options.Replicas` | `Replicas` in both `ConfigureStream` and `ConfigureLeases` |
-| `laravelnats.Connect(url, options)` | `laravelnats.New(nc, options)` with your own connection, which you close. Pass `nats.MaxReconnects(-1)` to `nats.Connect` to keep reconnecting without a limit. |
+| `laravelnats.Connect(url, options)` | `laravelnats.New(nc, options)` with [your own connection](#replace-connect) |
 
 **Move `EventsMaxAge` rather than delete it.** Without `s.MaxAge`, the events stream has no age limit. If you already set `ConfigureEvents`, add the line to that callback, because a second one replaces it.
 
 Options that only `RequestMany` or `PublishDurable` accept no longer compile with `Request` or `Publish`. If you keep options in a slice, use `[]laravelnats.RequestManyOption` for `RequestMany` and `[]laravelnats.PublishDurableOption` for `PublishDurable`.
+
+### Replace Connect
+
+`Connect` dialed on first use, tried again on each later use, and reconnected without a limit. `nats.Connect` dials at once, and by default returns an error when no server answers. To start while the server is down and keep trying, set both of these options:
+
+```go
+nc, err := nats.Connect(url,
+	nats.RetryOnFailedConnect(true),
+	nats.MaxReconnects(-1),
+	// the options that you passed to laravelnats.Connect
+)
+if err != nil {
+	return err
+}
+defer nc.Close()
+driver := laravelnats.New(nc, laravelnats.QueueOptions{})
+```
+
+Pass the NATS options that you gave to `laravelnats.Connect` to `nats.Connect` instead. Close the connection yourself when the application stops, because the driver doesn't close it.
+
+- **`nats.Connect` returns no error while the server is down.** Until the server answers, a queue call waits up to 5 seconds and then returns an error. Calls work again after the client connects, without a restart.
+- **`RetryOnFailedConnect` needs `MaxReconnects(-1)`.** With a limit, the client closes the connection after its last try, and the driver can't open it again.
+- **Wrong credentials still close the connection.** The client stops when the server refuses the same credentials twice, and `nats.Connect` may not return that error. Check `nc.Status()` and `nc.LastError()`, or set `nats.ClosedHandler`.
 
 [Back to laravel-nats](../README.md)
