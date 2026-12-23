@@ -496,65 +496,6 @@ func TestRequestAndReplyWorkWithOnlyTheDocumentedPermissions(t *testing.T) {
 	}
 }
 
-// An event that publishes to NATS needs its consumer and stream for each
-// message, so a missing permission must stop the listener, not every message.
-func TestAnEventWithoutItsPermissionsStopsTheListenerAtStartup(t *testing.T) {
-	consumerInfo, streamInfo := "$JS.API.CONSUMER.INFO.REGIONS.>", "$JS.API.STREAM.INFO.REGIONS"
-	event := Event[regionMoved]("regions.*.planned").Durable("moves").Stream("REGIONS")
-	for name, c := range map[string]struct {
-		sub  Subscription
-		deny string
-		want string
-	}{
-		"consumer info": {event.Fanout(), consumerInfo, "$JS.API.CONSUMER.INFO.REGIONS.<consumer>"},
-		"stream info":   {Event[regionMoved]("regions.*.planned").Durable("moves"), streamInfo, streamInfo},
-		"both allowed":  {event.Fanout(), "unused", ""},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			s := runServer(t, func(o *server.Options) {
-				o.Users = []*server.User{{Username: "admin", Password: "p"}, {Username: "laravel", Password: "p", Permissions: &server.Permissions{
-					Publish: &server.SubjectPermission{Deny: []string{c.deny}},
-				}}}
-			})
-			nc, err := nats.Connect(s.ClientURL(), nats.UserInfo("admin", "p"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(nc.Close)
-			js, err := jetstream.New(nc)
-			if err != nil {
-				t.Fatal(err)
-			}
-			stream, err := js.CreateStream(t.Context(), jetstream.StreamConfig{Name: "REGIONS", Subjects: []string{"regions.*.planned"}})
-			if err != nil {
-				t.Fatal(err)
-			}
-			client := newApp(t, map[string]string{"NATS_URL": s.ClientURL(), "NATS_USER": "laravel", "NATS_PASSWORD": "p"})
-			if c.want == "" {
-				listenWith(t, client, []Subscription{c.sub}, nil)
-				return
-			}
-			l, err := newListen(laravel.ServicesOf[*conn](client.Context()), []Subscription{c.sub}, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			ctx, cancel := context.WithTimeout(client.Context(), 3*time.Second)
-			defer cancel()
-			if err := l.Run(ctx, console.New(nil, io.Discard, io.Discard)); err == nil || !strings.Contains(err.Error(), c.want) {
-				t.Errorf("the listener returned %v, want an error that names %s", err, c.want)
-			}
-			info, err := stream.Info(t.Context())
-			if err != nil {
-				t.Fatal(err)
-			}
-			if info.State.Consumers != 0 {
-				t.Errorf("the refused listener left %d consumers", info.State.Consumers)
-			}
-		})
-	}
-}
-
 // A user with only the documented permissions for events publishes to a
 // stored subject and runs a shared and a fanout durable subscription.
 func TestEventsWorkWithOnlyTheDocumentedPermissions(t *testing.T) {

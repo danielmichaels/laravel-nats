@@ -76,7 +76,7 @@ func TestSubjectContracts(t *testing.T) {
 		t.Fatal("outside listener")
 	}
 	f := func(context.Context, order) error { return nil }
-	for _, subs := range [][]Subscription{{Subscribe("orders.{id}", f).Queue("orders"), Subscribe("orders.*", f).Queue("orders")}, {Subscribe("orders.{bad", f)}, {Event[orderCreated]("orders.{id}")}} {
+	for _, subs := range [][]Subscription{{Subscribe("orders.{id}", f).Queue("orders"), Subscribe("orders.*", f).Queue("orders")}, {Subscribe("orders.{bad", f)}} {
 		if _, e := newListen(nil, subs, nil); e == nil {
 			t.Error("registration accepted")
 		}
