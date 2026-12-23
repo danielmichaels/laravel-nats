@@ -1,5 +1,15 @@
 # Production
 
+Start with [cluster sizing](#clusters), [authentication](#authentication) and [permissions](#permissions). The drivers and messaging can share a server without sharing access to every subject. For example, a dashboard that reads `orders.created` doesn't need permission to submit Laravel jobs.
+
+| What the process does | What to run |
+| --- | --- |
+| Process Laravel jobs, including queued listeners and workflow steps | [`queue:work`](queues.md#what-runs-on-the-queue) |
+| Handle subscriptions, incoming events or requests | [`nats:listen`](#deploy-the-listener) |
+| Use the stores, publish messages or send requests only | No extra worker or listener for those operations. With the outbox, keep a [relay process](outbox.md#what-happens-on-commit) running. |
+
+If the application does both kinds of work, run both commands as separate processes. Each process uses its own connection. Give them separate credentials if they need different permissions.
+
 ## Trace listener work
 
 Use Laravel's tracing configuration (`OTEL_EXPORTER_OTLP_ENDPOINT` or `laravel.Options.TracerProvider`). Without a configured tracer, the listener records no spans. The package does not install an exporter. By default it does not send or read trace context in NATS headers, so each application starts its own traces.
