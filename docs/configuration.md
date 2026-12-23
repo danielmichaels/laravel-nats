@@ -158,6 +158,28 @@ These settings have new names. The old names don't compile, and the streams and 
 
 Options that only `RequestMany` or `PublishDurable` accept no longer compile with `Request` or `Publish`. If you keep options in a slice, use `[]laravelnats.RequestManyOption` for `RequestMany` and `[]laravelnats.PublishDurableOption` for `PublishDurable`.
 
+### Replace Subject and Params
+
+`laravelnats.Subject` and the `laravelnats.Params` map are gone, because a wrong name failed only when the code ran. Declare the pattern with a struct instead. `MustPattern` checks the names when the application starts:
+
+```go
+// v0.9.0
+subject, err := laravelnats.Subject("billing.{account}.invoice", "account", "7")
+
+// Now
+type InvoiceSubject struct {
+	Account string `nats:"account"`
+}
+
+var invoices = laravelnats.MustPattern[InvoiceSubject]("billing.{account}.invoice")
+
+subject, err := invoices.Build(InvoiceSubject{Account: "7"})
+```
+
+To publish a message that holds the values, tag its fields and [let the publish fill the subject](messaging.md#put-event-fields-in-the-subject).
+
+**Patterns whose names are known only at run time have no replacement.** Build that subject yourself, and refuse a value that is empty or contains a dot. A value such as `7.eu` adds a token, and the subject is still valid.
+
 ### Replace manual queue registration
 
 `laravelnats.New`, `laravelnats.Connect` and the concrete `laravelnats.Driver` type are gone. Remove the driver from `laravel.Options.QueueConnections`. Register `laravelnats.Install` once in `bootstrap/app.go`, or update your existing registration:
