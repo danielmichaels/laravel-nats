@@ -7,7 +7,6 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
-	"sync/atomic"
 
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
@@ -209,20 +208,6 @@ func (c *conn) publishDurableEvent(ctx context.Context, e DurablePublishable) er
 
 type receivedKey struct{}
 
-// receivedEvent is an event that came from NATS, until its dispatch reaches
-// the package's listeners.
-type receivedEvent struct {
-	event   reflect.Type
-	skipped atomic.Bool
-}
-
-// received makes the dispatch of e with the returned context skip e's
-// publish. Events that e's listeners dispatch are published, also those of
-// e's type.
-func received(ctx context.Context, e any) context.Context {
-	return context.WithValue(ctx, receivedKey{}, &receivedEvent{event: reflect.TypeOf(e)})
-}
-
 func eventSubject(e any) (string, error) {
 	if v := reflect.ValueOf(e); v.Kind() == reflect.Pointer && v.IsNil() {
 		return "", fmt.Errorf("laravelnats: nil event %T: %w", e, nats.ErrBadSubject)
@@ -242,7 +227,7 @@ func eventSubject(e any) (string, error) {
 }
 
 func (c *conn) publishEventOn(ctx context.Context, e any, durable bool) error {
-	if r, ok := ctx.Value(receivedKey{}).(*receivedEvent); ok && r.event == reflect.TypeOf(e) && r.skipped.CompareAndSwap(false, true) {
+	if ctx.Value(receivedKey{}) == reflect.TypeOf(e) {
 		return nil
 	}
 	subject, err := eventSubject(e)

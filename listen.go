@@ -143,13 +143,14 @@ func Subscribe[T any](subject string, handle func(ctx context.Context, msg T) er
 //
 //	laravelnats.Event[events.OrderProcessed]("orders.processed")
 //
-// The event isn't published to NATS again, even if T is [Publishable] or
-// [DurablePublishable]. Other events that its listeners dispatch are published
-// as usual. So an application that both dispatches T and receives it here runs
-// T's listeners twice: once where it dispatches T, and once in nats:listen.
+// Dispatches of the received event's type with the listener's context run
+// local listeners only. Other types publish as usual. To send another event
+// of the same type to NATS, call [Publish] or [PublishDurable] explicitly.
+// An application that both dispatches T and receives it here runs T's
+// listeners twice: once where it dispatches T, and once in nats:listen.
 func Event[T any](subject string) LiveSubscription {
 	return Subscribe(subject, func(ctx context.Context, e T) error {
-		return event.Dispatch(received(ctx, e), e)
+		return event.Dispatch(context.WithValue(ctx, receivedKey{}, reflect.TypeOf(e)), e)
 	})
 }
 

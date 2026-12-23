@@ -221,7 +221,11 @@ func ForgetPrice(ctx context.Context, e PriceUpdated) error {
 }
 ```
 
-**An event that came from NATS isn't published again**, even if its type has `PublishOn` or `PublishDurableOn`. So two applications can share a package of events: one dispatches `events.OrderPaid`, and the other receives it with `Event[events.OrderPaid]("orders.paid")`. Other events that its listeners dispatch are published as usual. To forward the event itself to another subject, call `laravelnats.Publish` in a listener.
+**An event that came from NATS isn't published again**, even if its type has `PublishOn` or `PublishDurableOn`. So two applications can share a package of events: one dispatches `events.OrderPaid`, and the other receives it with `Event[events.OrderPaid]("orders.paid")`.
+
+If a listener uses its context to dispatch another `events.OrderPaid`, Laravel runs the local listeners but doesn't publish that event to NATS. This applies even if the order ID or subject changes. Dispatches of other Go types publish as usual. Go treats `events.OrderPaid` and `*events.OrderPaid` as different types.
+
+To send another `OrderPaid` to NATS, call `laravelnats.Publish(ctx, "billing.paid", paid)` or `laravelnats.PublishDurable(ctx, "billing.paid", paid)` explicitly. Choose a subject the listener doesn't receive, or it can trigger itself again.
 
 **An application that both dispatches an event and receives it runs its listeners twice**, once where it dispatches the event and once in `nats:listen`. To run them only once, receive the subject with `Subscribe` and a handler that dispatches no event, or leave the subscription out. In a listener, `MessageFrom(ctx)` reports whether the event came from NATS.
 
