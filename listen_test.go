@@ -214,7 +214,12 @@ func TestConcurrencyRunsHandlersAtOnce(t *testing.T) {
 func TestABadMessageOrAPanicDoesntStopTheListener(t *testing.T) {
 	s := runServer(t)
 	var handled atomic.Int64
-	listen(t, s, newApp(t, map[string]string{"NATS_URL": s.ClientURL()}),
+	var reports reportLog
+	client := laraveltest.New(t, laravel.Options{
+		Packages: []laravel.Package{Install()},
+		Errors:   web.Errors{Report: reports.add},
+	}, laraveltest.Env(map[string]string{"NATS_URL": s.ClientURL()}))
+	listen(t, s, client,
 		Subscribe("orders.created", func(_ context.Context, o order) error {
 			switch o.N {
 			case 1:
@@ -228,6 +233,20 @@ func TestABadMessageOrAPanicDoesntStopTheListener(t *testing.T) {
 
 	send(t, s, "orders.created", `not json`, `{"n":1}`, `{"n":2}`, `{"n":3}`)
 	waitFor(t, func() bool { return handled.Load() == 3 })
+
+	var panicked *web.PanicError
+	for _, err := range reports.all() {
+		if errors.As(err, &panicked) {
+			break
+		}
+	}
+	if panicked == nil {
+		t.Fatalf("got reports %v, want the panic", reports.all())
+	}
+	// Laravel reports the first frame, on lines 2 and 3, as the location.
+	if lines := strings.Split(string(panicked.Stack), "\n"); len(lines) < 3 || !strings.Contains(lines[2], "listen_test.go") {
+		t.Errorf("the panic's stack doesn't start in the handler:\n%s", panicked.Stack)
+	}
 }
 
 func TestAStrictSubscriptionRejectsUnknownFields(t *testing.T) {

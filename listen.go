@@ -1,6 +1,7 @@
 package laravelnats
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"reflect"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -27,6 +29,7 @@ import (
 	"go.laravel.com/console"
 	"go.laravel.com/event"
 	"go.laravel.com/tracing"
+	"go.laravel.com/web"
 )
 
 // subscription holds the settings of every kind of [Subscription].
@@ -1211,7 +1214,11 @@ func settle(ctx context.Context, s subscription, msg jetstream.Msg, release func
 		laravel.Report(ctx, fmt.Errorf("laravelnats: handle a message on %s, try %d: %w", msg.Subject(), tries, err))
 		return true
 	}
-	slog.WarnContext(ctx, "a NATS message failed and will be tried again", "subject", msg.Subject(), "try", tries, "error", err)
+	attrs := []any{"subject", msg.Subject(), "try", tries, "error", err}
+	if panicked, ok := errors.AsType[*web.PanicError](err); ok {
+		attrs = append(attrs, "stack", string(panicked.Stack))
+	}
+	slog.WarnContext(ctx, "a NATS message failed and will be tried again", attrs...)
 	// With a consumer BackOff, the server delivers again after BackOff[n]
 	// and adds that wait to a nak's delay, so leave the message unacknowledged.
 	if !s.bound && len(s.consumer.BackOff) == 0 {
@@ -1238,13 +1245,33 @@ func failedStatus(err error) string {
 	return "message failed"
 }
 
-// recovered runs fn and returns a panic in what as an error.
+// recovered runs fn and returns a panic in what as an error with the stack,
+// which Laravel reports. The panic value becomes text, so a panic with a
+// [ReplyError] or a [Reject] error doesn't count as returning one.
 func recovered(what string, fn func() error) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			err = fmt.Errorf("the %s panicked: %v", what, r)
+			err = fmt.Errorf("the %s failed: %w", what, &web.PanicError{Value: fmt.Sprint(r), Stack: panicStack()})
 		}
 	}()
 
 	return fn()
+}
+
+// panicStack returns the stack from the code that panicked, because Laravel
+// reports the first frame as the error's location.
+func panicStack() []byte {
+	// After the first line, each frame is a function line and a file line.
+	lines := bytes.SplitAfter(debug.Stack(), []byte("\n"))
+	first := 1
+	for i := 1; i+1 < len(lines); i += 2 {
+		if bytes.HasPrefix(lines[i], []byte("panic(")) {
+			first = i + 2
+		}
+	}
+	for first+1 < len(lines) && bytes.HasPrefix(lines[first], []byte("runtime.")) {
+		first += 2
+	}
+
+	return bytes.Join(append(lines[:1:1], lines[first:]...), nil)
 }
