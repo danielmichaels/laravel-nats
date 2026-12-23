@@ -506,13 +506,18 @@ func (l *listenCommand) Run(ctx context.Context, c *console.Console) error {
 	stops := make([]func(), 0, len(subscriptions))
 	var readers []*reader
 	defer func() {
+		// Without a server, each drain and removal waits for a timeout, so
+		// they run at once.
+		var stopping sync.WaitGroup
 		for _, stop := range stops {
-			stop()
+			stopping.Go(stop)
 		}
+		stopping.Wait()
 		running.Wait()
 		for _, r := range readers {
-			r.remove(work)
+			stopping.Go(func() { r.remove(work) })
 		}
+		stopping.Wait()
 	}()
 	discoveries := map[string]*discovery{}
 	for _, svc := range l.advertised {

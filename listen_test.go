@@ -167,6 +167,30 @@ func TestStoppingWaitsForARunningHandler(t *testing.T) {
 	}
 }
 
+func TestStoppingEndsEverySubscriptionWhileOneStillDrains(t *testing.T) {
+	s := runServer(t)
+	started, release := make(chan struct{}, 2), make(chan struct{})
+	stop := listen(t, s, newApp(t, map[string]string{"NATS_URL": s.ClientURL()}),
+		Subscribe("slow", func(context.Context, order) error { started <- struct{}{}; <-release; return nil }),
+		Subscribe("other", func(context.Context, order) error { return nil }))
+	send(t, s, "slow", `{"n":1}`, `{"n":2}`)
+	<-started
+
+	stopped := make(chan error, 1)
+	go func() { stopped <- stop() }()
+	defer func() {
+		close(release)
+		if err := <-stopped; err != nil {
+			t.Error(err)
+		}
+	}()
+	nc := connect(t, s)
+	waitFor(t, func() bool {
+		_, err := nc.Request("other", []byte(`{"n":1}`), 50*time.Millisecond)
+		return errors.Is(err, nats.ErrNoResponders)
+	})
+}
+
 func TestConcurrencyRunsHandlersAtOnce(t *testing.T) {
 	s := runServer(t)
 	var running atomic.Int64
