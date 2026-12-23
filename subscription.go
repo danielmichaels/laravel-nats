@@ -178,7 +178,7 @@ func (d DurableSubscription) Fanout() DurableSubscription {
 //
 // DeliverPolicy applies when the consumer is created. A consumer that exists
 // keeps its position. If someone deletes a shared consumer, the listener
-// creates it again with the same policy, so DeliverNewPolicy skips the
+// creates it again with the policy set here, so DeliverNewPolicy skips the
 // messages stored before then. The package sets where a fanout consumer that it
 // creates again starts, and gives a fanout consumer one replica.
 func (d DurableSubscription) Configure(configure func(*jetstream.ConsumerConfig)) DurableSubscription {

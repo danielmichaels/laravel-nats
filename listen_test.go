@@ -962,8 +962,6 @@ func TestADurableSubscriptionCanReplayStoredMessages(t *testing.T) {
 func TestInvalidNamesAndConsumerSettingsAreRefused(t *testing.T) {
 	h := func(context.Context, order) error { return nil }
 	for _, sub := range []Subscription{
-		nil,
-		(*LiveSubscription)(nil),
 		Subscribe("a", h).Queue(""),
 		Subscribe("a", h).Durable(""),
 		Subscribe("a", h).Durable("a").Configure(func(c *jetstream.ConsumerConfig) { c.DeliverSubject = "out" }),
@@ -977,6 +975,16 @@ func TestInvalidNamesAndConsumerSettingsAreRefused(t *testing.T) {
 	} {
 		if _, err := newListen(nil, []Subscription{sub}, nil); err == nil {
 			t.Errorf("%+v is allowed, want an error", sub)
+		}
+	}
+
+	for _, missing := range []Subscription{nil, (*LiveSubscription)(nil)} {
+		subs := []Subscription{Subscribe("a", h), missing}
+		if _, err := newListen(nil, subs, nil); err == nil || !strings.Contains(err.Error(), "Config.Subscriptions[1]") {
+			t.Errorf("got %v, want an error that names Config.Subscriptions[1]", err)
+		}
+		if _, err := newListen(nil, nil, []Service{{Name: "billing", Subscriptions: subs}}); err == nil || !strings.Contains(err.Error(), "Config.Services[0].Subscriptions[1]") {
+			t.Errorf("got %v, want an error that names Config.Services[0].Subscriptions[1]", err)
 		}
 	}
 }

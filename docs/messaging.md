@@ -110,7 +110,7 @@ To recover from a crash between commit and publish, enable the [transactional ou
 
 ## Upgrade from v0.8.0
 
-`APP_NAME` no longer selects a queue group or prefixes a JetStream consumer name. Check the names on the server, including any queue or consumer permissions, before deploying.
+`APP_NAME` no longer selects a queue group or prefixes a JetStream consumer name. In both, v0.8.0 replaced every character outside `[A-Za-z0-9_-]` with `_`, so `APP_NAME=pizza.shop` used `pizza_shop`. Check the names on the server, including any queue or consumer permissions, before deploying.
 
 | Subscription | v0.9.0 default | Keep v0.8.0 delivery for `APP_NAME=shop` |
 | --- | --- | --- |
@@ -120,9 +120,9 @@ To recover from a crash between commit and publish, enable the [transactional ou
 
 Keep the same group during a rolling upgrade. A plain subscription receives its own copy alongside a queue group, and two different groups both handle the same request. To switch groups, pause publishers and drain the old listeners before starting replacements.
 
-Check `nats consumer info <stream> <name>` before deploying. The old prefix replaced every character outside `[A-Za-z0-9_-]` in `APP_NAME` with `_`. Use the full existing name to resume. An unused name starts a separate consumer that handles every message the stream still keeps again. For durable fanout, check permissions for the new `name_<id>` prefix.
+Check `nats consumer info <stream> <name>` before deploying. Use the full existing name to resume. An unused name starts a separate consumer that handles every message the stream still keeps again. For durable fanout, check permissions for the new `name_<id>` prefix.
 
-**A new durable consumer now starts with the first stored message.** v0.8.0 started with new messages. An existing consumer keeps its position. Durable fanout creates a consumer each time a process starts, so it now replays the stream on every restart. To keep the old behavior, set [`DeliverNewPolicy`](#start-position).
+**A new durable consumer now starts with the first stored message.** v0.8.0 started with new messages. An existing consumer keeps its position, but if someone deletes it, the listener creates it again from the first stored message. Durable fanout creates a consumer each time a process starts, so it now replays the stream on every restart. To keep the old behavior, set [`DeliverNewPolicy`](#start-position).
 
 **A message that fails its last try stays in the stream.** v0.8.0 terminated it. If you collect dead letters, read the `MAX_DELIVERIES` advisory as well as `MSG_TERMINATED`.
 
@@ -445,7 +445,7 @@ laravelnats.Subscribe("payments.received", NotifyPayment).
 	Configure(func(c *jetstream.ConsumerConfig) { c.DeliverPolicy = jetstream.DeliverNewPolicy }),
 ```
 
-To start with the messages stored at or after a time, set `DeliverByStartTimePolicy` and `OptStartTime`. A work queue stream accepts only the default. The start applies when the consumer is created, and a consumer that exists keeps its place. If someone deletes a shared consumer while listeners run, a listener creates it again from the same start, so handlers can see old messages again. With `DeliverNewPolicy`, it skips the messages stored before it creates the consumer again. To replay on purpose, give the subscription a new name:
+To start with the messages stored at or after a time, set `DeliverByStartTimePolicy` and `OptStartTime`. A work queue stream accepts only the default. The start applies when the consumer is created, and a consumer that exists keeps its place. If someone deletes a shared consumer while listeners run, a listener creates it again with the start that the subscription sets, so handlers can see old messages again. With `DeliverNewPolicy`, it skips the messages stored before it creates the consumer again. To replay on purpose, give the subscription a new name:
 
 ```go
 laravelnats.Event[events.PaymentReceived]("payments.received").Durable("payments-backfill"),
