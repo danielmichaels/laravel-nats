@@ -214,7 +214,7 @@ func (p *natsPackage) Register(app *laravel.Registrar) error {
 		return err
 	}
 	inbox := app.Env().String("NATS_INBOX_PREFIX", "")
-	options := []nats.Option{nats.Name("laravel"), nats.ErrorHandler(warn), nats.DisconnectErrHandler(disconnected), nats.ReconnectHandler(reconnected), nats.ReconnectErrHandler(refused)}
+	options := []nats.Option{nats.Name(app.Config().App.Name), nats.ErrorHandler(warn), nats.DisconnectErrHandler(disconnected), nats.ReconnectHandler(reconnected), nats.ReconnectErrHandler(refused)}
 	if inbox != "" {
 		if err := checkSubject(inbox); err != nil {
 			return fmt.Errorf("laravelnats: NATS_INBOX_PREFIX: %w", err)
