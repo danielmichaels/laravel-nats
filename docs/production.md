@@ -99,7 +99,7 @@ Grant only the permissions for the features each process uses. These examples as
 | Publish the subjects of your events, such as `orders.>` | Publish events. Only needed when you publish |
 | Publish the subjects you send requests to, such as `shipping.quote` | Send requests. Only needed with `Request` or `RequestMany` |
 | Publish `$JS.API.STREAM.NAMES` | Find the stream that stores a subject for `Durable`. Not needed with `Stream` or `Bind`. Also publish `$JS.API.STREAM.INFO.<stream>` for `Stream` or `Fanout` |
-| Publish `$JS.API.CONSUMER.INFO.<stream>.<consumer>` and `$JS.API.STREAM.INFO.<stream>` | Check for loops when a durable `Event` can publish back to NATS, including with `Bind` |
+| Publish `$JS.API.CONSUMER.INFO.<stream>.<consumer>` and `$JS.API.STREAM.INFO.<stream>` | Check for loops when a durable `Event` can publish back to NATS, including with `Bind`. `nats:listen` refuses to start without them |
 | Publish `$JS.API.CONSUMER.INFO.<stream>.<consumer>`, `$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>`, `$JS.ACK.<stream>.<consumer>.>` | Read and acknowledge messages with `Bind`. No consumer creation, update or deletion permission is needed. For a consumer without a filter, also publish `$JS.API.STREAM.INFO.<stream>` |
 | Publish `$JS.API.STREAM.NAMES`, `$JS.API.STREAM.INFO.<stream>`, `$JS.API.STREAM.MSG.GET.<stream>` | Read the last sequence of a subject. Only needed with `LastSequence`. For a stream that allows direct get, publish `$JS.API.DIRECT.GET.<stream>.>` instead of the message get |
 | Subscribe the subjects of your subscriptions, such as `orders.processed` | Handle messages. Only needed for `nats:listen` |

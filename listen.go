@@ -747,6 +747,9 @@ func (c *conn) prepareReaders(ctx context.Context, nc *nats.Conn, subs []subscri
 			}
 		}
 		if s.eventZero != nil {
+			if err := r.checkFilterAccess(ctx, c); err != nil {
+				return nil, err
+			}
 			if err := checkEventLoop(ctx, s.eventZero, r.startupFilters, ""); err != nil {
 				return nil, err
 			}
@@ -945,6 +948,19 @@ func consumerFilters(cfg jetstream.ConsumerConfig) []string {
 
 func (r *reader) startupFilters(ctx context.Context, subject string) (bool, error) {
 	return r.receives(ctx, subject, consumerFilters(r.s.consumer))
+}
+
+// checkFilterAccess makes the requests that currentFilters makes for a message.
+// Without permission for them, the listener would start and then fail every
+// message. A consumer that doesn't exist yet still proves the permission.
+func (r *reader) checkFilterAccess(ctx context.Context, c *conn) error {
+	if _, err := r.js.Consumer(ctx, r.stream, r.name); err != nil && !errors.Is(err, jetstream.ErrConsumerNotFound) {
+		return fmt.Errorf("laravelnats: read the consumer %s, which the event %T needs because it publishes to NATS: check the permission to publish %s.<consumer>: %w", r.name, r.s.eventZero, c.api("CONSUMER.INFO."+r.stream), err)
+	}
+	if _, err := r.streamSubjects(ctx); err != nil {
+		return fmt.Errorf("%w: the event %T needs this because it publishes to NATS: check the permission to publish %s", err, r.s.eventZero, c.api("STREAM.INFO."+r.stream))
+	}
+	return nil
 }
 
 // Another reader can change the consumer's filters while we run.
