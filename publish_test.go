@@ -37,6 +37,28 @@ func (orderPaid) PublishDurableOn() string { return "orders.paid" }
 
 func (e orderPaid) MessageID() string { return "order-paid-" + strconv.FormatInt(e.OrderID, 10) }
 
+type parcel struct {
+	ID string `json:"id" nats:"id"`
+}
+
+// parcelShipped fills one token from the parcel that it embeds.
+type parcelShipped struct {
+	parcel
+	Depot int64 `json:"-" nats:"depot"`
+}
+
+func (parcelShipped) PublishOn() string { return "parcels.{depot}.{id}.shipped" }
+
+type parcelStored struct{ parcel }
+
+func (*parcelStored) PublishDurableOn() string { return "parcels.{id}.stored" }
+
+type parcelLost struct {
+	ID string `json:"id"`
+}
+
+func (parcelLost) PublishOn() string { return "parcels.{id}.lost" }
+
 func publishInTests(cfg *Config) { cfg.PublishInTests = true }
 
 func eventSubjects(subjects ...string) func(*Config) {
@@ -210,6 +232,42 @@ func TestADispatchedEventReachesAnotherNATSClient(t *testing.T) {
 	}
 }
 
+func TestAPublishFillsItsSubjectFromTheMessage(t *testing.T) {
+	s := runServer(t)
+	ctx := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests, eventSubjects("parcels.*.stored")).Context()
+	got := subscribe(t, s, "parcels.>")
+	seven := parcel{ID: "7"}
+	for want, publish := range map[string]func() error{
+		"parcels.3.7.shipped": func() error { return event.Dispatch(ctx, parcelShipped{seven, 3}) },
+		"parcels.7.stored":    func() error { return event.Dispatch(ctx, &parcelStored{seven}) },
+		"parcels.7.weighed":   func() error { return Publish(ctx, "parcels.{id}.weighed", seven) },
+		"parcels.8.stored":    func() error { return PublishDurable(ctx, "parcels.{id}.stored", &parcel{ID: "8"}) },
+	} {
+		if err := publish(); err != nil {
+			t.Fatalf("%s: %v", want, err)
+		}
+		select {
+		case m := <-got:
+			if m.Subject != want {
+				t.Errorf("published to %s, want %s", m.Subject, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no message on %s", want)
+		}
+	}
+	for _, id := range []string{"", "7.eu", "7 8", "*"} {
+		if err := event.Dispatch(ctx, parcelShipped{parcel{ID: id}, 3}); !errors.Is(err, nats.ErrBadSubject) {
+			t.Errorf("an event with the ID %q returned %v, want nats.ErrBadSubject", id, err)
+		}
+	}
+	if err := event.Dispatch(ctx, parcelLost{ID: "7"}); !errors.Is(err, nats.ErrBadSubject) || !strings.Contains(err.Error(), "parcelLost") {
+		t.Errorf("an event without a tagged field returned %v, want nats.ErrBadSubject that names the event", err)
+	}
+	if err := Publish(ctx, "parcels.{id", seven); !errors.Is(err, nats.ErrBadSubject) {
+		t.Errorf("a malformed pattern returned %v, want nats.ErrBadSubject", err)
+	}
+}
+
 func TestAStreamKeepsOneCopyOfARepeatedEvent(t *testing.T) {
 	s := runServer(t)
 	nc, err := nats.Connect(s.ClientURL())
@@ -299,9 +357,9 @@ func (bothWays) PublishOn() string { return "orders.created" }
 
 func (bothWays) PublishDurableOn() string { return "orders.paid" }
 
-// An event with both publish methods fails inside the transaction that
+// An event that can never publish fails inside the transaction that
 // dispatches it, so the transaction doesn't commit without the event.
-func TestAnEventWithBothPublishMethodsFailsBeforeTheCommit(t *testing.T) {
+func TestAnEventThatCantPublishFailsBeforeTheCommit(t *testing.T) {
 	s := runServer(t)
 	client := laraveltest.New(t, laravel.Options{
 		Packages: []laravel.Package{Install(publishInTests)},
@@ -310,6 +368,12 @@ func TestAnEventWithBothPublishMethodsFailsBeforeTheCommit(t *testing.T) {
 	err := db.Transaction(client.Context(), func(ctx context.Context) error { return event.Dispatch(ctx, bothWays{}) })
 	if err == nil || !strings.Contains(err.Error(), "keep one") || errors.As(err, new(*db.AfterCommitError)) {
 		t.Errorf("got %v, want an error that asks to keep one method before the commit", err)
+	}
+	err = db.Transaction(client.Context(), func(ctx context.Context) error {
+		return event.Dispatch(ctx, parcelShipped{parcel{ID: "7.eu"}, 3})
+	})
+	if !errors.Is(err, nats.ErrBadSubject) {
+		t.Errorf("an event that can't fill its subject returned %v, want nats.ErrBadSubject before the commit", err)
 	}
 }
 

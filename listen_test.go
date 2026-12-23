@@ -256,6 +256,40 @@ func TestAMessageBecomesAnEventUnlessItWouldLoop(t *testing.T) {
 	}
 }
 
+type regionMoved struct {
+	Region string `json:"region" nats:"region"`
+}
+
+func (regionMoved) PublishOn() string { return "regions.{region}.moved" }
+
+func TestAnEventWithANamedTokenCantTriggerItself(t *testing.T) {
+	for _, subject := range []string{"regions.>", "regions.*.moved", "regions.{area}.moved"} {
+		if _, err := newListen(nil, []Subscription{Event[regionMoved](subject)}, nil); err == nil {
+			t.Errorf("Event[regionMoved] on %s is allowed, want an error because it receives every regionMoved", subject)
+		}
+	}
+
+	s := runServer(t)
+	got := make(chan string, 4)
+	client := laraveltest.New(t, laravel.Options{
+		Packages: []laravel.Package{Install()},
+		Listeners: []laravel.Listener{laravel.Listen(func(_ context.Context, e regionMoved) error {
+			got <- e.Region
+			return nil
+		})},
+	}, laraveltest.Env(map[string]string{"NATS_URL": s.ClientURL()}))
+	listen(t, s, client, Event[regionMoved]("regions.eu.*"))
+	send(t, s, "regions.eu.planned", `{"region":"eu"}`, `{"region":"eu.west"}`, `{"region":"us"}`)
+	select {
+	case region := <-got:
+		if region != "us" {
+			t.Errorf("dispatched region %q, want only us, which publishes outside regions.eu.*", region)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no event dispatched")
+	}
+}
+
 func TestAnEventThatPublishesToItsOwnSubscriptionIsRefused(t *testing.T) {
 	if _, err := newListen(nil, []Subscription{Event[orderCreated]("orders.>")}, nil); err == nil {
 		t.Error("Event[orderCreated] on orders.> is allowed, want an error because orderCreated publishes to orders.created")

@@ -97,9 +97,6 @@ type outboxRow struct {
 // keeps durable, so the relay publishes it the way it was asked.
 func (c *conn) store(ctx context.Context, msg *nats.Msg, durable bool) error {
 	subject := msg.Subject
-	if err := checkSubject(subject); err != nil {
-		return err
-	}
 	id := msg.Header.Get(nats.MsgIdHdr)
 	if id == "" {
 		id = nuid.Next()

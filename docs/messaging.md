@@ -58,6 +58,32 @@ func (e PaymentReceived) MessageID() string { return "payment-" + e.PaymentID }
 
 The dispatch waits for the stream that stores the subject to acknowledge the message, and fails when no stream stores it. It never falls back to a core publish. `MessageID() string` is optional, and the stream drops copies with the same ID within its duplicate window. For a [managed subject](#streams-and-retention), the package creates the events stream before the first publish. When the stream is gone, such as after someone deletes it while the app runs, the publish creates it again and tries once more. An event can't have both methods, and dispatching one that does fails.
 
+### Put event fields in the subject
+
+Name a token in the subject, and tag the field that fills it:
+
+```go
+type Shipped struct {
+	ID string `json:"id" nats:"id"`
+}
+
+func (Shipped) PublishOn() string { return "orders.{id}.shipped" }
+
+err := event.Dispatch(ctx, Shipped{ID: "7"}) // publishes to orders.7.shipped
+```
+
+The field must be an exported string or integer, and an embedded struct can hold it. A field with `json:"-"` fills the subject and stays out of the body. The publish fails with an error that wraps `nats.ErrBadSubject` when no field has the tag, or when the value isn't one valid token, such as `""`, `7.eu` or `7 8`. Joining strings instead would send the ID `7.eu` to `orders.7.eu.shipped`. In a database transaction, the dispatch checks the subject before the commit, so the transaction can roll back. Return `""` from `PublishOn` only to skip the publish on purpose.
+
+`PublishDurableOn`, `Publish` and `PublishDurable` fill tokens in the same way:
+
+```go
+err := laravelnats.Publish(ctx, "orders.{id}.weighed", Weighed{ID: "7", Grams: 300})
+```
+
+When the value isn't in the message, build the subject with [`Subject` or `Pattern`](#name-subject-tokens). `Request` and `RequestMany` don't fill tokens.
+
+### Handle failures and publish without an event
+
 A failed publish fails the dispatch, and the event's later listeners don't run. To publish a message that isn't an event, call `laravelnats.Publish(ctx, "audit.login", v)` for a core publish, or `laravelnats.PublishDurable(ctx, "payments.refunded", v)` for a JetStream publish.
 
 `Publish`, `PublishDurable`, `Request` and `RequestMany` accept `WithHeader` for one value or `WithHeaders` for a `nats.Header`. `WithHeaders` copies the values when you create the option, so you can reuse it even if the original map changes. Both publish functions also accept `WithMessageID`:
@@ -171,6 +197,8 @@ func ForgetPrice(ctx context.Context, e PriceUpdated) error {
 
 An event that `Event` dispatches must not publish to a subject the subscription receives, or it would receive itself forever. The listener checks the event's zero value at startup and each decoded event before dispatch. For JetStream it checks the consumer's filters, including any you set in `Configure`. For a consumer without filters it uses the stream's subjects when available. It also checks the incoming subject on every delivery.
 
+An event with a [named token](#put-event-fields-in-the-subject), such as `orders.{id}.shipped`, is refused at startup when the subscription receives every subject of the pattern. When it receives only some, such as `orders.7.*`, the listener rejects each message that would publish back to it. It also rejects a message whose fields can't fill the subject.
+
 The `nats:listen` command runs the subscriptions. `laravel dev` doesn't start it, so run it in another terminal, next to the web server and the queue worker, and restart it after you change its code:
 
 ```shell
@@ -218,7 +246,7 @@ reply, err := laravelnats.Request[laravelnats.Raw](ctx, "device.7.command", lara
 
 Read `laravelnats.Param(ctx, "account")` in middleware or the handler. It returns the raw token, or `""` if the parameter is absent. `MessageFrom(ctx)` still gives the concrete subject. Parameters identify parts of a subject. They do not authenticate a caller.
 
-Use `Subject` to build the concrete string for `Request` or `Publish`. Supply a `laravelnats.Params{"account": "7"}` map or name/value pairs:
+Publishing [fills named tokens from the message](#put-event-fields-in-the-subject). Use `Subject` to build the concrete string for `Request`, or to publish with values that aren't in the message. Supply a `laravelnats.Params{"account": "7"}` map or name/value pairs:
 
 ```go
 subject, err := laravelnats.Subject("billing.{account}.invoice", "account", "7")
@@ -227,7 +255,7 @@ if err != nil {
 }
 ```
 
-Supply one string or integer per name. Builders reject empty tokens, dots, wildcards, braces, whitespace and control characters. They cannot build a pattern containing anonymous wildcards. `Request`, `Publish`, `PublishDurable` and event publishing do not expand parameters. They refuse a subject with braces, so a pattern can't reach a handler as if it were a value. The events stream takes native subjects, such as `billing.*.paid`, and the app refuses to start when one has braces.
+Supply one string or integer per name. Builders reject empty tokens, dots, wildcards, braces, whitespace and control characters. They cannot build a pattern containing anonymous wildcards. `Request` and `RequestMany` do not fill tokens. They refuse a subject with braces, so a pattern can't reach a handler as if it were a value. The events stream takes native subjects, such as `billing.*.paid`, and the app refuses to start when one has braces.
 
 To share one typed definition between callers and listeners, tag a struct with one exported string or integer field per name:
 

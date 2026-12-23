@@ -146,8 +146,10 @@ func subscribeJSON[T any](subject string, handle func(context.Context, T, []stri
 //	laravelnats.Event[events.OrderProcessed]("orders.processed")
 //
 // The listener refuses to start if T's zero value publishes to a subject
-// it receives. It also checks each decoded event against the same filters
-// before dispatch, because the publishing subject can depend on the data.
+// it receives, or to a pattern such as orders.{id}.shipped when it receives
+// every subject of the pattern. It also checks each decoded event against the
+// same filters before dispatch, because the publishing subject can depend on
+// the data, and rejects one whose values don't fit the pattern.
 func Event[T any](subject string) LiveSubscription {
 	s := subscribeJSON(subject, func(ctx context.Context, e T, filters []string) error {
 		// Another reader can change a shared consumer's filters while we run.
@@ -172,19 +174,29 @@ func Event[T any](subject string) LiveSubscription {
 }
 
 func checkEventLoop(e any, filters []string, incoming string) error {
-	var on string
-	switch p := e.(type) {
-	case Publishable:
-		on = p.PublishOn()
-	case DurablePublishable:
-		on = p.PublishDurableOn()
-	}
-
+	on := eventSubject(e)
 	if on == "" {
 		return nil
 	}
-	if on == incoming || slices.ContainsFunc(filters, func(filter string) bool {
-		return server.SubjectsCollide(on, filter)
+	subject, receives := on, server.SubjectsCollide
+	if strings.ContainsAny(on, "{}") {
+		if incoming == "" {
+			p, err := compilePattern(on)
+			if err != nil {
+				return fmt.Errorf("%w, which the event %T publishes to", err, e)
+			}
+			// The zero value has no tokens yet. When the filters cover only
+			// some of the pattern's subjects, each message decides.
+			subject, receives = p.filter, server.SubjectMatchesFilter
+		} else {
+			var err error
+			if subject, err = expandSubject(on, e); err != nil {
+				return err
+			}
+		}
+	}
+	if subject == incoming || slices.ContainsFunc(filters, func(filter string) bool {
+		return receives(subject, filter)
 	}) {
 		return fmt.Errorf("laravelnats: the event %T publishes to %s, which the subscription receives: publish it to another subject", e, on)
 	}

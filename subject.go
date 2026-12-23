@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nats-io/nats-server/v2/server"
+	"github.com/nats-io/nats.go"
 )
 
 // Params supplies named string or integer tokens to [Subject].
@@ -195,6 +196,52 @@ func Subject(pattern string, args ...any) (string, error) {
 		}
 		return reflect.ValueOf(v), nil
 	})
+}
+
+// expandSubject fills each {name} in subject from the field of v tagged
+// nats:"name". Its errors wrap nats.ErrBadSubject.
+func expandSubject(subject string, v any) (string, error) {
+	if !strings.ContainsAny(subject, "{}") {
+		return subject, checkSubject(subject)
+	}
+	p, err := compilePattern(subject)
+	var expanded string
+	if err == nil {
+		expanded, err = p.build(func(_ int, name string) (reflect.Value, error) { return taggedField(v, name) })
+	}
+	if err != nil {
+		return "", fmt.Errorf("%w, so %T can't be published to %q: %w", err, v, subject, nats.ErrBadSubject)
+	}
+
+	return expanded, checkSubject(expanded)
+}
+
+func taggedField(v any, name string) (reflect.Value, error) {
+	s := reflect.ValueOf(v)
+	for s.Kind() == reflect.Pointer {
+		s = s.Elem()
+	}
+	var index []int
+	if s.Kind() == reflect.Struct {
+		for _, f := range reflect.VisibleFields(s.Type()) {
+			if !f.IsExported() || f.Tag.Get("nats") != name {
+				continue
+			}
+			if index != nil {
+				return reflect.Value{}, fmt.Errorf("laravelnats: two fields have the tag nats:%q", name)
+			}
+			index = f.Index
+		}
+	}
+	if index == nil {
+		return reflect.Value{}, fmt.Errorf("laravelnats: no exported field has the tag nats:%q", name)
+	}
+	f, err := s.FieldByIndexErr(index)
+	if err != nil {
+		return reflect.Value{}, fmt.Errorf("laravelnats: %s: %w", name, err)
+	}
+
+	return f, nil
 }
 
 // Pattern binds named subject tokens to a struct. Construct it with [NewPattern]
