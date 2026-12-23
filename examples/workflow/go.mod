@@ -3,7 +3,7 @@ module github.com/danielmichaels/laravel-nats/examples/workflow
 go 1.27.5
 
 require (
-	github.com/danielmichaels/laravel-nats v0.9.0
+	github.com/danielmichaels/laravel-nats v0.10.0
 	go.laravel.com v0.5.0
 )
 
@@ -42,8 +42,8 @@ require (
 	go.opentelemetry.io/otel/trace v1.47.0 // indirect
 	go.opentelemetry.io/proto/otlp v1.11.0 // indirect
 	go.uber.org/atomic v1.12.0 // indirect
-	golang.org/x/crypto v0.59.0 // indirect
-	golang.org/x/net v0.62.0 // indirect
+	golang.org/x/crypto v0.60.0 // indirect
+	golang.org/x/net v0.64.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/term v0.48.0 // indirect
 	golang.org/x/text v0.44.0 // indirect

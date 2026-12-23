@@ -43,7 +43,7 @@ Last, see how long the stream keeps messages:
 curl 'localhost:8000/stream'
 ```
 
-It keeps them for `168h0m0s`, the 7 days that `cfg.EventsMaxAge` sets in `main.go`. Without it, the stream has no age limit. Stop everything and change it to `time.Minute`. Restart the web server and change a price:
+It keeps them for `168h0m0s`, the 7 days that `cfg.EventsStream.MaxAge` sets in `main.go`. Without it, the stream has no age limit. Stop everything and change it to `time.Minute`. Restart the web server and change a price:
 
 ```shell
 go run . serve

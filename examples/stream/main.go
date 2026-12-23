@@ -1,7 +1,7 @@
 // Command stream shows what the LARAVEL_EVENTS stream adds to a
 // subscription: every nats:listen process gets every stored price change,
 // a new process replays the recent ones, a new consumer replays them all,
-// and EventsMaxAge sets how long the stream keeps them. A catalog
+// and EventsStream.MaxAge sets how long the stream keeps them. A catalog
 // snapshot that no stream stores shows what happens when a subscription
 // falls behind. It uses an embedded NATS server, so it needs only Go. From
 // this directory, start the web server and change a price:
@@ -60,8 +60,8 @@ func main() {
 	started := time.Now()
 	laravel.Run(laravel.Options{
 		Packages: []laravel.Package{laravelnats.Install(func(cfg *laravelnats.Config) {
-			cfg.EventsSubjects = []string{"prices.>"}
-			cfg.EventsMaxAge = 7 * 24 * time.Hour
+			cfg.EventsStream.Subjects = []string{"prices.>"}
+			cfg.EventsStream.MaxAge = 7 * 24 * time.Hour
 			cfg.Subscriptions = []laravelnats.Subscription{
 				// Each process keeps its own cache, and warms it with the
 				// prices of the minute before it started.
@@ -119,11 +119,7 @@ func sendCatalog(r *web.Request) *web.Response {
 }
 
 func describeStream(r *web.Request) *web.Response {
-	nc, err := laravelnats.Connection(r)
-	if err != nil {
-		return web.Text(err.Error() + "\n").WithStatus(500)
-	}
-	js, err := jetstream.New(nc)
+	js, err := laravelnats.JetStream(r)
 	if err != nil {
 		return web.Text(err.Error() + "\n").WithStatus(500)
 	}
