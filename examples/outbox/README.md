@@ -2,7 +2,7 @@
 
 ![NATS, the web server, nats:listen, and a shell. An order is shipped, NATS stops, another order waits in the outbox, and the relay publishes it when NATS is back.](demo/demo.gif)
 
-[This example](main.go) places orders in SQLite and publishes each one through the transactional outbox, so an order placed while NATS is down still reaches NATS. Its [.env](.env) sets `NATS_OUTBOX=true`, the database, and `NATS_URL`, because the example runs its own NATS server, which you can stop while the app runs. From this directory, run NATS, the migrations, the web server, and the listener, each in its own terminal:
+[This example](main.go) places orders in SQLite and publishes each one through the transactional outbox, so an order placed while NATS is down still reaches NATS. Its [.env](.env) sets `NATS_OUTBOX=true`, the database, and `NATS_URL`, because the example runs its own NATS server, which you can stop while the app runs. From this directory, run NATS, the migrations, the web server, and the listener, each in its own terminal. If you ran an older version of this example, delete `database.sqlite` first:
 
 ```shell
 go run github.com/nats-io/nats-server/v2 -a 127.0.0.1 -js -sd storage/nats
@@ -14,14 +14,24 @@ go run . nats:listen
 Place an order:
 
 ```shell
-curl 'localhost:8000/order?sku=mug'
+curl 'localhost:8000/order?ref=A1&sku=mug'
 curl 'localhost:8000/outbox'
 ```
 
-The app saves the order and its `OrderPlaced` message in one transaction. After commit, the web server publishes to `orders.placed` in the background. The row can still appear in `/outbox` until `LARAVEL_EVENTS` acknowledges it. The listener logs `shipping the order`. You only need the listener to see the consumer in action. The web server can deliver messages on its own. Now stop NATS and place another order:
+The app saves the order and its `OrderPlaced` message in one transaction. After commit, the web server publishes to `orders.placed` in the background. The row can still appear in `/outbox` until `LARAVEL_EVENTS` acknowledges it. The listener logs `shipping the order`. You only need the listener to see the consumer in action. The web server can deliver messages on its own.
+
+Send the same request again, as a client does when it gets an error or no reply:
 
 ```shell
-curl 'localhost:8000/order?sku=pen'
+curl 'localhost:8000/order?ref=A1&sku=mug'
+```
+
+The app replies `already placed order 1`. It saves no second order and sends no second message, because `ref` is unique. [When the commit reply is lost](../../docs/outbox.md#when-the-commit-reply-is-lost) explains why this matters.
+
+Now stop NATS and place another order:
+
+```shell
+curl 'localhost:8000/order?ref=A2&sku=pen'
 curl 'localhost:8000/outbox'
 ```
 

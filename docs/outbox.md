@@ -39,6 +39,53 @@ Handlers should tolerate duplicates and out-of-order delivery. A crash after pub
 | Invalid subject, payload larger than `max_payload`, headers that don't decode, or an `ErrConflict`, such as a `WithExpectStream` mismatch | Reports and deletes the row immediately. |
 | Other publish failure, such as a stream rejecting a message | Continues with later rows. Retries start after 20 seconds and double up to an hour. After 20 attempts (about 12 hours), the relay reports and deletes the row. |
 
+## When the commit reply is lost
+
+The connection can drop after the database commits but before your app hears back. `db.Transaction` then returns an error, although the order and its message are saved. The relay still sends the message.
+
+The outbox makes sure the message of a saved order is sent. It does not stop your app from saving the order twice:
+
+| After the error, your app | Orders | Messages |
+| --- | --- | --- |
+| Does not retry | 1 | 1 |
+| Retries without a unique reference | **2** | **2** |
+| Retries with the same unique reference, also used as the message ID | 1 | 1 |
+
+To make a retry safe:
+
+1. Give each order a reference before the first attempt, such as an ID from the client. Reuse it on every attempt.
+2. Put a unique index on the reference, and write the order in the same transaction as the message.
+3. Build the `MessageID` from the reference. A database-generated ID changes on each attempt.
+4. If the retry returns a unique violation, treat the order as already placed. Check that the saved order matches the request.
+
+```go
+err := db.Transaction(ctx, func(ctx context.Context) error {
+	if err := db.Table("orders").Insert(ctx, db.Values{"ref": ref, "sku": sku}); err != nil {
+		return err
+	}
+	return event.Dispatch(ctx, OrderPlaced{Ref: ref, SKU: sku})
+})
+if db.IsUniqueViolation(err) {
+	// An earlier attempt saved this order and its message.
+}
+```
+
+The [example](../examples/outbox) does this. Listeners can still receive a message twice, so use the reference to skip work that is already done.
+
+Don't rely on `db.LostConnection` to detect a lost commit reply. PostgreSQL can return another error. To tell an unknown commit from a rollback, call `db.ObserveTransaction` inside the transaction and check for `db.TransactionUnknown` after it ends.
+
+Outside a transaction, Laravel runs a write again if the connection drops, and can save it twice without an error. A unique index prevents the second row, but the retry then returns a unique violation even though the first write succeeded.
+
+### Limit the wait on MySQL and MariaDB
+
+A context deadline does not stop a `COMMIT` that is waiting for a reply on MySQL or MariaDB. Set `readTimeout` in the database URL to limit the wait:
+
+```ini
+DATABASE_URL=mysql://app:secret@db.internal/app?readTimeout=30s
+```
+
+The limit applies to every query on the connection, so set it longer than your slowest query. A query that reaches the limit counts as a lost connection. Outside a transaction, Laravel then runs it again, including writes.
+
 ## Database requirements
 
 Use the **default database connection**. On another connection, writes fail if the table is missing. Even if you create the table there, the relay won't recover its rows.

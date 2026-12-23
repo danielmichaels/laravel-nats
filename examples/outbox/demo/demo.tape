@@ -13,7 +13,7 @@ Sleep 1s
 Show
 
 Sleep 1s
-Type "curl 'localhost:8000/order?sku=mug'"
+Type "curl 'localhost:8000/order?ref=A1&sku=mug'"
 Enter
 Wait+Screen@10s /shipping the order.*order_id=1/
 Sleep 1.5s
@@ -38,7 +38,7 @@ Ctrl+B
 Down
 Ctrl+B
 Down
-Type "curl 'localhost:8000/order?sku=pen'"
+Type "curl 'localhost:8000/order?ref=A2&sku=pen'"
 Enter
 Wait+Screen@15s /placed order 2/
 Sleep 1.5s
