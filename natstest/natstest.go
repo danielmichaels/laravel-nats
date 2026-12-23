@@ -67,6 +67,10 @@ type handled struct {
 // no authentication, keeps its data in a temporary directory, opens no port,
 // and stops when the test ends.
 //
+// The application keeps its streams, consumers, inbox prefix and connection
+// options. Its server addresses, credentials, TLS, JetStream domain and API
+// prefix don't apply, and each stream, bucket and consumer has one replica.
+//
 // Call New before the application uses NATS. Read or publish as another NATS
 // client would with [laravelnats.Connection] and [laravelnats.JetStream], which
 // the assertions don't see.
@@ -86,6 +90,9 @@ func New(t testing.TB, client interface{ Context() context.Context }) *Server {
 		t.Fatalf("natstest: start the NATS server: %v", err)
 	}
 	t.Cleanup(func() {
+		if !s.outboxIdle() {
+			t.Errorf("natstest: the outbox was still publishing %s after the test", s.wait)
+		}
 		s.server.Shutdown()
 		s.server.WaitForShutdown()
 	})
@@ -107,7 +114,8 @@ func New(t testing.TB, client interface{ Context() context.Context }) *Server {
 
 // Listen runs the application's subscriptions as nats:listen does, until the
 // test ends, and returns once they receive messages. Name services to run only
-// those, as nats:listen --service does.
+// those, as nats:listen --service does. It doesn't run ticks, so an outbox
+// message that failed to publish waits for client.Tick("laravelnats:outbox").
 //
 // Handlers run while the test does, so wait for one with [Server.AssertHandled]
 // before you check what it did.
@@ -165,7 +173,11 @@ func (s *Server) listen(client client, services []string, handled func(string, e
 // AssertPublished fails the test unless the application publishes to subject a
 // message that decodes into a T and satisfies every match function. It waits
 // up to 5 seconds, because a handler or the outbox can publish in the
-// background. Requests count too. Use [laravelnats.Raw] as T for a message that
+// background. Requests count too, once they end.
+//
+// A published message was sent, and a stream can still have dropped it as a
+// duplicate. To check what a stream stored, read it with
+// [laravelnats.JetStream]. Use [laravelnats.Raw] as T for a message that
 // isn't JSON:
 //
 //	nats.AssertPublished("orders.paid", func(o OrderPaid) bool { return o.OrderID == 42 })
@@ -175,10 +187,7 @@ func (s *Server) AssertPublished[T any](subject string, match ...func(T) bool) {
 	var bodies []string
 	if s.eventually(func() bool {
 		bodies = nil
-		for _, m := range s.sent {
-			if m.Subject != subject {
-				continue
-			}
+		for _, m := range s.published(subject) {
 			bodies = append(bodies, string(m.Data))
 			v, err := decode[T](m.Data)
 			if err == nil && !slices.ContainsFunc(match, func(ok func(T) bool) bool { return !ok(v) }) {
@@ -203,22 +212,28 @@ func (s *Server) AssertPublished[T any](subject string, match ...func(T) bool) {
 }
 
 // AssertNotPublished fails the test if the application has published to
-// subject. It doesn't wait, so first wait for the work that could publish,
-// such as with [Server.AssertHandled].
+// subject. It first waits for the outbox to publish what it holds, but not for
+// handlers, so wait for those with [Server.AssertHandled].
 func (s *Server) AssertNotPublished(subject string) {
 	s.t.Helper()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, m := range s.sent {
-		if m.Subject == subject {
-			s.t.Errorf("natstest: %q was published to %s", m.Data, subject)
-		}
+	if !s.outboxIdle() {
+		s.t.Errorf("natstest: the outbox was still publishing after %s", s.wait)
 	}
+	for _, m := range s.published(subject) {
+		s.t.Errorf("natstest: %q was published to %s", m.Data, subject)
+	}
+}
+
+func (s *Server) outboxIdle() bool {
+	ctx := s.client.Context()
+	return s.eventually(func() bool { return !testhook.Relaying(ctx) })
 }
 
 // AssertHandled fails the test unless a handler that [Server.Listen] runs
 // succeeds for a message on subject. It waits up to 5 seconds. For several
-// messages, use [Server.AssertHandledTimes].
+// messages, use [Server.AssertHandledAtLeast]. It sees the result of the
+// handler, not whether its reply reached the caller, so check a reply with
+// [laravelnats.Request].
 func (s *Server) AssertHandled(subject string) {
 	s.t.Helper()
 	if !s.eventually(func() bool { return s.successes(subject) > 0 }) {
@@ -226,26 +241,27 @@ func (s *Server) AssertHandled(subject string) {
 	}
 }
 
-// AssertHandledTimes fails the test unless handlers succeed exactly times
-// times for messages on subject. It waits up to 5 seconds for them, but not for
-// any more after that. Each subscription that receives a message counts.
-func (s *Server) AssertHandledTimes(subject string, times int) {
+// AssertHandledAtLeast fails the test unless handlers succeed times times or
+// more for messages on subject. It waits up to 5 seconds. Each subscription
+// that receives a message counts.
+func (s *Server) AssertHandledAtLeast(subject string, times int) {
 	s.t.Helper()
 	var got int
 	s.eventually(func() bool { got = s.successes(subject); return got >= times })
-	if got != times {
-		s.t.Errorf("natstest: messages on %s were handled %d times, not %d; the handlers finished: %s", subject, got, times, s.outcomes())
+	if got < times {
+		s.t.Errorf("natstest: messages on %s were handled %d times, not at least %d; the handlers finished: %s", subject, got, times, s.outcomes())
 	}
 }
 
 // AssertFailed fails the test unless a handler that [Server.Listen] runs fails
 // for a message on subject with an error that errors.Is matches to target. It
 // waits up to 5 seconds. A nil target matches any failure, such as a message
-// that doesn't decode. A durable subscription still tries the message again.
+// that doesn't decode. A durable subscription still tries the message again,
+// unless the error is a [laravelnats.Reject] or it was the last try.
 func (s *Server) AssertFailed(subject string, target error) {
 	s.t.Helper()
 	if !s.eventually(func() bool {
-		return slices.ContainsFunc(s.handled, func(h handled) bool {
+		return slices.ContainsFunc(s.results(), func(h handled) bool {
 			return h.subject == subject && h.err != nil && (target == nil || errors.Is(h.err, target))
 		})
 	}) {
@@ -253,12 +269,24 @@ func (s *Server) AssertFailed(subject string, target error) {
 	}
 }
 
-// eventually calls ok with s locked until it returns true or the wait ends.
+// published returns a copy of the messages on subject, so matchers run without
+// the lock and can't change the record.
+func (s *Server) published(subject string) []testhook.Message {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.DeleteFunc(slices.Clone(s.sent), func(m testhook.Message) bool { return m.Subject != subject })
+}
+
+func (s *Server) results() []handled {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.handled)
+}
+
+// eventually calls ok until it returns true or the wait ends.
 func (s *Server) eventually(ok func() bool) bool {
 	for deadline := time.Now().Add(s.wait); ; time.Sleep(5 * time.Millisecond) {
-		s.mu.Lock()
 		done := ok()
-		s.mu.Unlock()
 		if done || time.Now().After(deadline) {
 			return done
 		}
@@ -267,7 +295,7 @@ func (s *Server) eventually(ok func() bool) bool {
 
 func (s *Server) successes(subject string) int {
 	n := 0
-	for _, h := range s.handled {
+	for _, h := range s.results() {
 		if h.subject == subject && h.err == nil {
 			n++
 		}
@@ -276,10 +304,8 @@ func (s *Server) successes(subject string) int {
 }
 
 func (s *Server) outcomes() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	var lines []string
-	for _, h := range s.handled {
+	for _, h := range s.results() {
 		if h.err != nil {
 			lines = append(lines, fmt.Sprintf("%s (failed: %v)", h.subject, h.err))
 		} else {
@@ -299,7 +325,7 @@ func list(items []string) string {
 func decode[T any](data []byte) (T, error) {
 	var v T
 	if raw, ok := any(&v).(*laravelnats.Raw); ok {
-		*raw = data
+		*raw = slices.Clone(data)
 		return v, nil
 	}
 	return v, json.Unmarshal(data, &v)

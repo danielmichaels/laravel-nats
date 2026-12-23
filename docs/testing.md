@@ -21,7 +21,12 @@ func TestAPaidOrderIsShipped(t *testing.T) {
 }
 ```
 
-Call `natstest.New` before the application uses NATS. It replaces the server, credentials and JetStream domain in your settings, and keeps your streams, subscriptions and outbox. Each test gets its own empty server, and the queue, cache and session stores use it too when the test selects the `nats` driver.
+Call `natstest.New` before the application uses NATS. It keeps your streams, subscriptions, outbox, inbox prefix and `NATSOptions`, with these differences:
+
+- Your server addresses, credentials, TLS, JetStream domain and API prefix don't apply. The application still checks them when it boots, so a missing credentials file fails before `natstest.New`.
+- Each stream, bucket and consumer has one replica, whatever `Replicas` says.
+
+Each test gets its own empty server, and the queue, cache and session stores use it too when the test selects the `nats` driver.
 
 | To | Use |
 | --- | --- |
@@ -29,12 +34,16 @@ Call `natstest.New` before the application uses NATS. It replaces the server, cr
 | Stand in for another service | `Serve(laravelnats.Reply(...))`. Return a `*laravelnats.ReplyError` to test a failure |
 | Test an offline service | Don't serve its subject. `Request` fails with `nats.ErrNoResponders` |
 | Check a message or request that the application sent | `AssertPublished`, `AssertNotPublished` |
-| Wait for a handler to succeed | `AssertHandled`, `AssertHandledTimes` |
+| Wait for a handler to succeed | `AssertHandled`, `AssertHandledAtLeast` |
 | Wait for a handler to fail | `AssertFailed(subject, target)`, or a `nil` target for any failure |
 | Send a message to your handlers | `laravelnats.Publish(client.Context(), ...)` |
 
-- **Handlers run in the background.** `AssertPublished`, `AssertHandled`, `AssertHandledTimes` and `AssertFailed` wait up to 5 seconds. Wait with one of them before you check the database. `AssertNotPublished` doesn't wait.
-- **Retries take real time.** `client.Travel` doesn't move the server's clock, so the default first retry comes after 1 second and the second after 10.
+- **Handlers run in the background.** The positive assertions wait up to 5 seconds. Before you check the database, wait with `AssertHandled` or `AssertHandledAtLeast`. `AssertPublished` isn't enough, because a handler can publish before it finishes.
+- **`AssertNotPublished` waits only for the outbox.** If a handler could publish, wait for that handler first.
+- **A published message isn't always a stored one.** A stream drops a repeated message ID, and `AssertPublished` still sees the publish. To check, pass `WithAck(&ack)` and read `ack.Duplicate`, or read the stream with `laravelnats.JetStream(client.Context())`.
+- **A handled request isn't always an answered one.** A reply larger than the server's limit fails after the handler succeeds. Send the request with `laravelnats.Request` and check its result.
+- **Retries take real time.** `client.Travel` doesn't move the server's clock, so the default first retry comes after 1 second and the second after 10. A `Reject` and the last try aren't retried.
+- `Listen` doesn't run ticks. An outbox message that failed to publish waits until you call `client.Tick("laravelnats:outbox")`.
 - Assertions see what the application sends through this package, not calls on `Connection` or `JetStream`. `AssertPublished` matches the exact subject.
 - The server has no authentication, so it doesn't test [permissions](production.md#permissions).
 

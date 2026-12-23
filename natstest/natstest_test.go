@@ -9,13 +9,16 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 
 	laravel "go.laravel.com"
+	"go.laravel.com/cache"
 	"go.laravel.com/config"
 	"go.laravel.com/db"
 	"go.laravel.com/db/sqlite"
 	"go.laravel.com/event"
 	"go.laravel.com/laraveltest"
+	"go.laravel.com/queue"
 	"go.laravel.com/routing"
 	"go.laravel.com/schema"
 	"go.laravel.com/web"
@@ -122,7 +125,7 @@ func TestAFailedHandlerIsRetriedByTheServer(t *testing.T) {
 	client.Post("/orders/13/pay", nil).AssertOK()
 
 	nats.AssertFailed("orders.paid", errCarrier)
-	nats.AssertHandledTimes("orders.paid", 1)
+	nats.AssertHandledAtLeast("orders.paid", 1)
 	client.AssertDatabaseCount("shipments", 1)
 }
 
@@ -159,21 +162,157 @@ func TestAssertionsFailWithWhatHappened(t *testing.T) {
 	}
 	s.AssertFailed("orders.paid", nil)
 
-	r := &recorder{TB: t}
-	s.t, s.wait = r, 20*time.Millisecond
+	s.wait = 20 * time.Millisecond
 	for want, assert := range map[string]func(){
 		`"order_id":13`:             func() { s.AssertPublished("orders.paid", func(o orderPaid) bool { return o.OrderID == 7 }) },
 		"published to: orders.paid": func() { s.AssertPublished[orderPaid]("orders.refunded") },
 		"was published to":          func() { s.AssertNotPublished("orders.paid") },
 		"failed: the carrier":       func() { s.AssertHandled("orders.paid") },
-		"0 times, not 1":            func() { s.AssertHandledTimes("orders.paid", 1) },
+		"0 times, not at least 1":   func() { s.AssertHandledAtLeast("orders.paid", 1) },
 		"with EOF-like":             func() { s.AssertFailed("orders.paid", errors.New("EOF-like")) },
 	} {
-		r.errors = nil
-		assert()
-		if len(r.errors) != 1 || !strings.Contains(r.errors[0], want) {
-			t.Errorf("got the failures %q, want one with %q", r.errors, want)
+		assertFails(t, s, want, assert)
+	}
+}
+
+func assertFails(t *testing.T, s *Server, want string, assert func()) {
+	t.Helper()
+	r := &recorder{TB: t}
+	s.t = r
+	assert()
+	s.t = t
+	if len(r.errors) != 1 || !strings.Contains(r.errors[0], want) {
+		t.Errorf("got the failures %q, want one with %q", r.errors, want)
+	}
+}
+
+func outbox(t *testing.T, configure func(*laravelnats.Config)) *laraveltest.Client {
+	return laraveltest.New(t, laravel.Options{
+		Drivers: []db.Driver{sqlite.Driver},
+		Packages: []laravel.Package{laravelnats.Install(func(cfg *laravelnats.Config) {
+			cfg.Outbox = true
+			configure(cfg)
+		})},
+	}, laraveltest.Env(map[string]string{"DATABASE_URL": "sqlite::memory:"}), laraveltest.RefreshDatabase)
+}
+
+// RefreshDatabase gives the whole test one transaction, which handlers share.
+func TestHandlersCanUseTransactionsAtOnce(t *testing.T) {
+	first, release := make(chan struct{}), make(chan struct{})
+	client := outbox(t, func(cfg *laravelnats.Config) {
+		cfg.Subscriptions = []laravelnats.Subscription{laravelnats.Subscribe("orders", func(ctx context.Context, id int) error {
+			return db.Transaction(ctx, func(context.Context) error {
+				if id == 1 {
+					close(first)
+					<-release
+				}
+				return nil
+			})
+		}).Concurrency(2)}
+	})
+	s := New(t, client)
+	s.Listen()
+	for id := 1; id <= 2; id++ {
+		if err := laravelnats.Publish(client.Context(), "orders", id); err != nil {
+			t.Fatal(err)
+		}
+		if id == 1 {
+			<-first
 		}
 	}
-	s.t = t
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	s.AssertHandledAtLeast("orders", 2)
+}
+
+func TestOnlySentRequestsAreRecorded(t *testing.T) {
+	client := shop(t)
+	s := New(t, client)
+	ctx := client.Context()
+	big := laravelnats.Raw(make([]byte, 1<<20+1))
+	if _, err := laravelnats.Request[laravelnats.Raw](ctx, "one", big); !errors.Is(err, nats.ErrMaxPayload) {
+		t.Fatal(err)
+	}
+	if _, err := laravelnats.RequestMany[laravelnats.Raw](ctx, "many", big); !errors.Is(err, nats.ErrMaxPayload) {
+		t.Fatal(err)
+	}
+	s.AssertNotPublished("one")
+	s.AssertNotPublished("many")
+
+	if _, err := laravelnats.Request[int](ctx, "nobody", 1); !errors.Is(err, nats.ErrNoResponders) {
+		t.Fatal(err)
+	}
+	s.AssertPublished[int]("nobody")
+	s.Serve(laravelnats.Subscribe("silent", func(context.Context, int) error { return nil }))
+	short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	if _, err := laravelnats.Request[int](short, "silent", 1); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	s.AssertPublished[int]("silent")
+}
+
+func TestANegativeCheckWaitsForTheOutbox(t *testing.T) {
+	client := outbox(t, func(*laravelnats.Config) {})
+	s := New(t, client)
+	if err := db.Transaction(client.Context(), func(ctx context.Context) error {
+		for range 25 {
+			if err := laravelnats.Publish(ctx, "first", 1); err != nil {
+				return err
+			}
+		}
+		return laravelnats.Publish(ctx, "last", 1)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertFails(t, s, "was published to last", func() { s.AssertNotPublished("last") })
+}
+
+func TestMatchersCanAssertAndChangeTheBody(t *testing.T) {
+	client := shop(t)
+	s := New(t, client)
+	if err := laravelnats.Publish(client.Context(), "raw", laravelnats.Raw("abc")); err != nil {
+		t.Fatal(err)
+	}
+	s.AssertPublished("raw", func(b laravelnats.Raw) bool {
+		s.AssertNotPublished("other")
+		b[0] = 'x'
+		return true
+	})
+	s.AssertPublished("raw", func(b laravelnats.Raw) bool { return string(b) == "abc" })
+}
+
+// Production settings ask for replicas that one server can't give, and their
+// connection options still change what the application sees.
+func TestProductionSettingsWorkOnOneServer(t *testing.T) {
+	client := outbox(t, func(cfg *laravelnats.Config) {
+		cfg.Driver.Replicas = 3
+		cfg.InboxPrefix = "_INBOX.shop"
+		cfg.NATSOptions = []nats.Option{nats.NoEcho(), nats.Secure(), nats.UserInfo("a", "b")}
+		cfg.EventsSubjects = []string{"orders.>"}
+		cfg.Subscriptions = []laravelnats.Subscription{
+			laravelnats.Subscribe("orders.paid", func(context.Context, int) error { return nil }).Durable("ledger").
+				Configure(func(c *jetstream.ConsumerConfig) { c.Replicas = 3 }),
+		}
+	})
+	s := New(t, client)
+	s.Listen()
+	ctx := client.Context()
+	if err := laravelnats.PublishDurable(ctx, "orders.paid", 1); err != nil {
+		t.Fatal(err)
+	}
+	s.AssertHandled("orders.paid")
+	if err := cache.Use("nats").Put(ctx, "k", 1, time.Minute); err != nil {
+		t.Errorf("cache: %v", err)
+	}
+	if _, err := queue.From(ctx).Clear(ctx, "nats", ""); err != nil {
+		t.Errorf("queue: %v", err)
+	}
+	nc, err := laravelnats.Connection(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !nc.Opts.NoEcho || !strings.HasPrefix(nc.NewInbox(), "_INBOX.shop.") {
+		t.Errorf("lost the connection options: NoEcho %v, inbox %s", nc.Opts.NoEcho, nc.NewInbox())
+	}
 }

@@ -121,6 +121,10 @@ func Request[T any](ctx context.Context, subject string, req any, opts ...Reques
 	ctx, cancel := requestContext(ctx)
 	defer cancel()
 	reply, err := nc.RequestMsgWithContext(ctx, msg)
+	// Any other error means that the request didn't leave the client.
+	if o.sent != nil && (err == nil || errors.Is(err, nats.ErrNoResponders) || ctx.Err() != nil) {
+		o.sent(msg)
+	}
 	if err != nil {
 		span.SetStatus(codes.Error, "request failed")
 		return resp, fmt.Errorf("laravelnats: request %s: %w", subject, err)
@@ -168,6 +172,7 @@ func continueTrace(ctx context.Context, h nats.Header) context.Context {
 type requestOptions struct {
 	many            bool
 	propagateTraces bool
+	sent            func(*nats.Msg)
 	header          nats.Header
 	max             int
 	stall           time.Duration
@@ -265,6 +270,9 @@ func RequestMany[T any](ctx context.Context, subject string, req any, opts ...Re
 		sub.Unsubscribe()
 		return nil, fmt.Errorf("laravelnats: request %s: %w", subject, err)
 	}
+	if o.sent != nil {
+		o.sent(msg)
+	}
 	ctx, cancel := requestContext(ctx)
 	// Release the inbox even if the caller never starts the iterator.
 	stop := context.AfterFunc(ctx, func() { sub.Unsubscribe() })
@@ -331,9 +339,7 @@ func (o *requestOptions) prepare(ctx context.Context, subject string, req any, o
 	o.propagateTraces = c.propagateTraces
 	nc, err := c.get()
 	msg.Data = data
-	if err == nil && c.sent != nil {
-		c.sent(msg)
-	}
+	o.sent = c.sent
 	return nc, msg, err
 }
 
