@@ -17,7 +17,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/url"
 	"os"
 	"regexp"
 	"slices"
@@ -46,10 +45,6 @@ type Config struct {
 	// EmbeddedDir is where the shared embedded server keeps its jobs.
 	// NATS_EMBEDDED_DIR sets it, and it defaults to storage/nats.
 	EmbeddedDir string
-	// Embedded is a server in this process, such as a *server.Server from
-	// github.com/nats-io/nats-server/v2. When set, the driver connects to it
-	// without a network connection and ignores URL.
-	Embedded nats.InProcessConnProvider
 	// Queue is the connection's default queue. NATS_QUEUE sets it, and it
 	// defaults to default.
 	Queue string
@@ -153,14 +148,6 @@ type Config struct {
 	// LARAVEL_FEATURES.
 	FeaturesStream jetstream.StreamConfig
 
-	// PublishInTests makes application tests publish and send requests to the
-	// server that URL or Embedded names, and the application refuses to start
-	// its tests without one. To test messaging, use the natstest package
-	// instead, which gives each test its own server. Use PublishInTests for what
-	// natstest can't test, such as the server's permissions. With neither,
-	// publishing checks each message and sends nothing, and Request and
-	// RequestMany return errors.
-	PublishInTests bool
 	// Outbox stores events and messages from Publish and PublishDurable in
 	// nats_outbox during a database transaction. Laravel publishes them in
 	// the background after commit, without a separate worker.
@@ -178,7 +165,9 @@ type Config struct {
 
 	// NATSOptions are passed to nats.Connect after the ones the package
 	// makes from the settings above, for other ways to authenticate, such
-	// as nats.UserJWT with a signing callback.
+	// as nats.UserJWT with a signing callback. To use a server that runs in
+	// this process, pass nats.InProcessServer and set URL to any address, such
+	// as the server's ClientURL, so the package doesn't start its own.
 	NATSOptions []nats.Option
 }
 
@@ -267,11 +256,8 @@ func (p *natsPackage) Register(app *laravel.Registrar) error {
 		return err
 	}
 	url := cfg.URL
-	shared := cfg.URL == "" && cfg.Embedded == nil
+	shared := cfg.URL == ""
 	var e *embedded
-	if cfg.PublishInTests && !cfg.namesServer() && app.Config().App.Env == config.Testing {
-		return errors.New("laravelnats: Config.PublishInTests needs a server, or tests could publish to a development server: remove it and use natstest, or set Config.Embedded, or NATS_URL with a host in each address")
-	}
 	if shared {
 		if cfg.authenticates() {
 			return errors.New("laravelnats: the embedded NATS server takes no credentials or TLS: set NATS_URL to use them")
@@ -283,12 +269,12 @@ func (p *natsPackage) Register(app *laravel.Registrar) error {
 	c := dial(url, options...)
 	c.shared = e
 	c.apiPrefix = apiPrefix
-	c.muted = app.Config().App.Env == config.Testing && !cfg.PublishInTests
+	c.muted = app.Config().App.Env == config.Testing
 	c.outbox = cfg.Outbox
 	c.propagateTraces = cfg.PropagateTraces
 	c.events = cfg.EventsStream
 	d := newDriver(c, cfg)
-	d.embedded = shared || cfg.Embedded != nil
+	d.embedded = shared
 	d.production = app.Config().App.Env == config.Production
 	app.QueueConnection("nats", queue.Connection{Driver: d, Queue: cfg.Queue})
 	// Laravel closes only the drivers of queue connections, each once, and an
@@ -442,32 +428,6 @@ func (cfg Config) apiPrefix() (string, error) {
 	return prefix, nil
 }
 
-// namesServer reports whether cfg names each server that the client can
-// connect to. For an address without a host, and for a list with only blank
-// entries, the client connects to this machine, on port 4222 by default.
-func (cfg Config) namesServer() bool {
-	if cfg.Embedded != nil {
-		return true
-	}
-	named := false
-	for address := range strings.SplitSeq(cfg.URL, ",") {
-		address = strings.TrimSpace(address)
-		if address == "" {
-			continue
-		}
-		if !strings.Contains(address, "://") {
-			address = "nats://" + address
-		}
-		// The client refuses an address that doesn't parse.
-		if u, err := url.Parse(address); err == nil && u.Hostname() == "" {
-			return false
-		}
-		named = true
-	}
-
-	return named
-}
-
 // authenticates reports whether cfg sets credentials or TLS.
 func (cfg Config) authenticates() bool {
 	return cfg.Token != "" || cfg.User != "" || cfg.Password != "" || cfg.NKeySeed != "" ||
@@ -522,9 +482,6 @@ func (cfg Config) options() ([]nats.Option, error) {
 			return nil, fmt.Errorf("laravelnats: NATS_INBOX_PREFIX: %w", err)
 		}
 		options = append(options, nats.CustomInboxPrefix(cfg.InboxPrefix))
-	}
-	if cfg.Embedded != nil {
-		options = append(options, nats.InProcessServer(cfg.Embedded))
 	}
 	switch {
 	case cfg.Token != "":

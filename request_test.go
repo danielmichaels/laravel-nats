@@ -36,7 +36,7 @@ type quote struct {
 
 func TestRequestsRejectInvalidSubjectsAndOptionsBeforeConnecting(t *testing.T) {
 	s := runServer(t)
-	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests)
+	client := newApp(t, sending(s))
 	ctx := client.Context()
 	if _, err := Request[int](ctx, "prices.*", 1); !errors.Is(err, nats.ErrBadSubject) {
 		t.Errorf("Request: got %v, want bad subject", err)
@@ -62,7 +62,7 @@ func TestRequestsRejectInvalidSubjectsAndOptionsBeforeConnecting(t *testing.T) {
 
 func TestRequestManyDeadlineOnlyFailsAnUnfinishedStream(t *testing.T) {
 	s := runServer(t)
-	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests)
+	client := newApp(t, sending(s))
 	listen(t, s, client, Reply("prices", func(context.Context, int) (int, error) { return 42, nil }))
 	for _, stream := range []bool{false, true} {
 		ctx, cancel := context.WithTimeout(client.Context(), 250*time.Millisecond)
@@ -92,7 +92,7 @@ func TestRequestManyDeadlineOnlyFailsAnUnfinishedStream(t *testing.T) {
 
 func TestCodeOnlyServiceErrorIsNotAnEndMarker(t *testing.T) {
 	s := runServer(t)
-	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests)
+	client := newApp(t, sending(s))
 	nc, err := Connection(client.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -120,7 +120,7 @@ func TestCodeOnlyServiceErrorIsNotAnEndMarker(t *testing.T) {
 
 func TestReplyManyEndsEmptySuccessfulAndFailedStreams(t *testing.T) {
 	s := runServer(t)
-	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests)
+	client := newApp(t, sending(s))
 	listen(t, s, client, ReplyMany("prices", func(ctx context.Context, n int) iter.Seq2[int, error] {
 		if n == -1 {
 			t.Error("ReplyMany invoked for a publish without a reply inbox")
@@ -199,7 +199,7 @@ func TestReplyManyEndsEmptySuccessfulAndFailedStreams(t *testing.T) {
 
 func TestRequestHeadersRoundTrip(t *testing.T) {
 	s := runServer(t)
-	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests)
+	client := newApp(t, sending(s))
 	listen(t, s, client, Reply("echo", func(ctx context.Context, fail bool) (string, error) {
 		m, _ := MessageFrom(ctx)
 		got := m.Header.Get("X-Request") + " " + m.Subject
@@ -220,7 +220,7 @@ func TestRequestHeadersRoundTrip(t *testing.T) {
 	if bad, err := Request[int](client.Context(), "echo", false, WithHeader("X-Request", "bad")); err == nil || bad.Header.Get("X-Reply") != "bad echo" {
 		t.Fatalf("got %+v, %v, want a decoding error with headers", bad, err)
 	}
-	replies, err := RequestMany[string](client.Context(), "echo", false, WithHeaders(nats.Header{"X-Request": {"three"}}), MaxReplies(1))
+	replies, err := RequestMany[string](client.Context(), "echo", false, WithHeader("X-Request", "three"), MaxReplies(1))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -233,7 +233,7 @@ func TestRequestHeadersRoundTrip(t *testing.T) {
 
 func TestRequestManyCollectsFanoutReplies(t *testing.T) {
 	s := runServer(t)
-	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests)
+	client := newApp(t, sending(s))
 	listen(t, s, client,
 		Reply("pricing.quote", func(_ context.Context, req quoteRequest) (quote, error) {
 			return quote{Cents: req.Items * 125}, nil
@@ -266,7 +266,7 @@ func TestRequestManyCollectsFanoutReplies(t *testing.T) {
 
 func TestRequestManyDistinguishesCancellationFromNoResponders(t *testing.T) {
 	s := runServer(t)
-	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests)
+	client := newApp(t, sending(s))
 	listen(t, s, client, Reply("prices", func(context.Context, int) (int, error) { return 125, nil }))
 	for subject, want := range map[string]error{"prices": context.Canceled, "missing": nats.ErrNoResponders} {
 		ctx, cancel := context.WithCancel(client.Context())
@@ -290,7 +290,7 @@ func TestRequestManyDistinguishesCancellationFromNoResponders(t *testing.T) {
 
 func TestRequestManyStopsAndReleasesItsInbox(t *testing.T) {
 	s := runServer(t)
-	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests)
+	client := newApp(t, sending(s))
 	nc, err := Connection(client.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -342,7 +342,7 @@ func TestARequestGetsTheReplyOrTheServiceError(t *testing.T) {
 	slog.SetDefault(slog.New(slog.NewTextHandler(written, nil)))
 	t.Cleanup(func() { slog.SetDefault(defaultLogger) })
 	s := runServer(t)
-	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests)
+	client := newApp(t, sending(s))
 	price := func(_ context.Context, req quoteRequest) (quote, error) {
 		if req.Items < 0 {
 			return quote{}, errors.New("no price for negative items")
@@ -392,12 +392,12 @@ func TestReplyManyTracesTheWholeStreamWithoutRecordingPrivateDetails(t *testing.
 	recorder := tracetest.NewSpanRecorder()
 	var reported trace.SpanContext
 	client := laraveltest.New(t, laravel.Options{
-		Packages:       []laravel.Package{Install(publishInTests)},
+		Packages:       []laravel.Package{Install()},
 		TracerProvider: sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder)),
 		Errors: web.Errors{Report: func(ctx context.Context, err error) {
 			reported = trace.SpanContextFromContext(ctx)
 		}},
-	}, laraveltest.Env(map[string]string{"NATS_URL": s.ClientURL()}))
+	}, laraveltest.Env(map[string]string{"APP_ENV": "local", "NATS_URL": s.ClientURL()}))
 	prices := ReplyMany("prices.*", func(ctx context.Context, _ int) iter.Seq2[int, error] {
 		return func(yield func(int, error) bool) {
 			if yield(42, nil) {
@@ -447,11 +447,11 @@ func TestReplyManyTracesTheWholeStreamWithoutRecordingPrivateDetails(t *testing.
 // headers of each request that reaches the server.
 func traceApps(t *testing.T, s *server.Server, env map[string]string) (caller *laraveltest.Client, callerSpans, responderSpans *tracetest.SpanRecorder, observed *nats.Subscription, stop func() error) {
 	t.Helper()
-	env["NATS_URL"] = s.ClientURL()
+	env["NATS_URL"], env["APP_ENV"] = s.ClientURL(), "local"
 	app := func() (*laraveltest.Client, *tracetest.SpanRecorder) {
 		recorder := tracetest.NewSpanRecorder()
 		return laraveltest.New(t, laravel.Options{
-			Packages:       []laravel.Package{Install(publishInTests)},
+			Packages:       []laravel.Package{Install()},
 			TracerProvider: sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder)),
 		}, laraveltest.Env(env)), recorder
 	}
@@ -525,9 +525,9 @@ func TestNamedReplyTracesMiddlewareAndNestedRequests(t *testing.T) {
 	recorder := tracetest.NewSpanRecorder()
 	app := func() *laraveltest.Client {
 		return laraveltest.New(t, laravel.Options{
-			Packages:       []laravel.Package{Install(publishInTests)},
+			Packages:       []laravel.Package{Install()},
 			TracerProvider: sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder)),
-		}, laraveltest.Env(map[string]string{"NATS_URL": s.ClientURL(), "NATS_PROPAGATE_TRACES": "true"}))
+		}, laraveltest.Env(map[string]string{"APP_ENV": "local", "NATS_URL": s.ClientURL(), "NATS_PROPAGATE_TRACES": "true"}))
 	}
 	webApp, billing, tax := app(), app(), app()
 	stopTax := listen(t, s, tax, Reply("tax.quote", func(ctx context.Context, n int) (int, error) { return n / 10, nil }))
@@ -681,7 +681,7 @@ func TestReplyReportsTheCauseWithoutForwardingPrivateDetails(t *testing.T) {
 	s := runServer(t)
 	var reports []error
 	client := laraveltest.New(t, laravel.Options{
-		Packages: []laravel.Package{Install(publishInTests)},
+		Packages: []laravel.Package{Install()},
 		Errors: web.Errors{Report: func(ctx context.Context, err error) {
 			reports = append(reports, err)
 			if e, ok := errors.AsType[*ReplyError](err); ok {
@@ -689,7 +689,7 @@ func TestReplyReportsTheCauseWithoutForwardingPrivateDetails(t *testing.T) {
 			}
 			ReplyHeaders(ctx).Set("X-Diagnostic", "local only")
 		}},
-	}, laraveltest.Env(map[string]string{"NATS_URL": s.ClientURL()}))
+	}, laraveltest.Env(map[string]string{"APP_ENV": "local", "NATS_URL": s.ClientURL()}))
 	cause := errors.New("private database address")
 	public := &ReplyError{Code: "pricing_unavailable", Description: "Try again later.", Cause: cause}
 	stop := listen(t, s, client, Reply("prices", func(ctx context.Context, _ int) (int, error) {
@@ -715,7 +715,7 @@ func (r unencodableReply) MarshalJSON() ([]byte, error) { return nil, r.err }
 
 func TestReplyEncodingFailureStaysPrivate(t *testing.T) {
 	s := runServer(t)
-	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests)
+	client := newApp(t, sending(s))
 	cause := &ReplyError{Code: "encoder_error", Description: "private encoder detail"}
 	listen(t, s, client, Reply("encode", func(context.Context, int) (unencodableReply, error) {
 		return unencodableReply{cause}, nil
@@ -729,7 +729,7 @@ func TestReplyEncodingFailureStaysPrivate(t *testing.T) {
 
 func TestOnlyAnExplicitReplyErrorPublishesItsDescription(t *testing.T) {
 	s := runServer(t)
-	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests)
+	client := newApp(t, sending(s))
 	private := &ReplyError{Code: "private", Description: "private detail"}
 	cause := errors.New("private database address")
 	listen(t, s, client,
@@ -773,7 +773,7 @@ func TestOnlyAnExplicitReplyErrorPublishesItsDescription(t *testing.T) {
 
 func TestReplyManyDoesNotEndAStreamWhoseErrorWasNotSent(t *testing.T) {
 	s := runServer(t, func(o *server.Options) { o.MaxPayload = 4096 })
-	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests)
+	client := newApp(t, sending(s))
 	listen(t, s, client, ReplyMany("prices", func(ctx context.Context, n int) iter.Seq2[int, error] {
 		return func(yield func(int, error) bool) {
 			if yield(n, nil) {
@@ -799,7 +799,7 @@ func TestReplyManyDoesNotEndAStreamWhoseErrorWasNotSent(t *testing.T) {
 // A caller must not wait for its deadline when the server refuses the reply.
 func TestAReplyThatIsTooLargeGetsAnError(t *testing.T) {
 	s := runServer(t, func(o *server.Options) { o.MaxPayload = 4096 })
-	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests)
+	client := newApp(t, sending(s))
 	large := strings.Repeat("x", 5000)
 	pass := func(ctx context.Context, next func(context.Context) error) error { return next(ctx) }
 	listenWith(t, client, []Subscription{
@@ -833,10 +833,10 @@ func TestServiceMiddlewareHoldsAReplyUntilItFinishes(t *testing.T) {
 		recorder := tracetest.NewSpanRecorder()
 		var reports reportLog
 		client := laraveltest.New(t, laravel.Options{
-			Packages:       []laravel.Package{Install(publishInTests)},
+			Packages:       []laravel.Package{Install()},
 			TracerProvider: sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder)),
 			Errors:         web.Errors{Report: reports.add},
-		}, laraveltest.Env(map[string]string{"NATS_URL": s.ClientURL()}))
+		}, laraveltest.Env(map[string]string{"APP_ENV": "local", "NATS_URL": s.ClientURL()}))
 		late := errors.New("private audit failure")
 		audit := func(ctx context.Context, next func(context.Context) error) error {
 			ReplyHeaders(ctx).Set("X-Request-Id", "r1")
@@ -915,7 +915,7 @@ func TestServiceMiddlewareHoldsAReplyUntilItFinishes(t *testing.T) {
 // and the marker. Stopping the listener waits for the active middleware.
 func TestServiceMiddlewareEndsAStreamWithOneError(t *testing.T) {
 	s := runServer(t)
-	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests)
+	client := newApp(t, sending(s))
 	pause := make(chan struct{})
 	var closed atomic.Bool
 	flush := func(ctx context.Context, next func(context.Context) error) error {
@@ -990,9 +990,9 @@ func TestServiceMiddlewareKeepsTheFirstFailure(t *testing.T) {
 	s := runServer(t)
 	var reports reportLog
 	client := laraveltest.New(t, laravel.Options{
-		Packages: []laravel.Package{Install(publishInTests)},
+		Packages: []laravel.Package{Install()},
 		Errors:   web.Errors{Report: reports.add},
-	}, laraveltest.Env(map[string]string{"NATS_URL": s.ClientURL()}))
+	}, laraveltest.Env(map[string]string{"APP_ENV": "local", "NATS_URL": s.ClientURL()}))
 	var mu sync.Mutex
 	var order []string
 	step := func(s string) {
@@ -1094,7 +1094,7 @@ func TestServiceMiddlewareKeepsTheFirstFailure(t *testing.T) {
 // The bytes on the wire are what a client in another language sends and gets.
 func TestRawBodiesCrossTheWireUnchanged(t *testing.T) {
 	s := runServer(t)
-	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests)
+	client := newApp(t, sending(s))
 	ctx := client.Context()
 	var empty Raw
 	listen(t, s, client,

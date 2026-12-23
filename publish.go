@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
 	"reflect"
 	"strconv"
 	"strings"
@@ -100,26 +99,12 @@ func (opt headerOption) applyPublish(o *publishOptions) error { return opt(o.hea
 func (opt headerOption) applyRequest(o *requestOptions) error { return opt(o.header) }
 func (headerOption) requestOption()                           {}
 
-// WithHeader appends a value to a case-sensitive NATS header.
+// WithHeader appends a value to a case-sensitive NATS header. Repeat it for
+// more headers, or for more values of one header.
 // Nats-Msg-Id accepts a single non-empty value without spaces around it.
 func WithHeader(name, value string) HeaderOption {
 	return headerOption(func(h nats.Header) error {
 		return addHeader(h, name, value)
-	})
-}
-
-// WithHeaders copies headers and appends each value as [WithHeader] does.
-func WithHeaders(headers nats.Header) HeaderOption {
-	values := http.Header(headers).Clone()
-	return headerOption(func(h nats.Header) error {
-		for name, vs := range values {
-			for _, value := range vs {
-				if err := addHeader(h, name, value); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
 	})
 }
 
@@ -187,8 +172,7 @@ func addHeader(h nats.Header, name, value string) error {
 // nats:"name", as for a [Publishable] event. With Config.Outbox, Publish in
 // a database transaction writes the message to the outbox for background
 // delivery after commit. When the application runs its tests, Publish checks
-// the subject and encodes v, but sends nothing, unless the test uses natstest,
-// which is recommended, or Config.PublishInTests is set.
+// the subject and encodes v, but sends nothing, unless the test uses natstest.
 func Publish(ctx context.Context, subject string, v any, opts ...PublishOption) error {
 	return publish(ctx, laravel.ServicesOf[*conn](ctx), subject, v, publishOptions{}, opts)
 }

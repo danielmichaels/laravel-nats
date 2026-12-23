@@ -37,8 +37,8 @@ func TestEveryFeatureUsesTheJetStreamDomain(t *testing.T) {
 		"prefix": {"NATS_JETSTREAM_API_PREFIX": "$JS.hub.API."},
 	} {
 		t.Run(name, func(t *testing.T) {
-			env["NATS_URL"] = leaf.ClientURL()
-			client := newApp(t, env, publishInTests, eventSubjects("payments.>"))
+			env["NATS_URL"], env["APP_ENV"] = leaf.ClientURL(), "local"
+			client := newApp(t, env, eventSubjects("payments.>"))
 			ctx := client.Context()
 			check := func(what string, err error) {
 				t.Helper()

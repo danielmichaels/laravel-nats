@@ -55,9 +55,10 @@ func outboxApp(t *testing.T, natsURL, databaseURL string, options ...laraveltest
 	t.Helper()
 
 	return laraveltest.New(t, laravel.Options{
-		Packages: []laravel.Package{Install(publishInTests)},
+		Packages: []laravel.Package{Install()},
 		Drivers:  []db.Driver{sqlite.Driver, postgres.Driver, mysql.Driver},
 	}, append([]laraveltest.Option{laraveltest.Env(map[string]string{
+		"APP_ENV":      "local",
 		"NATS_URL":     natsURL,
 		"NATS_OUTBOX":  "true",
 		"DATABASE_URL": databaseURL,
@@ -302,7 +303,7 @@ func TestOutboxPreservesHeadersThroughCommitAndRetry(t *testing.T) {
 			}
 		}
 		return PublishDurable(ctx, "orders.paid", 2,
-			WithHeaders(nats.Header{"X-Trace": {"retry"}}), WithMessageID("paid-2"), WithHeader(jetstream.ExpectedStreamHeader, "ORDERS"))
+			WithHeader("X-Trace", "retry"), WithMessageID("paid-2"), WithHeader(jetstream.ExpectedStreamHeader, "ORDERS"))
 	}); err != nil {
 		t.Fatal(err)
 	}

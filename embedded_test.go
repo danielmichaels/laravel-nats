@@ -141,38 +141,6 @@ func TestTheEmbeddedServerStartsInProductionButRefusesCredentials(t *testing.T) 
 	}
 }
 
-func TestPublishInTestsNeedsANamedServer(t *testing.T) {
-	start := func(environment config.Environment, env map[string]string, configure ...func(*Config)) error {
-		cfg := laraveltest.Config()
-		cfg.App.Env = environment
-		packages := []laravel.Package{Install(append(configure, publishInTests)...)}
-		_, err := laravel.New(laravel.Options{Config: cfg, Env: config.NewEnv(env), Packages: packages})
-		return err
-	}
-	for _, url := range []string{"", ",", " , , ", " ", "nats://", ":4222", "nats://user:secret@:4222", "nats://127.0.0.1:1, nats://"} {
-		for name, err := range map[string]error{
-			"NATS_URL": start(config.Testing, map[string]string{"NATS_URL": url}),
-			"cfg.URL":  start(config.Testing, nil, func(cfg *Config) { cfg.URL = url }),
-		} {
-			if err == nil || !strings.Contains(err.Error(), "natstest") {
-				t.Errorf("PublishInTests with %s %q returned %v, want an error that suggests natstest", name, url, err)
-			}
-		}
-	}
-	for name, err := range map[string]error{
-		"NATS_URL":               start(config.Testing, map[string]string{"NATS_URL": "nats://127.0.0.1:1"}),
-		"cfg.URL":                start(config.Testing, nil, func(cfg *Config) { cfg.URL = "nats://127.0.0.1:1" }),
-		"no scheme":              start(config.Testing, map[string]string{"NATS_URL": "localhost:1"}),
-		"a blank and an address": start(config.Testing, map[string]string{"NATS_URL": ",nats://127.0.0.1:1"}),
-		"cfg.Embedded":           start(config.Testing, nil, func(cfg *Config) { cfg.Embedded = runServer(t) }),
-		"production":             start(config.Production, nil),
-	} {
-		if err != nil {
-			t.Errorf("PublishInTests with %s returned %v, want it to start", name, err)
-		}
-	}
-}
-
 // nats-server doesn't lock its store, so processes that start at once must
 // not both run a server on it.
 func TestProcessesStartingAtOnceRunOneEmbeddedServer(t *testing.T) {

@@ -54,11 +54,11 @@ func TestSubjectContracts(t *testing.T) {
 		}
 	}
 	for _, sub := range []string{"x.{a}.{a}", "x.{bad", "x.{1}", "x.{}", "x.{actor}", "x.{account}.{kind}.{unknown}"} {
-		if _, e := NewPattern[creditFields](sub); e == nil {
+		if _, e := newPattern[creditFields](sub); e == nil {
 			t.Error(sub)
 		}
 	}
-	if _, e := NewPattern[struct {
+	if _, e := newPattern[struct {
 		V float32 `nats:"n"`
 	}]("n.{n}"); e == nil {
 		t.Error("float")
@@ -104,10 +104,10 @@ func TestAPatternTakesTheTaggedFieldsOfAMessage(t *testing.T) {
 	if got, err := weighedOn.Params(ctx); err != nil || got != (weighed{parcel: parcel{ID: "7"}}) {
 		t.Errorf("Params returned %+v, %v, want only the ID", got, err)
 	}
-	if _, err := NewPattern[parcelLost]("parcels.{id}.lost"); err == nil || !strings.Contains(err.Error(), "parcelLost") {
+	if _, err := newPattern[parcelLost]("parcels.{id}.lost"); err == nil || !strings.Contains(err.Error(), "parcelLost") {
 		t.Errorf("a message without the tag returned %v, want an error that names it", err)
 	}
-	if _, err := NewPattern[struct{ *parcel }]("parcels.{id}.lost"); err == nil {
+	if _, err := newPattern[struct{ *parcel }]("parcels.{id}.lost"); err == nil {
 		t.Error("a field behind an embedded pointer is allowed, want an error because Params can't fill it")
 	}
 }
@@ -123,13 +123,13 @@ func TestSubjectTagsAreIndependentOfGoFieldNames(t *testing.T) {
 	}
 	const pattern = "parcels.{id}"
 	ctx := newApp(t, nil).Context()
-	if _, err := NewPattern[duplicate](pattern); err == nil {
+	if _, err := newPattern[duplicate](pattern); err == nil {
 		t.Error("accepted duplicate id tags")
 	}
 	if err := Publish(ctx, pattern, duplicate{parcel{"7"}, "8"}); !errors.Is(err, nats.ErrBadSubject) {
 		t.Errorf("duplicate id tags returned %v, want nats.ErrBadSubject", err)
 	}
-	p, err := NewPattern[shipment](pattern)
+	p, err := newPattern[shipment](pattern)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +151,7 @@ func TestTheEventsStreamRefusesANamedToken(t *testing.T) {
 
 func TestSubjectNative(t *testing.T) {
 	s := runServer(t)
-	app := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests, eventSubjects("seen.*"))
+	app := newApp(t, sending(s), eventSubjects("seen.*"))
 	got := make(chan string, 1)
 	listenWith(t, app, nil, []Service{{Name: "billing", Subscriptions: []Subscription{
 		Reply(credit.String(), func(ctx context.Context, q order) (string, error) {

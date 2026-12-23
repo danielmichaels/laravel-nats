@@ -173,7 +173,7 @@ func TestAnAccountThatRequiresMaxBytesTakesTheConfiguredLimits(t *testing.T) {
 	s := runServer(t, operator.configure)
 	env := map[string]string{
 		"NATS_URL": s.ClientURL(), "NATS_USER_JWT": userJWT, "NATS_USER_SEED": string(userSeed),
-		"CACHE_STORE": "nats", "SESSION_DRIVER": "nats", "FEATURE_STORE": "nats",
+		"CACHE_STORE": "nats", "SESSION_DRIVER": "nats", "FEATURE_STORE": "nats", "APP_ENV": "local",
 	}
 	limits := map[string]int64{
 		"LARAVEL_QUEUES": 1 << 20, "KV_LARAVEL_LEASES": 2 << 20, "LARAVEL_EVENTS": 3 << 20,
@@ -181,7 +181,6 @@ func TestAnAccountThatRequiresMaxBytesTakesTheConfiguredLimits(t *testing.T) {
 		"KV_LARAVEL_LOCKS": 7 << 20,
 	}
 	limited := func(cfg *Config) {
-		cfg.PublishInTests = true
 		cfg.EventsStream.Subjects = []string{"payments.>"}
 		cfg.QueueStream.MaxBytes = limits["LARAVEL_QUEUES"]
 		cfg.QueueLeases.MaxBytes = limits["KV_LARAVEL_LEASES"]
@@ -318,7 +317,9 @@ func TestTheListenerFailsWhenItsConnectionCloses(t *testing.T) {
 
 func TestAnEmbeddedServerNeedsNoNetwork(t *testing.T) {
 	s := runServer(t, func(o *server.Options) { o.DontListen = true })
-	assertWorkerRuns(t, newApp(t, nil, func(cfg *Config) { cfg.Embedded = s }))
+	assertWorkerRuns(t, newApp(t, nil, func(cfg *Config) {
+		cfg.URL, cfg.NATSOptions = s.ClientURL(), []nats.Option{nats.InProcessServer(s)}
+	}))
 }
 
 func TestReplyInboxesUseTheProcessPrefix(t *testing.T) {
@@ -483,7 +484,7 @@ func TestRequestAndReplyWorkWithOnlyTheDocumentedPermissions(t *testing.T) {
 				}
 			})
 			as := func(user string) *laraveltest.Client {
-				return newApp(t, map[string]string{"NATS_URL": s.ClientURL(), "NATS_USER": user, "NATS_PASSWORD": "s3cret"}, publishInTests)
+				return newApp(t, map[string]string{"NATS_URL": s.ClientURL(), "NATS_USER": user, "NATS_PASSWORD": "s3cret", "APP_ENV": "local"})
 			}
 			listen(t, s, as("service"), Reply("pricing.quote", func(_ context.Context, req quoteRequest) (quote, error) {
 				return quote{Cents: req.Items * 125}, nil
@@ -510,7 +511,8 @@ func TestEventsWorkWithOnlyTheDocumentedPermissions(t *testing.T) {
 	})
 	client := newApp(t, map[string]string{
 		"NATS_URL": s.ClientURL(), "NATS_USER": "laravel", "NATS_PASSWORD": "s3cret",
-	}, publishInTests, eventSubjects("payments.>"))
+		"APP_ENV": "local",
+	}, eventSubjects("payments.>"))
 	var shared, fanout atomic.Int64
 	stop := listen(t, s, client,
 		Subscribe("payments.received", func(context.Context, order) error { shared.Add(1); return nil }).Durable("payments"),

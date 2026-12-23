@@ -59,7 +59,11 @@ type parcelLost struct {
 
 func (parcelLost) PublishOn() string { return "parcels.{id}.lost" }
 
-func publishInTests(cfg *Config) { cfg.PublishInTests = true }
+// sending returns the environment of an application that sends to s. An
+// application whose APP_ENV is testing publishes nothing.
+func sending(s *server.Server) map[string]string {
+	return map[string]string{"APP_ENV": "local", "NATS_URL": s.ClientURL()}
+}
 
 func eventSubjects(subjects ...string) func(*Config) {
 	return func(cfg *Config) {
@@ -88,12 +92,12 @@ func subscribe(t *testing.T, s *server.Server, subject string) chan *nats.Msg {
 }
 
 func TestPublishRejectsInvalidHeadersBeforeConnecting(t *testing.T) {
-	ctx := newApp(t, map[string]string{"NATS_URL": "nats://127.0.0.1:1"}, publishInTests).Context()
+	ctx := newApp(t, map[string]string{"APP_ENV": "local", "NATS_URL": "nats://127.0.0.1:1"}).Context()
 	for _, opts := range [][]PublishOption{
 		{WithHeader("X-Trace", "one\r\nX-Other: two")},
 		{WithMessageID("")},
 		{WithMessageID(" \t")},
-		{WithMessageID("one"), WithHeaders(nats.Header{nats.MsgIdHdr: {"two"}})},
+		{WithMessageID("one"), WithHeader(nats.MsgIdHdr, "two")},
 	} {
 		if err := Publish(ctx, "audit.login", 1, opts...); !errors.Is(err, nats.ErrBadHeaderMsg) {
 			t.Errorf("%v: got %v, want invalid header", opts, err)
@@ -103,7 +107,7 @@ func TestPublishRejectsInvalidHeadersBeforeConnecting(t *testing.T) {
 
 func TestSubscribersReceivePublishHeaders(t *testing.T) {
 	s := runServer(t)
-	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests, eventSubjects("payments.>"))
+	client := newApp(t, sending(s), eventSubjects("payments.>"))
 	got := make(chan Message, 2)
 	read := func(ctx context.Context, _ int) error {
 		m, _ := MessageFrom(ctx)
@@ -111,13 +115,10 @@ func TestSubscribersReceivePublishHeaders(t *testing.T) {
 		return nil
 	}
 	listen(t, s, client, Subscribe("audit.login", read), Subscribe("payments.received", read).Durable("payments"))
-	headers := nats.Header{"X-Tag": {"second", "third"}, "X-Trace": {"trace"}}
-	tag, copied, id := WithHeader("X-Tag", "first"), WithHeaders(headers), WithMessageID("msg-1")
-	headers["X-Tag"][0] = "changed"
-	delete(headers, "X-Trace")
+	opts := []PublishOption{WithHeader("X-Tag", "first"), WithHeader("X-Tag", "second"), WithHeader("X-Trace", "trace"), WithMessageID("msg-1")}
 	for subject, publish := range map[string]func() error{
-		"audit.login":       func() error { return Publish(client.Context(), "audit.login", 1, tag, copied, id) },
-		"payments.received": func() error { return PublishDurable(client.Context(), "payments.received", 1, tag, copied, id) },
+		"audit.login":       func() error { return Publish(client.Context(), "audit.login", 1, opts...) },
+		"payments.received": func() error { return PublishDurable(client.Context(), "payments.received", 1, opts...) },
 	} {
 		if err := publish(); err != nil {
 			t.Fatal(err)
@@ -125,7 +126,7 @@ func TestSubscribersReceivePublishHeaders(t *testing.T) {
 		select {
 		case m := <-got:
 			h := m.Header
-			if !slices.Equal(h.Values("X-Tag"), []string{"first", "second", "third"}) || h.Get("X-Trace") != "trace" || h.Get(nats.MsgIdHdr) != "msg-1" {
+			if !slices.Equal(h.Values("X-Tag"), []string{"first", "second"}) || h.Get("X-Trace") != "trace" || h.Get(nats.MsgIdHdr) != "msg-1" {
 				t.Errorf("%s: got headers %v", subject, h)
 			}
 			if durable := subject == "payments.received"; m.Subject != subject || (m.Metadata != nil) != durable {
@@ -139,7 +140,7 @@ func TestSubscribersReceivePublishHeaders(t *testing.T) {
 
 func TestDurablePublishExpectations(t *testing.T) {
 	s := runServer(t)
-	ctx := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests).Context()
+	ctx := newApp(t, sending(s)).Context()
 	nc, err := Connection(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -187,7 +188,7 @@ func TestDurablePublishExpectations(t *testing.T) {
 
 func TestManagedStreamHonoursPublishExpectations(t *testing.T) {
 	s := runServer(t)
-	ctx := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests, eventSubjects("orders.>")).Context()
+	ctx := newApp(t, sending(s), eventSubjects("orders.>")).Context()
 	if err := PublishDurable(ctx, "orders.a", 1, WithHeader(jetstream.ExpectedStreamHeader, "OTHER")); !errors.Is(err, ErrConflict) {
 		t.Fatalf("got %v, want managed stream conflict", err)
 	}
@@ -201,7 +202,7 @@ func TestADispatchedEventReachesAnotherNATSClient(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			s := runServer(t, func(o *server.Options) { o.JetStream = jetStream })
 			got := subscribe(t, s, "orders.created")
-			client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests)
+			client := newApp(t, sending(s))
 
 			if err := event.Dispatch(client.Context(), orderCreated{OrderID: 4, Secret: "x"}); err != nil {
 				t.Fatal(err)
@@ -220,7 +221,7 @@ func TestADispatchedEventReachesAnotherNATSClient(t *testing.T) {
 
 func TestAPublishFillsItsSubjectFromTheMessage(t *testing.T) {
 	s := runServer(t)
-	ctx := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests, eventSubjects("parcels.*.stored")).Context()
+	ctx := newApp(t, sending(s), eventSubjects("parcels.*.stored")).Context()
 	for _, e := range []any{(*parcelShipped)(nil), (*parcelStored)(nil)} {
 		if err := event.Dispatch(ctx, e); !errors.Is(err, nats.ErrBadSubject) {
 			t.Errorf("dispatching nil %T returned %v, want nats.ErrBadSubject", e, err)
@@ -271,7 +272,7 @@ func TestAStreamKeepsOneCopyOfARepeatedEvent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests)
+	client := newApp(t, sending(s))
 
 	for _, id := range []int64{1, 1, 2} {
 		if err := event.Dispatch(client.Context(), orderPaid{OrderID: id}); err != nil {
@@ -332,7 +333,7 @@ func TestTestsDontPublishUnlessTheyAsk(t *testing.T) {
 // sending the message without storing it.
 func TestADurablePublishFailsWithoutAStream(t *testing.T) {
 	s := runServer(t)
-	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests)
+	client := newApp(t, sending(s))
 
 	if err := PublishDurable(client.Context(), "orders.direct", order{N: 1}); !errors.Is(err, jetstream.ErrNoStreamResponse) {
 		t.Errorf("PublishDurable without a stream returned %v, want jetstream.ErrNoStreamResponse", err)
@@ -346,7 +347,7 @@ func TestADurablePublishFailsWithoutAStream(t *testing.T) {
 // picking one.
 func TestAnEventCantBeBothCoreAndDurable(t *testing.T) {
 	s := runServer(t)
-	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests)
+	client := newApp(t, sending(s))
 
 	if err := event.Dispatch(client.Context(), bothWays{}); err == nil {
 		t.Error("an event with PublishOn and PublishDurableOn was dispatched, want an error")
@@ -364,9 +365,9 @@ func (bothWays) PublishDurableOn() string { return "orders.paid" }
 func TestAnEventThatCantPublishFailsBeforeTheCommit(t *testing.T) {
 	s := runServer(t)
 	client := laraveltest.New(t, laravel.Options{
-		Packages: []laravel.Package{Install(publishInTests)},
+		Packages: []laravel.Package{Install()},
 		Drivers:  []db.Driver{sqlite.Driver},
-	}, laraveltest.Env(map[string]string{"NATS_URL": s.ClientURL(), "DATABASE_URL": "sqlite::memory:"}))
+	}, laraveltest.Env(map[string]string{"APP_ENV": "local", "NATS_URL": s.ClientURL(), "DATABASE_URL": "sqlite::memory:"}))
 	err := db.Transaction(client.Context(), func(ctx context.Context) error { return event.Dispatch(ctx, bothWays{}) })
 	if err == nil || !strings.Contains(err.Error(), "keep one") || errors.As(err, new(*db.AfterCommitError)) {
 		t.Errorf("got %v, want an error that asks to keep one method before the commit", err)
@@ -383,13 +384,13 @@ func TestAnEventKeepsItsMessageUntilCommit(t *testing.T) {
 	s := runServer(t)
 	got := subscribe(t, s, "regions.>")
 	client := laraveltest.New(t, laravel.Options{
-		Packages: []laravel.Package{Install(publishInTests)},
+		Packages: []laravel.Package{Install()},
 		Drivers:  []db.Driver{sqlite.Driver},
 		Listeners: []laravel.Listener{laravel.ListenAtDispatch(func(_ context.Context, e *regionMoved) error {
 			e.Region = "bad.id"
 			return nil
 		})},
-	}, laraveltest.Env(map[string]string{"NATS_URL": s.ClientURL(), "DATABASE_URL": "sqlite::memory:"}))
+	}, laraveltest.Env(map[string]string{"APP_ENV": "local", "NATS_URL": s.ClientURL(), "DATABASE_URL": "sqlite::memory:"}))
 	dispatch := func(ctx context.Context) error { return event.Dispatch(ctx, &regionMoved{"eu"}) }
 	rollback := errors.New("rollback")
 	if err := db.Transaction(client.Context(), func(ctx context.Context) error {
@@ -420,7 +421,7 @@ func TestEventsStreamUsesTheServerDefaultsUnlessMaxAgeIsSet(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := runServer(t)
-			client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests, func(cfg *Config) {
+			client := newApp(t, sending(s), func(cfg *Config) {
 				cfg.EventsStream.Subjects = []string{"payments.>"}
 				if want.maxAge > 0 {
 					cfg.EventsStream.MaxAge = want.maxAge
@@ -451,7 +452,7 @@ func TestEventsStreamUsesTheServerDefaultsUnlessMaxAgeIsSet(t *testing.T) {
 
 func TestADurablePublishCreatesTheEventsStreamAgainAfterItIsDeleted(t *testing.T) {
 	s := runServer(t)
-	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests, eventSubjects("payments.>"))
+	client := newApp(t, sending(s), eventSubjects("payments.>"))
 	ctx := client.Context()
 	if err := PublishDurable(ctx, "payments.received", order{N: 1}); err != nil {
 		t.Fatal(err)
@@ -489,7 +490,7 @@ func TestADurablePublishCreatesTheEventsStreamAgainAfterItIsDeleted(t *testing.T
 func TestACorePublishDoesntNeedJetStream(t *testing.T) {
 	s := runServer(t, func(o *server.Options) { o.JetStream = false })
 	got := subscribe(t, s, "payments.received")
-	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests, eventSubjects("payments.>"))
+	client := newApp(t, sending(s), eventSubjects("payments.>"))
 
 	if err := Publish(client.Context(), "payments.received", order{N: 1}); err != nil {
 		t.Fatal(err)
@@ -508,7 +509,7 @@ func TestACorePublishDoesntNeedJetStream(t *testing.T) {
 // fails and stores nothing in it.
 func TestADurablePublishRefusesAStreamThatReplacedTheEventsStream(t *testing.T) {
 	s := runServer(t)
-	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests, eventSubjects("payments.>"))
+	client := newApp(t, sending(s), eventSubjects("payments.>"))
 	ctx := client.Context()
 	if err := PublishDurable(ctx, "payments.received", order{N: 1}); err != nil {
 		t.Fatal(err)
@@ -546,7 +547,7 @@ func TestTheEventsStreamTakesNewSubjects(t *testing.T) {
 	if _, err := js.CreateStream(t.Context(), jetstream.StreamConfig{Name: "LARAVEL_EVENTS", Subjects: []string{"orders.>", "users.>"}}); err != nil {
 		t.Fatal(err)
 	}
-	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests, eventSubjects("users.>", "orders.>", "billing.>"))
+	client := newApp(t, sending(s), eventSubjects("users.>", "orders.>", "billing.>"))
 	if err := PublishDurable(client.Context(), "billing.paid", order{N: 1}); err != nil {
 		t.Fatalf("a publish to a new subject of the events stream returned %v", err)
 	}
@@ -563,16 +564,16 @@ func TestTheEventsStreamTakesNewSubjects(t *testing.T) {
 // another application uses the same stream.
 func TestTheEventsStreamKeepsSubjectsThatTheAppDoesntDeclare(t *testing.T) {
 	s := runServer(t)
-	env := map[string]string{"NATS_URL": s.ClientURL()}
-	shop := newApp(t, env, publishInTests, eventSubjects("orders.>"))
-	billing := newApp(t, env, publishInTests, eventSubjects("invoices.>"))
+	env := sending(s)
+	shop := newApp(t, env, eventSubjects("orders.>"))
+	billing := newApp(t, env, eventSubjects("invoices.>"))
 	if err := PublishDurable(shop.Context(), "orders.new", order{N: 1}); err != nil {
 		t.Fatal(err)
 	}
 	if err := PublishDurable(billing.Context(), "invoices.new", order{N: 1}); err != nil {
 		t.Fatal(err)
 	}
-	narrow := newApp(t, env, publishInTests, eventSubjects("orders.new"))
+	narrow := newApp(t, env, eventSubjects("orders.new"))
 	if err := PublishDurable(narrow.Context(), "orders.new", order{N: 1}); err != nil {
 		t.Fatal(err)
 	}

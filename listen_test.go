@@ -304,12 +304,12 @@ func TestAReceivedEventIsNotPublishedAgain(t *testing.T) {
 				return event.Dispatch(ctx, regionMoved{"us"})
 			}
 			client := laraveltest.New(t, laravel.Options{
-				Packages: []laravel.Package{Install(publishInTests, eventSubjects("regions.>"))},
+				Packages: []laravel.Package{Install(eventSubjects("regions.>"))},
 				Listeners: []laravel.Listener{
 					laravel.Listen(func(ctx context.Context, e regionMoved) error { return forward(ctx, e.Region) }),
 					laravel.Listen(func(ctx context.Context, e *regionMoved) error { return forward(ctx, e.Region) }),
 				},
-			}, laraveltest.Env(map[string]string{"NATS_URL": s.ClientURL()}))
+			}, laraveltest.Env(map[string]string{"APP_ENV": "local", "NATS_URL": s.ClientURL()}))
 			listen(t, s, client, sub)
 			got := subscribe(t, s, "regions.*.moved")
 			send(t, s, "regions.eu.moved", `{"region":"eu"}`)
@@ -441,7 +441,7 @@ func TestListeningToAnUnknownServiceFails(t *testing.T) {
 
 func TestADurableSubscriptionGetsMessagesSentWhileItWasStopped(t *testing.T) {
 	s := runServer(t)
-	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests, eventSubjects("payments.>"))
+	client := newApp(t, sending(s), eventSubjects("payments.>"))
 	var got atomic.Int64
 	sub := Subscribe("payments.received", func(_ context.Context, o order) error { got.Add(int64(o.N)); return nil }).Durable("payments")
 	if err := listen(t, s, client, sub)(); err != nil {
@@ -502,7 +502,7 @@ func TestADurableSubscriptionRetriesFailuresButNotBadMessages(t *testing.T) {
 // permanent denial must keep its public code without a retry.
 func TestServiceMiddlewareWorksForRepliesAndDurableMessages(t *testing.T) {
 	s := runServer(t)
-	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests, eventSubjects("jobs.>"))
+	client := newApp(t, sending(s), eventSubjects("jobs.>"))
 	var tries [2]atomic.Int64
 	middleware := func(ctx context.Context, next func(context.Context) error) error {
 		ReplyHeaders(ctx).Set("X-Served-By", "billing")
@@ -1200,7 +1200,7 @@ func startAt(t time.Time) func(*jetstream.ConsumerConfig) {
 
 func TestADurableSubscriptionCanReplayStoredMessages(t *testing.T) {
 	s := runServer(t)
-	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests, eventSubjects("payments.>"))
+	client := newApp(t, sending(s), eventSubjects("payments.>"))
 	var existing, all, since atomic.Int64
 	record := func(got *atomic.Int64) func(context.Context, order) error {
 		return func(_ context.Context, o order) error { got.Add(int64(o.N)); return nil }
@@ -1533,7 +1533,7 @@ func TestADurableFanoutRefusesAWorkQueue(t *testing.T) {
 
 func TestANewDurableStartsWithStoredMessagesUnlessConfigured(t *testing.T) {
 	s := runServer(t)
-	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests, eventSubjects("payments.>"))
+	client := newApp(t, sending(s), eventSubjects("payments.>"))
 	if err := PublishDurable(client.Context(), "payments.received", order{N: 1}); err != nil {
 		t.Fatal(err)
 	}
