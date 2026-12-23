@@ -18,7 +18,6 @@ for mod in examples/*/go.mod; do
 		go mod edit -dropreplace "$module"
 		go get "$module@$version"
 		go mod tidy
-		go vet ./...
 	)
 done
 

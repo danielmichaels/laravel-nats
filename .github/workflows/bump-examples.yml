@@ -54,4 +54,4 @@ jobs:
           .github/commit-signed.sh "$BRANCH" "Use $TAG in the examples and the README"
           gh pr create --base "$BASE" --head "$BRANCH" \
             --title "Use $TAG in the examples and the README" \
-            --body "$TAG is released, so the examples now require it from the module proxy, without a \`replace\` directive, and the README installs it. Approve the workflows in the merge box. The Demos workflow then records the demos again and commits them to this branch. Approve the workflows of that commit too, and merge once its checks pass."
+            --body "$TAG is released, so the examples now require it from the module proxy, without a \`replace\` directive, and the README installs it. If the release changed the API, CI fails on the examples that need changes: push them to this branch. Approve the workflows in the merge box. The Demos workflow then records the demos again and commits them to this branch. Approve the workflows of that commit too, and merge once its checks pass."
