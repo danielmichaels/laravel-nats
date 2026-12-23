@@ -159,3 +159,7 @@ Review [permissions](docs/production.md#permissions) before granting access. Any
 - [Transactional outbox](docs/outbox.md) — retries, delivery and database requirements
 - [Testing](docs/testing.md) — a real NATS server inside your tests
 - [Production](docs/production.md) — clusters, authentication, permissions and listener deployment
+
+## License
+
+laravel-nats is open source under the [MIT license](LICENSE).

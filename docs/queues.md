@@ -17,6 +17,7 @@ Zero preserves the replica count of an existing stream or bucket. An explicit `c
 
 - If `Push` times out waiting for the server, the job may still be stored, so dispatching it again can queue it twice. The `database` driver has the same ambiguity when a commit's connection drops.
 - A job can lose an attempt without running if the lease bucket fails just after the job is fetched. With the default of one try, the worker then moves the job to `failed_jobs`, where `queue:retry` can run it again. A worker that stops during `Reserve` doesn't lose an attempt.
+- If someone deletes the queue stream or the lease bucket while the app runs, the jobs or reservations in it are gone. The next call in each process fails, and the call after it creates the stream or bucket again.
 - If storage fills when a delayed job comes due, the server keeps the job but doesn't try to queue it again until its stream changes leader or the server restarts.
 - If a job's `Delete` fails after the worker ran it, and no worker reserves the queue for the next 5 minutes, the job runs again.
 
@@ -34,7 +35,7 @@ One work-queue stream holds every queue. With the default prefix, the queue `piz
 |---|---|
 | `laravel.queues.jobs.pizza.orders` | Jobs ready for a worker |
 | `laravel.queues.delayed.pizza.orders.<id>` | One schedule per delayed job |
-| `$KV.LARAVEL_LEASES.pizza.orders.<sequence>` | The reservation for one job |
+| `$KV.LARAVEL_LEASES.pizza.orders.<sequence>-<time>` | The reservation for one job |
 
 Queue names keep their dots, as [cache keys](cache.md#how-it-maps-to-kv) do. The durable pull consumer name must be a single token without slashes, so `pizza.orders` becomes `pizza=2Eorders`. The driver hashes long names to fit the server's name limit.
 

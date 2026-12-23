@@ -166,6 +166,30 @@ func TestStoppingWaitsForARunningHandler(t *testing.T) {
 	}
 }
 
+func TestStoppingEndsEverySubscriptionWhileOneStillDrains(t *testing.T) {
+	s := runServer(t)
+	started, release := make(chan struct{}, 2), make(chan struct{})
+	stop := listen(t, s, newApp(t, map[string]string{"NATS_URL": s.ClientURL()}),
+		Subscribe("slow", func(context.Context, order) error { started <- struct{}{}; <-release; return nil }),
+		Subscribe("other", func(context.Context, order) error { return nil }))
+	send(t, s, "slow", `{"n":1}`, `{"n":2}`)
+	<-started
+
+	stopped := make(chan error, 1)
+	go func() { stopped <- stop() }()
+	defer func() {
+		close(release)
+		if err := <-stopped; err != nil {
+			t.Error(err)
+		}
+	}()
+	nc := connect(t, s)
+	waitFor(t, func() bool {
+		_, err := nc.Request("other", []byte(`{"n":1}`), 50*time.Millisecond)
+		return errors.Is(err, nats.ErrNoResponders)
+	})
+}
+
 func TestConcurrencyRunsHandlersAtOnce(t *testing.T) {
 	s := runServer(t)
 	var running atomic.Int64
@@ -189,7 +213,12 @@ func TestConcurrencyRunsHandlersAtOnce(t *testing.T) {
 func TestABadMessageOrAPanicDoesntStopTheListener(t *testing.T) {
 	s := runServer(t)
 	var handled atomic.Int64
-	listen(t, s, newApp(t, map[string]string{"NATS_URL": s.ClientURL()}),
+	var reports reportLog
+	client := laraveltest.New(t, laravel.Options{
+		Packages: []laravel.Package{Install()},
+		Errors:   web.Errors{Report: reports.add},
+	}, laraveltest.Env(map[string]string{"NATS_URL": s.ClientURL()}))
+	listen(t, s, client,
 		Subscribe("orders.created", func(_ context.Context, o order) error {
 			switch o.N {
 			case 1:
@@ -203,6 +232,20 @@ func TestABadMessageOrAPanicDoesntStopTheListener(t *testing.T) {
 
 	send(t, s, "orders.created", `not json`, `{"n":1}`, `{"n":2}`, `{"n":3}`)
 	waitFor(t, func() bool { return handled.Load() == 3 })
+
+	var panicked *web.PanicError
+	for _, err := range reports.all() {
+		if errors.As(err, &panicked) {
+			break
+		}
+	}
+	if panicked == nil {
+		t.Fatalf("got reports %v, want the panic", reports.all())
+	}
+	// Laravel reports the first frame, on lines 2 and 3, as the location.
+	if lines := strings.Split(string(panicked.Stack), "\n"); len(lines) < 3 || !strings.Contains(lines[2], "listen_test.go") {
+		t.Errorf("the panic's stack doesn't start in the handler:\n%s", panicked.Stack)
+	}
 }
 
 func TestAStrictSubscriptionRejectsUnknownFields(t *testing.T) {
@@ -1187,6 +1230,86 @@ func TestAConfiguredFanoutConsumerIsCreatedAgain(t *testing.T) {
 	if calls.Load() != 1 {
 		t.Errorf("Configure ran %d times, want once", calls.Load())
 	}
+}
+
+// A stream created again counts from 1, so a fanout consumer that kept its
+// old position would skip the first messages.
+func TestDurablesReadAStreamThatWasDeletedAndCreatedAgain(t *testing.T) {
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()})
+	js, err := jetstream.New(connect(t, s))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := jetstream.StreamConfig{Name: "PRICES", Subjects: []string{"prices.>"}}
+	if _, err := js.CreateStream(t.Context(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	var shared, fanout atomic.Int64
+	count := func(got *atomic.Int64) func(context.Context, order) error {
+		return func(_ context.Context, o order) error { got.Add(int64(o.N)); return nil }
+	}
+	listen(t, s, client,
+		Subscribe("prices.changed", count(&shared)).Durable("shared"),
+		Subscribe("prices.changed", count(&fanout)).Durable("fanout").Fanout())
+	send(t, s, "prices.changed", `{"n":1}`, `{"n":1}`, `{"n":1}`)
+	waitFor(t, func() bool { return shared.Load() == 3 && fanout.Load() == 3 })
+
+	if err := js.DeleteStream(t.Context(), "PRICES"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if _, err := js.CreateStream(t.Context(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	send(t, s, "prices.changed", `{"n":10}`, `{"n":20}`)
+	for deadline := time.Now().Add(15 * time.Second); shared.Load() != 33 || fanout.Load() != 33; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the handlers got messages that add up to %d and %d, want 33 for each", shared.Load(), fanout.Load())
+		}
+	}
+}
+
+// The client stops reading a consumer that the server deleted, even when
+// another process has created it again before the listener checks.
+func TestAListenerReadsAConsumerThatAnotherProcessCreatedAgain(t *testing.T) {
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, eventSubjects("prices.>"))
+	release := make(chan struct{})
+	free := sync.OnceFunc(func() { close(release) })
+	var last atomic.Bool
+	listen(t, s, client, Subscribe("prices.changed", func(_ context.Context, o order) error {
+		<-release
+		if o.N == 100 {
+			last.Store(true)
+		}
+		return nil
+	}).Concurrency(2).Durable("prices"))
+	t.Cleanup(free)
+	js, err := jetstream.New(connect(t, s))
+	if err != nil {
+		t.Fatal(err)
+	}
+	consumer, err := js.Consumer(t.Context(), "LARAVEL_EVENTS", "prices")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The third message waits for a free handler, so the listener learns of
+	// the deletion only after release.
+	send(t, s, "prices.changed", `{"n":1}`, `{"n":2}`, `{"n":3}`)
+	waitFor(t, func() bool {
+		info, err := consumer.Info(t.Context())
+		return err == nil && info.NumAckPending == 3 && info.NumWaiting == 1
+	})
+	if err := js.DeleteConsumer(t.Context(), "LARAVEL_EVENTS", "prices"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := js.CreateConsumer(t.Context(), "LARAVEL_EVENTS", consumer.CachedInfo().Config); err != nil {
+		t.Fatal(err)
+	}
+	free()
+	send(t, s, "prices.changed", `{"n":100}`)
+	waitFor(t, last.Load)
 }
 
 func startAt(t time.Time) func(*jetstream.ConsumerConfig) {

@@ -747,3 +747,36 @@ func TestTheStoreSetsUpADeletedBucketAgain(t *testing.T) {
 		t.Errorf("Get returned %q, want 2", got)
 	}
 }
+
+func TestExpiredKeysStayGoneWhenTheServerLeavesMarkers(t *testing.T) {
+	url := runServer(t).ClientURL()
+	values, locks := storeStream("TEST_CACHE", 1), storeStream("LOCKS_TEST_CACHE", 1)
+	values.SubjectDeleteMarkerTTL, locks.SubjectDeleteMarkerTTL = time.Minute, time.Minute
+	s := cacheStoreWith(t, url, values, locks)
+	ctx := t.Context()
+	if err := s.Put(ctx, "k", []byte("1"), time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.AcquireLock(ctx, "report", "first", time.Second); !ok || err != nil {
+		t.Fatalf("AcquireLock returned %v, %v", ok, err)
+	}
+	for _, key := range []struct {
+		bucket  *bucket
+		subject string
+	}{{s.values, s.value("k")}, {s.locks, s.lock("report")}} {
+		waitFor(t, func() bool {
+			msg, err := key.bucket.stream.GetLastMsgForSubject(ctx, key.subject)
+			return err == nil && msg.Header.Get(jetstream.MarkerReasonHeader) != ""
+		})
+	}
+
+	if value, err := s.Get(ctx, "k"); value != nil || err != nil {
+		t.Errorf("Get returned %q, %v for an expired key, want nil", value, err)
+	}
+	if ok, err := s.CompareAndSwap(ctx, "k", nil, []byte("2"), time.Minute); !ok || err != nil {
+		t.Errorf("adding an expired key returned %v, %v, want true", ok, err)
+	}
+	if ok, err := s.AcquireLock(ctx, "report", "second", time.Minute); !ok || err != nil {
+		t.Errorf("AcquireLock on an expired lock returned %v, %v, want true", ok, err)
+	}
+}

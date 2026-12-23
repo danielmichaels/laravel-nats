@@ -106,15 +106,22 @@ func (b *bucket) ready(ctx context.Context) (jetstream.JetStream, jetstream.Stre
 // gone returns err, and sets the bucket up again on the next call when err
 // says the bucket no longer exists, such as after someone deleted it.
 func (b *bucket) gone(err error) error {
-	apiErr, ok := errors.AsType[*jetstream.APIError](err)
-	if errors.Is(err, jetstream.ErrStreamNotFound) || errors.Is(err, jetstream.ErrNoStreamResponse) ||
-		(ok && apiErr.ErrorCode == jetstream.ErrorCode(server.JSStreamNotMatchErr)) {
+	if streamGone(err) {
 		b.mu.Lock()
 		b.js, b.stream = nil, nil
 		b.mu.Unlock()
 	}
 
 	return err
+}
+
+// streamGone reports whether err says that a stream no longer exists, or
+// that another stream took its subjects.
+func streamGone(err error) bool {
+	apiErr, ok := errors.AsType[*jetstream.APIError](err)
+
+	return errors.Is(err, jetstream.ErrStreamNotFound) || errors.Is(err, jetstream.ErrNoStreamResponse) ||
+		ok && apiErr.ErrorCode == jetstream.ErrorCode(server.JSStreamNotMatchErr)
 }
 
 // key returns the subject of the key made of tokens.
@@ -143,7 +150,10 @@ func (b *bucket) read(ctx context.Context, subject string) (entry, error) {
 	if err != nil {
 		return entry{}, b.gone(err)
 	}
-	e := entry{value: msg.Data, seq: msg.Sequence, live: msg.Header.Get(operationHeader) == ""}
+	// The server leaves a marker for an expired key when the application's
+	// callback sets SubjectDeleteMarkerTTL.
+	removed := msg.Header.Get(operationHeader) != "" || msg.Header.Get(jetstream.MarkerReasonHeader) != ""
+	e := entry{value: msg.Data, seq: msg.Sequence, live: !removed}
 	if expires := msg.Header.Get(expiresHeader); expires != "" {
 		ms, err := strconv.ParseInt(expires, 10, 64)
 		e.expires = time.UnixMilli(ms)

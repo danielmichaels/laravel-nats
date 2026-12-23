@@ -62,6 +62,8 @@ Without `NATS_URL`, each host runs its own embedded server. Check the queue conn
 INFO the nats queue connection is ready server=nats://nats-1:4222 stream=LARAVEL_QUEUES replicas=3
 ```
 
+After a lost connection, each process logs a warning and reconnects without limit. It also keeps trying when the server rejects its credentials, so a process recovers after you rotate them on the server. A process that reads a rotated credentials file (`NATS_CREDS`) uses the new contents on its next attempt. For any other changed credential, restart the process. To limit the attempts, add `nats.MaxReconnects` to `Config.NATSOptions`. When the connection then closes, `nats:listen` returns an error so that a supervisor can restart it.
+
 On a hosted account that requires `max_bytes`, such as some Synadia Cloud accounts, set a limit for each resource you use with the [callbacks](configuration.md#configure-the-streams). Without one, the first use fails with error 10113. Review [queue durability](queues.md#durability), [cache limits](cache.md#limits-of-the-cache), [session limits](sessions.md#limits-of-sessions), [feature flag limits](feature-flags.md#limits-of-feature-flags) and [event retention](messaging.md#streams-and-retention) before setting storage limits.
 
 ## Authentication
