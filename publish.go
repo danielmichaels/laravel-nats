@@ -313,9 +313,6 @@ func (c *conn) checkManagedStream(msg *nats.Msg) error {
 // send publishes msg, and waits for the stream's acknowledgement of a
 // durable publish.
 func (c *conn) send(ctx context.Context, msg *nats.Msg, durable bool) error {
-	if err := checkSubject(msg.Subject); err != nil {
-		return err
-	}
 	if err := c.checkManagedStream(msg); err != nil {
 		return err
 	}
