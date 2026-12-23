@@ -698,13 +698,13 @@ func TestARawSubscriptionGetsTheBodyAsItArrived(t *testing.T) {
 	const body = "\x00not json\xff"
 	var live, durable atomic.Int64
 	listen(t, s, client,
-		SubscribeRaw("sensors.{id}", func(ctx context.Context, data []byte) error {
+		Subscribe("sensors.{id}", func(ctx context.Context, data Raw) error {
 			if string(data) == body && Param(ctx, "id") == "7" {
 				live.Add(1)
 			}
 			return nil
 		}).Queue("readings"),
-		SubscribeRaw("sensors.*", func(_ context.Context, data []byte) error {
+		Subscribe("sensors.*", func(_ context.Context, data Raw) error {
 			if string(data) != body {
 				return Reject(errors.New("wrong body"))
 			}
@@ -725,7 +725,7 @@ func TestOnlyMatchingDeliveriesHaveSubjectParameters(t *testing.T) {
 		Account int `nats:"account"`
 	}]("orders.{account}")
 	var handled atomic.Int64
-	listen(t, s, client, SubscribeRaw(pattern.String(), func(ctx context.Context, data []byte) error {
+	listen(t, s, client, Subscribe(pattern.String(), func(ctx context.Context, data Raw) error {
 		m, _ := MessageFrom(ctx)
 		p, err := pattern.Params(ctx)
 		account := Param(ctx, "account")

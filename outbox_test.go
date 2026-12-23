@@ -641,3 +641,31 @@ func TestAStreamThatDoesntAnswerDoesntEndTheRelayRun(t *testing.T) {
 		t.Errorf("the outbox has %d rows (%v), want the row for the stream that doesn't answer", n, err)
 	}
 }
+
+// Postgres and MySQL text columns refuse bytes that aren't valid UTF-8.
+func TestTheOutboxKeepsTheBytesOfARawBody(t *testing.T) {
+	t.Run("sqlite", func(t *testing.T) { testRawBodies(t, "sqlite::memory:") })
+	eachServer(t, testRawBodies)
+}
+
+func testRawBodies(t *testing.T, databaseURL string) {
+	s := runServer(t)
+	client := outboxApp(t, s.ClientURL(), databaseURL, laraveltest.RefreshDatabase)
+	got := subscribe(t, s, "sensors.7")
+	for _, body := range []string{"\x00\xff\xfe", "zero\x00byte", "aGVsbG8=", ""} {
+		err := db.Transaction(client.Context(), func(ctx context.Context) error {
+			return Publish(ctx, "sensors.7", Raw(body))
+		})
+		if err != nil {
+			t.Fatalf("publish %q: %v", body, err)
+		}
+		select {
+		case msg := <-got:
+			if string(msg.Data) != body {
+				t.Errorf("got %q, want %q", msg.Data, body)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("didn't get %q", body)
+		}
+	}
+}

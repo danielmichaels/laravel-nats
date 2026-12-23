@@ -12,6 +12,8 @@ go run . migrate
 
 If you already use the outbox, run the migration with the new package before starting updated publishers or relays. It adds a nullable `headers` column. Existing rows still work. Upgrade all relay processes before sending headers because older relays ignore them.
 
+The release after v0.9.0 adds a `base64` column, for [`Raw`](messaging.md#send-and-receive-messages-that-arent-json) bodies that a text column can't hold. Run the migration before starting updated processes, and upgrade all relay processes before publishing such bodies in a transaction. An older relay sends their base64 text.
+
 Try the [SQLite example](../examples/outbox) to place an order while NATS is down and watch the message arrive when NATS comes back.
 
 ## What happens on commit

@@ -2,7 +2,6 @@ package laravelnats
 
 import (
 	"context"
-	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"iter"
@@ -99,7 +98,8 @@ type Response[T any] struct {
 }
 
 // Request sends the JSON encoding of req to subject and returns the
-// decoded reply and its headers. It waits until ctx ends, or 5
+// decoded reply and its headers. Use [Raw] for a request or reply that isn't
+// JSON. It waits until ctx ends, or 5
 // seconds when ctx has no deadline. When nothing listens on subject, it
 // fails at once with an error that wraps nats.ErrNoResponders. When the
 // service answers with an error, Request returns a [*ServiceError]. When
@@ -324,7 +324,7 @@ func (o *requestOptions) prepare(ctx context.Context, subject string, req any, o
 	if err := checkSubject(subject); err != nil {
 		return nil, nil, err
 	}
-	data, err := json.Marshal(req)
+	data, err := encodeBody(req)
 	if err != nil {
 		return nil, nil, fmt.Errorf("laravelnats: encode the request to %s: %w", subject, err)
 	}
@@ -346,8 +346,9 @@ func decodeReply[T any](subject string, reply *nats.Msg) (Response[T], error) {
 	if hasServiceError(reply.Header) {
 		return resp, &ServiceError{Subject: subject, Code: reply.Header.Get(micro.ErrorCodeHeader), Description: reply.Header.Get(micro.ErrorHeader), Header: reply.Header}
 	}
-	if err := json.Unmarshal(reply.Data, &resp.Value); err != nil {
-		return resp, fmt.Errorf("laravelnats: decode the reply from %s into %T: %w", subject, resp.Value, err)
+	var err error
+	if resp.Value, err = decodeBody[T](reply.Data, false); err != nil {
+		return resp, fmt.Errorf("laravelnats: read the reply from %s: %w", subject, err)
 	}
 
 	return resp, nil
@@ -383,9 +384,9 @@ func ReplyMany[Req, Resp any](subject string, handle func(context.Context, Req) 
 func reply[Req, Resp any](subject string, handle func(context.Context, Req) iter.Seq2[Resp, error]) subscription {
 	s := subscriptionFor(subject)
 	s.reply = func(ctx context.Context, msg *nats.Msg, strict bool, send func([]byte) error) error {
-		var req Req
-		if err := json.Unmarshal(msg.Data, &req, json.RejectUnknownMembers(strict)); err != nil {
-			return &ReplyError{Code: "400", Description: "invalid request", reason: fmt.Errorf("decode it into %T: %w", req, err)}
+		req, err := decodeBody[Req](msg.Data, strict)
+		if err != nil {
+			return &ReplyError{Code: "400", Description: "invalid request", reason: err}
 		}
 		var failure error
 		for value, err := range handle(ctx, req) {
@@ -393,7 +394,7 @@ func reply[Req, Resp any](subject string, handle func(context.Context, Req) iter
 				failure = err
 				break
 			}
-			data, err := json.Marshal(value)
+			data, err := encodeBody(value)
 			if err != nil {
 				return internalReplyError(fmt.Errorf("encode the reply: %w", err))
 			}

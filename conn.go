@@ -143,6 +143,24 @@ func (c *conn) Close() error {
 // and connects first if needed. The queue driver uses the same connection.
 // The application closes it when it closes, so don't close it yourself.
 // Connection panics if the application doesn't install the package.
+// Use [JetStream] for the JetStream API, because jetstream.New on this
+// connection ignores Config.JetStreamDomain and Config.JetStreamAPIPrefix.
 func Connection(ctx context.Context) (*nats.Conn, error) {
 	return laravel.ServicesOf[*conn](ctx).get()
+}
+
+// JetStream returns the native JetStream API on the connection of the
+// application carried by ctx, with Config.JetStreamDomain or
+// Config.JetStreamAPIPrefix applied. Use it for streams, key-value and object
+// stores, or asynchronous publishes. As with [Connection], its publishes skip
+// the outbox and also run in the application's tests. JetStream panics if the
+// application doesn't install the package.
+func JetStream(ctx context.Context) (jetstream.JetStream, error) {
+	c := laravel.ServicesOf[*conn](ctx)
+	nc, err := c.get()
+	if err != nil {
+		return nil, err
+	}
+
+	return c.jetStream(nc)
 }

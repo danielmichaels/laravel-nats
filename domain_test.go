@@ -64,6 +64,11 @@ func TestEveryFeatureUsesTheJetStreamDomain(t *testing.T) {
 				t.Errorf("the last sequence is %d, %v", seq, err)
 			}
 
+			js, err := JetStream(ctx)
+			check("jetstream", err)
+			_, err = js.Stream(ctx, "LARAVEL_EVENTS")
+			check("read the events stream", err)
+
 			c := laravel.ServicesOf[*conn](ctx)
 			store := newCacheStore(c, "LARAVEL_CACHE", "LARAVEL_LOCKS", "", storeStream("LARAVEL_CACHE", 0), storeStream("LARAVEL_LOCKS", 0))
 			check("cache put", store.Put(ctx, name, []byte("1"), time.Minute))

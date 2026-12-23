@@ -118,6 +118,27 @@ laravelnats.Install(func(cfg *laravelnats.Config) { cfg.Embedded = ns })
 
 To use NATS directly, call `laravelnats.Connection(ctx)`. It returns the connection that the queue and the stores use, and connects first if needed, so it works with the embedded server and the settings above. The application closes it when it stops.
 
+For the native JetStream API, call `laravelnats.JetStream(ctx)`. It applies `NATS_JETSTREAM_DOMAIN` or `NATS_JETSTREAM_API_PREFIX`, which `jetstream.New` on the connection does not. Use it for streams, key-value and object stores, or to publish many messages at once:
+
+```go
+js, err := laravelnats.JetStream(ctx)
+if err != nil {
+	return err
+}
+for _, reading := range readings {
+	if _, err := js.PublishAsync("readings.imported", reading); err != nil {
+		return err
+	}
+}
+select {
+case <-js.PublishAsyncComplete():
+case <-ctx.Done():
+	return ctx.Err()
+}
+```
+
+Check each returned future if you need to know which messages the stream refused. Native calls skip the outbox, and they also run in the application's tests.
+
 You can also build a driver yourself with `laravelnats.New(nc, laravelnats.Options{...})` and add it to `laravel.Options.QueueConnections`.
 
 [Back to laravel-nats](../README.md)

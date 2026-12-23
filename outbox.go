@@ -2,10 +2,13 @@ package laravelnats
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nuid"
@@ -65,6 +68,15 @@ var outboxHeadersMigration = db.Migration{
 	},
 }
 
+var outboxBase64Migration = db.Migration{
+	Name: "2026_12_23_000000_add_base64_to_nats_outbox_table",
+	Run: func(ctx context.Context) error {
+		return schema.Alter(ctx, outboxTable, func(table *schema.Blueprint) {
+			table.Boolean("base64").Default(false)
+		})
+	},
+}
+
 // outboxRow is a message that waits in the outbox.
 type outboxRow struct {
 	ID            int64   `db:"id"`
@@ -72,6 +84,7 @@ type outboxRow struct {
 	MsgID         string  `db:"msg_id"`
 	Headers       *string `db:"headers"`
 	Data          string  `db:"data"`
+	Base64        bool    `db:"base64"`
 	Durable       bool    `db:"durable"`
 	Attempts      int     `db:"attempts"`
 	reservedUntil time.Time
@@ -100,12 +113,20 @@ func (c *conn) store(ctx context.Context, msg *nats.Msg, durable bool) error {
 		}
 		headers = new(string(encoded))
 	}
+	// A text column can't hold every body of a [Raw]: Postgres and MySQL
+	// refuse invalid UTF-8, and Postgres refuses a zero byte too.
+	data := string(msg.Data)
+	binary := !utf8.ValidString(data) || strings.ContainsRune(data, 0)
+	if binary {
+		data = base64.StdEncoding.EncodeToString(msg.Data)
+	}
 	now := date.Now(ctx)
 	err := db.Table(outboxTable).Insert(ctx, db.Values{
 		"subject":      subject,
 		"msg_id":       id,
 		"headers":      headers,
-		"data":         string(msg.Data),
+		"data":         data,
+		"base64":       binary,
 		"durable":      durable,
 		"available_at": now.Truncate(time.Second),
 		"created_at":   now,
@@ -143,7 +164,7 @@ func reserveOutboxRow(ctx context.Context, due time.Time) (*outboxRow, error) {
 	var row *outboxRow
 	err := db.Transaction(ctx, func(ctx context.Context) error {
 		rows, err := db.Table(outboxTable).
-			Select("id", "subject", "msg_id", "headers", "data", "durable", "attempts").
+			Select("id", "subject", "msg_id", "headers", "data", "base64", "durable", "attempts").
 			Where("available_at", "<=", due).OrderBy("id").Limit(1).
 			SkipLocked().Get[outboxRow](ctx)
 		if err != nil || len(rows) == 0 {
@@ -167,6 +188,14 @@ func (row outboxRow) reservation() *db.Query {
 func (c *conn) flush(ctx context.Context, row outboxRow) error {
 	msg := nats.NewMsg(row.Subject)
 	msg.Data = []byte(row.Data)
+	if row.Base64 {
+		data, err := base64.StdEncoding.DecodeString(row.Data)
+		if err != nil {
+			laravel.Report(ctx, fmt.Errorf("laravelnats: drop the outbox message %d to %s, whose data doesn't decode: %w", row.ID, row.Subject, err))
+			return nil
+		}
+		msg.Data = data
+	}
 	if row.Headers != nil {
 		if err := json.Unmarshal([]byte(*row.Headers), &msg.Header); err != nil {
 			laravel.Report(ctx, fmt.Errorf("laravelnats: drop the outbox message %d to %s, whose headers don't decode: %w", row.ID, row.Subject, err))
