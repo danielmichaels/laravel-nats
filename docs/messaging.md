@@ -361,7 +361,7 @@ When a middleware fails or panics after the handler succeeds, the listener repor
 
 | Subscription | What the caller or stream gets |
 | --- | --- |
-| `Reply` | One error reply instead of the value. The listener holds the value until the middleware returns. The reply drops headers that the handler set, and keeps the headers that a middleware set. |
+| `Reply` | One error reply instead of the value. The listener holds the value until the middleware returns. The reply keeps only the headers that a middleware set before `next`. |
 | `ReplyMany` | The values already sent, then one error and the end marker. Values are sent at once, not held. |
 | Core `Subscribe` or `Event` | Nothing more. The message isn't delivered again. |
 | Durable `Subscribe` or `Event` | The message is acknowledged and isn't tried again. A failure before the handler succeeds keeps the usual retry rules. |

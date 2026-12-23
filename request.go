@@ -6,7 +6,8 @@ import (
 	"fmt"
 	"iter"
 	"log/slog"
-	"slices"
+	"maps"
+	"net/http"
 	"strings"
 	"time"
 	"unicode"
@@ -434,16 +435,12 @@ func respond(ctx context.Context, s subscription, msg *nats.Msg) error {
 	report := func(err error) {
 		laravel.Report(logContext(ctx), fmt.Errorf("laravelnats: answer a request on %s: %w", msg.Subject, err))
 	}
-	// before and staged hold the headers when the handler starts and when
-	// it returns a Reply value.
+	// before holds the headers when the handler of a Reply starts.
 	var pending []byte
-	var before, staged nats.Header
+	var before http.Header
 	send := func(data []byte) error {
 		if !s.streaming {
 			pending = data
-			if len(s.middleware) > 0 {
-				staged = cloneHeader(out.Header)
-			}
 			return nil
 		}
 		if msg.Reply == "" {
@@ -453,7 +450,7 @@ func respond(ctx context.Context, s subscription, msg *nats.Msg) error {
 	}
 	err := run(handlerCtx, s.middleware, func(ctx context.Context) error {
 		if !s.streaming && len(s.middleware) > 0 {
-			before = cloneHeader(out.Header)
+			before = http.Header(out.Header).Clone()
 		}
 		return s.reply(ctx, msg, s.strict, send)
 	}, report)
@@ -470,8 +467,10 @@ func respond(ctx context.Context, s subscription, msg *nats.Msg) error {
 	}
 	if err != nil {
 		if pending != nil {
-			// A middleware failed after the handler succeeded.
-			withoutStaged(out.Header, before, staged)
+			// A middleware failed after the handler succeeded, so drop the
+			// handler's headers.
+			clear(out.Header)
+			maps.Copy(out.Header, before)
 		}
 		public, ok := err.(*ReplyError)
 		if !ok {
@@ -504,34 +503,4 @@ func respond(ctx context.Context, s subscription, msg *nats.Msg) error {
 		}
 	}
 	return err
-}
-
-func cloneHeader(h nats.Header) nats.Header {
-	c := make(nats.Header, len(h))
-	for key, values := range h {
-		c[key] = slices.Clone(values)
-	}
-	return c
-}
-
-// withoutStaged undoes in h each change that the handler made from before
-// to staged, unless a middleware changed that header again later.
-func withoutStaged(h, before, staged nats.Header) {
-	for key, values := range before {
-		if _, ok := staged[key]; !ok {
-			if _, ok := h[key]; !ok {
-				h[key] = values
-			}
-		}
-	}
-	for key, values := range staged {
-		if slices.Equal(values, before[key]) || !slices.Equal(h[key], values) {
-			continue
-		}
-		if old, ok := before[key]; ok {
-			h[key] = old
-		} else {
-			delete(h, key)
-		}
-	}
 }
