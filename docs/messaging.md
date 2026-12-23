@@ -169,7 +169,7 @@ func ForgetPrice(ctx context.Context, e PriceUpdated) error {
 }
 ```
 
-An event that `Event` dispatches must not publish back to the subject it came from, or it would receive itself forever. The app refuses to start when the event type publishes to a matching subject, and a message whose event would publish to one is reported instead of dispatched.
+An event that `Event` dispatches must not publish to a subject the subscription receives, or it would receive itself forever. The listener checks the event's zero value at startup and each decoded event before dispatch. For JetStream it checks the consumer's filters, including any you set in `Configure`. For a consumer without filters it uses the stream's subjects when available. It also checks the incoming subject on every delivery.
 
 The `nats:listen` command runs the subscriptions. `laravel dev` doesn't start it, so run it in another terminal, next to the web server and the queue worker, and restart it after you change its code:
 
@@ -204,7 +204,7 @@ It takes the same settings as `Subscribe`, including `Queue`, `Durable` and `Bin
 
 ### Name subject tokens
 
-`Subscribe`, `SubscribeRaw`, `Event`, `Reply` and `ReplyMany` accept a name in braces for a single token. For example, `billing.{account}.invoice` registers `billing.*.invoice` with NATS. The broker, durable consumer, duplicate check and event loop check all use that native filter. Keep native `*` and `>` when you don't need a name. Use a unique name starting with a letter or underscore, followed by letters, digits or underscores (ASCII).
+`Subscribe`, `SubscribeRaw`, `Event`, `Reply` and `ReplyMany` accept a name in braces for a single token. For example, `billing.{account}.invoice` registers `billing.*.invoice` with NATS. A durable consumer uses that filter unless you override it in `Configure`. Keep native `*` and `>` when you don't need a name. Use a unique name starting with a letter or underscore, followed by letters, digits or underscores (ASCII).
 
 **Before upgrading to v0.8**, check subscriptions for literal braces. A literal `orders.{id}` now receives every subject matching `orders.*`. Other uses of braces, such as `orders.prefix{id}`, fail registration. Rename literal tokens in producers and consumers before upgrading. Update permissions, stream filters and stored-message handling to match. There is no escape syntax.
 
@@ -445,7 +445,7 @@ laravelnats.Subscribe("orders.*", RecordOrder).
 	})
 ```
 
-The filters are native subjects, so use `*` and not a `{name}`. They can't overlap. The subject you pass to `Subscribe` still finds the stream and names the [subject tokens](#name-subject-tokens).
+The filters are native subjects, so use `*` and not a `{name}`. They can't overlap. The subject you pass to `Subscribe` still finds the stream and names the [subject tokens](#name-subject-tokens). If a filter delivers `users.42` to `orders.{account}`, the handler still runs and `MessageFrom` gives the actual subject. `Param(ctx, "account")` returns `""` and the typed pattern's `Params` returns an error.
 
 **Filters follow JetStream, and you control them.** When you deploy a different subject or filter list under the same durable name, `nats:listen` updates the consumer:
 

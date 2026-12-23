@@ -78,7 +78,7 @@ func subscriptionFor(subject string) subscription {
 type patternKey struct{}
 
 func (s subscription) withMessage(ctx context.Context, m Message) context.Context {
-	if s.pattern != nil {
+	if s.pattern != nil && server.SubjectMatchesFilter(m.Subject, s.pattern.filter) {
 		ctx = context.WithValue(ctx, patternKey{}, s.pattern)
 	}
 	return context.WithValue(ctx, messageKey{}, m)
