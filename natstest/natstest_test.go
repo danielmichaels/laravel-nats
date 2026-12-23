@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"runtime"
 	"slices"
 	"strings"
@@ -116,6 +117,18 @@ func TestAnOrderGoesThroughARealServer(t *testing.T) {
 	client.AssertDatabaseHas("shipments", db.Values{"order_id": 42})
 	nats.AssertPublished("labels.print", func(b laravelnats.Raw) bool { return string(b) == "LABEL 42\xff" })
 	nats.AssertNotPublished[any]("orders.refunded")
+}
+
+func TestServeIgnoresTheApplicationsEnvironment(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.WriteFile(".env", []byte("DATABASE_URL=sqlite::memory:\nCACHE_STORE=database\nNATS_TOKEN=secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	client := shop(t)
+	nats := New(t, client)
+	nats.Serve(quoted(1250, nil))
+
+	client.Post("/orders/42/pay", nil).AssertOK()
 }
 
 func TestAFailedHandlerIsRetriedByTheServer(t *testing.T) {
