@@ -61,14 +61,19 @@ func main() {
 	laravel.Run(laravel.Options{
 		Packages: []laravel.Package{laravelnats.Install(func(cfg *laravelnats.Config) {
 			cfg.EventsSubjects = []string{"prices.>"}
+			cfg.EventsMaxAge = 7 * 24 * time.Hour
 			cfg.Subscriptions = []laravelnats.Subscription{
 				// Each process keeps its own cache, and warms it with the
 				// prices of the minute before it started.
-				laravelnats.Subscribe("prices.changed", cachePrice).Durable("prices").Fanout().ReplayFrom(started.Add(-time.Minute)),
+				laravelnats.Subscribe("prices.changed", cachePrice).Durable("prices").Fanout().
+					Configure(func(c *jetstream.ConsumerConfig) {
+						from := started.Add(-time.Minute)
+						c.DeliverPolicy, c.OptStartTime = jetstream.DeliverByStartTimePolicy, &from
+					}),
 				// The history replays every stored price once, the first
 				// time any process runs, and then goes on with new ones.
-				laravelnats.Subscribe("prices.changed", recordPrice).Durable("price-history").ReplayAll(),
-				laravelnats.Subscribe("catalog.snapshot", loadCatalog).Fanout(),
+				laravelnats.Subscribe("prices.changed", recordPrice).Durable("price-history"),
+				laravelnats.Subscribe("catalog.snapshot", loadCatalog),
 			}
 		})},
 		Configure: func(cfg *config.Config, env *config.Env) {
