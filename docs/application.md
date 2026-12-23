@@ -62,7 +62,11 @@ Use `billing.<account>.invoice` as the subject and `{"id":42}` as the request. *
 The middle token of `billing.<account>.invoice` identifies the tenant's NATS account. In this example it equals the customer ID, so `7` maps to customer 7. `.Strict()` rejects an extra `account_id` in the body. A header such as `Actor: admin` grants nothing.
 
 ```go
-const invoiceSubject = "billing.{account}.invoice"
+type InvoiceParams struct {
+	Account string `nats:"account"`
+}
+
+var invoiceSubject = laravelnats.MustPattern[InvoiceParams]("billing.{account}.invoice")
 
 func ReplyInvoice(ctx context.Context, q InvoiceQuery) (Invoice, error) {
 	token := laravelnats.Param(ctx, "account")
@@ -104,7 +108,7 @@ Register the handler in the `laravelnats.Install` callback in `bootstrap/app.go`
 cfg.Services = []laravelnats.Service{{
 	Name: "billing",
 	Subscriptions: []laravelnats.Subscription{
-		laravelnats.Reply(invoiceSubject, ReplyInvoice).Strict(),
+		laravelnats.Reply(invoiceSubject.String(), ReplyInvoice).Strict(),
 	},
 }}
 ```
@@ -123,7 +127,7 @@ func RequestInvoice(ctx context.Context, account int64, q InvoiceQuery) (Invoice
 	if err != nil {
 		return Invoice{}, err
 	}
-	subject, err := laravelnats.Subject(invoiceSubject, "account", token)
+	subject, err := invoiceSubject.Build(InvoiceParams{Account: token})
 	if err != nil {
 		return Invoice{}, err
 	}
@@ -496,7 +500,7 @@ cfg.ConfigureEvents = func(s *jetstream.StreamConfig) {
 cfg.Services = []laravelnats.Service{{
 	Name: "billing",
 	Subscriptions: []laravelnats.Subscription{
-		laravelnats.Reply(invoiceSubject, ReplyInvoice).Strict(),
+		laravelnats.Reply(invoiceSubject.String(), ReplyInvoice).Strict(),
 		laravelnats.Reply(creditSubject.String(), ReplyCredit).Strict().Concurrency(4),
 	},
 }}

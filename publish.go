@@ -36,7 +36,8 @@ import (
 //	SKU string `json:"sku" nats:"sku"`
 //
 // It fails when no field has the tag, or when the value isn't one valid
-// subject token, such as "" or "7.eu".
+// subject token, such as "" or "7.eu". To find a missing tag when the
+// application starts, return the String of a [Pattern] of the event's type.
 //
 // A core publish doesn't wait for anyone, so subscribers that aren't
 // connected miss the message. For a message that must be stored, use
@@ -470,7 +471,7 @@ func (c *conn) publishDurable(ctx context.Context, nc *nats.Conn, msg *nats.Msg)
 // receive an unexpanded {name} as if it were a value.
 func checkSubject(subject string) error {
 	if strings.ContainsAny(subject, "{}") {
-		return fmt.Errorf("laravelnats: %q has braces: build a concrete subject with Subject or Pattern.Build: %w", subject, nats.ErrBadSubject)
+		return fmt.Errorf("laravelnats: %q has braces: build a concrete subject with Pattern.Build: %w", subject, nats.ErrBadSubject)
 	}
 	if !server.IsValidPublishSubject(subject) {
 		return fmt.Errorf("laravelnats: publish to %q: %w", subject, nats.ErrBadSubject)

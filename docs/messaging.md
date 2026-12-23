@@ -60,27 +60,34 @@ The dispatch waits for the stream that stores the subject to acknowledge the mes
 
 ### Put event fields in the subject
 
-Name a token in the subject, and tag the field that fills it:
+Name a token in the subject, and add a `nats` tag to the field that fills it. Other fields need no `nats` tag:
 
 ```go
 type Shipped struct {
-	ID string `json:"id" nats:"id"`
+	ID    string `json:"id" nats:"id"`
+	Grams int    `json:"grams"`
 }
 
-func (Shipped) PublishOn() string { return "orders.{id}.shipped" }
+var shipped = laravelnats.MustPattern[Shipped]("orders.{id}.shipped")
 
-err := event.Dispatch(ctx, Shipped{ID: "7"}) // publishes to orders.7.shipped
+func (Shipped) PublishOn() string { return shipped.String() }
+
+err := event.Dispatch(ctx, Shipped{ID: "7", Grams: 300}) // publishes to orders.7.shipped
 ```
+
+**`MustPattern` checks the tags when the app starts**, and panics when `Shipped` has no field for a token. You can also return the string `"orders.{id}.shipped"` from `PublishOn`, but then a missing tag fails only when you dispatch the event. The values are always checked when you publish.
 
 The field must be an exported string or integer, and an embedded struct can hold it. A field with `json:"-"` fills the subject and stays out of the body. The publish fails with an error that wraps `nats.ErrBadSubject` when no field has the tag, or when the value isn't one valid token, such as `""`, `7.eu` or `7 8`. Joining strings instead would send the ID `7.eu` to `orders.7.eu.shipped`. In a database transaction, the dispatch checks the subject before the commit, so the transaction can roll back. Return `""` from `PublishOn` only to skip the publish on purpose.
 
 `PublishDurableOn`, `Publish` and `PublishDurable` fill tokens in the same way:
 
 ```go
-err := laravelnats.Publish(ctx, "orders.{id}.weighed", Weighed{ID: "7", Grams: 300})
+var weighed = laravelnats.MustPattern[Weighed]("orders.{id}.weighed")
+
+err := laravelnats.Publish(ctx, weighed.String(), Weighed{ID: "7", Grams: 300})
 ```
 
-When the value isn't in the message, build the subject with [`Subject` or `Pattern`](#name-subject-tokens). `Request` and `RequestMany` don't fill tokens.
+When the value isn't in the message, [build the subject](#name-subject-tokens) from a struct that holds it. `Request` and `RequestMany` don't fill tokens.
 
 ### Handle failures and publish without an event
 
@@ -246,18 +253,7 @@ reply, err := laravelnats.Request[laravelnats.Raw](ctx, "device.7.command", lara
 
 Read `laravelnats.Param(ctx, "account")` in middleware or the handler. It returns the raw token, or `""` if the parameter is absent. `MessageFrom(ctx)` still gives the concrete subject. Parameters identify parts of a subject. They do not authenticate a caller.
 
-Publishing [fills named tokens from the message](#put-event-fields-in-the-subject). Use `Subject` to build the concrete string for `Request`, or to publish with values that aren't in the message. Supply name/value pairs:
-
-```go
-subject, err := laravelnats.Subject("billing.{account}.invoice", "account", "7")
-if err != nil {
-	return err
-}
-```
-
-Supply one string or integer per name. Builders reject empty tokens, dots, wildcards, braces, whitespace and control characters. They cannot build a pattern containing anonymous wildcards. `Request` and `RequestMany` do not fill tokens. They refuse a subject with braces, so a pattern can't reach a handler as if it were a value. The events stream takes native subjects, such as `billing.*.paid`, and the app refuses to start when one has braces.
-
-To share one typed definition between callers and listeners, tag a struct with one exported string or integer field per name:
+Publishing [fills named tokens from the message](#put-event-fields-in-the-subject). For `Request`, or to publish with values that aren't in the message, declare a pattern with a struct that has one exported string or integer field per name:
 
 ```go
 type InvoiceSubject struct {
@@ -265,9 +261,16 @@ type InvoiceSubject struct {
 }
 
 var invoices = laravelnats.MustPattern[InvoiceSubject]("billing.{account}.invoice")
+
+subject, err := invoices.Build(InvoiceSubject{Account: 7})
+if err != nil {
+	return err
+}
 ```
 
-Register `invoices.String()`, send to the result of `invoices.Build(InvoiceSubject{Account: 7})` and read `invoices.Params(ctx)` in the handler. `MustPattern` panics on an invalid declaration. `NewPattern` returns the error.
+`Build` rejects empty tokens, dots, wildcards, braces, whitespace and control characters. **It can't tell a missing integer from `0`**, so set every field. A pattern can't contain anonymous wildcards. `Request` and `RequestMany` do not fill tokens. They refuse a subject with braces, so a pattern can't reach a handler as if it were a value. The events stream takes native subjects, such as `billing.*.paid`, and the app refuses to start when one has braces.
+
+Share the pattern between callers and listeners: register `invoices.String()` and read `invoices.Params(ctx)` in the handler. `Params` fills only the tagged fields. `MustPattern` panics on an invalid declaration, such as a name without a field or a tag that the pattern doesn't name. `NewPattern` returns the error.
 
 Return an error from `Params` as it is. An invalid token, such as `07` or a number too large for the field, is already marked with `Reject`. A subscription to a different pattern is a mistake in the listener, so its error is not. Use string fields for identifiers that must retain their spelling. See a [typed credit contract](application.md#layout-2-let-a-native-client-call-billing) for a full example.
 

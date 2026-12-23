@@ -47,18 +47,10 @@ func TestSubjectContracts(t *testing.T) {
 		}
 	}
 	for _, bad := range []string{"7.8", "*", ">", "x*", "a b", "\x00", "{a}", ""} {
-		if _, e := Subject("x.{a}", "a", bad); e == nil {
-			t.Error(bad)
-		}
 		v := example
 		v.Kind = bad
 		if _, e := credit.Build(v); e == nil {
 			t.Error(bad)
-		}
-	}
-	for _, args := range [][]any{{}, {"a", true}, {"a", nil}, {"a"}, {"a", 1, "a", 2}, {"a", 1, "b", 2}, {"b", 2}} {
-		if _, e := Subject("x.{a}", args...); e == nil {
-			t.Error(args)
 		}
 	}
 	for _, sub := range []string{"x.{a}.{a}", "x.{bad", "x.{1}", "x.{}", "x.{actor}", "x.{account}.{kind}.{unknown}"} {
@@ -88,6 +80,35 @@ func TestSubjectContracts(t *testing.T) {
 		if _, e := newListen(nil, subs, nil); e == nil {
 			t.Error("registration accepted")
 		}
+	}
+}
+
+type weighed struct {
+	parcel
+	Grams int `json:"grams"`
+}
+
+var weighedOn = MustPattern[weighed]("parcels.{id}.weighed")
+
+func (weighed) PublishOn() string { return weighedOn.String() }
+
+func TestAPatternTakesTheTaggedFieldsOfAMessage(t *testing.T) {
+	event := weighed{parcel{ID: "7"}, 300}
+	if subject, err := weighedOn.Build(event); err != nil || subject != "parcels.7.weighed" {
+		t.Errorf("Build returned %q, %v, want parcels.7.weighed", subject, err)
+	}
+	if subject, err := expandSubject(event.PublishOn(), event); err != nil || subject != "parcels.7.weighed" {
+		t.Errorf("the event publishes to %q, %v, want parcels.7.weighed", subject, err)
+	}
+	ctx := subscriptionFor(weighedOn.String()).withMessage(t.Context(), Message{Subject: "parcels.7.weighed"})
+	if got, err := weighedOn.Params(ctx); err != nil || got != (weighed{parcel: parcel{ID: "7"}}) {
+		t.Errorf("Params returned %+v, %v, want only the ID", got, err)
+	}
+	if _, err := NewPattern[parcelLost]("parcels.{id}.lost"); err == nil || !strings.Contains(err.Error(), "parcelLost") {
+		t.Errorf("a message without the tag returned %v, want an error that names it", err)
+	}
+	if _, err := NewPattern[struct{ *parcel }]("parcels.{id}.lost"); err == nil {
+		t.Error("a field behind an embedded pointer is allowed, want an error because Params can't fill it")
 	}
 }
 
@@ -195,8 +216,6 @@ var routes = []struct {
 		}
 		return fmt.Sprintf("billing.%d.credit.%s.%d", p.Account, p.Kind, p.Actor), nil
 	}, readManual},
-	{"Pairs", creditPattern, func(p creditFields) (string, error) {
-		return Subject(creditPattern, "account", p.Account, "kind", p.Kind, "actor", p.Actor)
-	}, readDynamic},
+	{"Named", creditPattern, credit.Build, readDynamic},
 	{"Typed", credit.String(), credit.Build, credit.Params},
 }
