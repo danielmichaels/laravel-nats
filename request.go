@@ -331,6 +331,9 @@ func (o *requestOptions) prepare(ctx context.Context, subject string, req any, o
 	o.propagateTraces = c.propagateTraces
 	nc, err := c.get()
 	msg.Data = data
+	if err == nil && c.sent != nil {
+		c.sent(msg)
+	}
 	return nc, msg, err
 }
 

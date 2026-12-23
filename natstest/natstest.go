@@ -1,0 +1,306 @@
+// Package natstest runs an application's tests against a real NATS server.
+//
+// [New] starts a server with JetStream inside the test and connects the
+// application to it, so subjects, streams, replies and retries behave as they
+// do in production:
+//
+//	func TestAPaidOrderIsShipped(t *testing.T) {
+//		client := laraveltest.New(t, bootstrap.Options())
+//		nats := natstest.New(t, client)
+//		nats.Serve(laravelnats.Reply("shipping.quote", func(context.Context, QuoteRequest) (Quote, error) {
+//			return Quote{Cents: 1250}, nil
+//		}))
+//		nats.Listen()
+//
+//		client.Post("/orders/42/pay", nil).AssertOK()
+//
+//		nats.AssertPublished("orders.paid", func(o OrderPaid) bool { return o.OrderID == 42 })
+//		nats.AssertHandled("orders.paid")
+//		client.AssertDatabaseHas("shipments", db.Values{"order_id": 42})
+//	}
+package natstest
+
+import (
+	"context"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/nats-io/nats-server/v2/server"
+
+	laravel "go.laravel.com"
+	"go.laravel.com/laraveltest"
+
+	laravelnats "github.com/danielmichaels/laravel-nats"
+	"github.com/danielmichaels/laravel-nats/internal/testhook"
+)
+
+// Server is a NATS server that belongs to one test. It records the messages
+// that the application publishes and handles.
+type Server struct {
+	t      testing.TB
+	client client
+	server *server.Server
+	// wait is how long an assertion waits for a message.
+	wait time.Duration
+
+	mu      sync.Mutex
+	sent    []testhook.Message
+	handled []handled
+}
+
+type client interface{ Context() context.Context }
+
+type handled struct {
+	subject string
+	err     error
+}
+
+// New starts a NATS server for t and connects the application that client
+// tests to it, in place of the server in its settings. It also turns on
+// publishing and requests, which otherwise do nothing in tests. The server has
+// no authentication, keeps its data in a temporary directory, opens no port,
+// and stops when the test ends.
+//
+// Call New before the application uses NATS. Read or publish as another NATS
+// client would with [laravelnats.Connection] and [laravelnats.JetStream], which
+// the assertions don't see.
+func New(t testing.TB, client interface{ Context() context.Context }) *Server {
+	t.Helper()
+	s := &Server{t: t, client: client, wait: 5 * time.Second}
+	var err error
+	s.server, err = server.NewServer(&server.Options{
+		ServerName: "natstest",
+		DontListen: true,
+		JetStream:  true,
+		StoreDir:   t.TempDir(),
+		NoLog:      true,
+		NoSigs:     true,
+	})
+	if err != nil {
+		t.Fatalf("natstest: start the NATS server: %v", err)
+	}
+	t.Cleanup(func() {
+		s.server.Shutdown()
+		s.server.WaitForShutdown()
+	})
+	s.server.Start()
+	if !s.server.ReadyForConnections(10 * time.Second) {
+		t.Fatal("natstest: the NATS server didn't start")
+	}
+	err = testhook.Connect(client.Context(), s.server, func(m testhook.Message) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.sent = append(s.sent, m)
+	})
+	if err != nil {
+		t.Fatalf("natstest: %v", err)
+	}
+
+	return s
+}
+
+// Listen runs the application's subscriptions as nats:listen does, until the
+// test ends, and returns once they receive messages. Name services to run only
+// those, as nats:listen --service does.
+//
+// Handlers run while the test does, so wait for one with [Server.AssertHandled]
+// before you check what it did.
+func (s *Server) Listen(services ...string) {
+	s.t.Helper()
+	s.listen(s.client, services, func(subject string, err error) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.handled = append(s.handled, handled{subject, err})
+	})
+}
+
+// Serve runs subscriptions as another application on the same server, until
+// the test ends. Use it to stand in for the services that the application
+// calls:
+//
+//	nats.Serve(laravelnats.Reply("pricing.quote", func(ctx context.Context, req QuoteRequest) (Quote, error) {
+//		return Quote{}, &laravelnats.ReplyError{Code: "sold_out", Description: "Sold out"}
+//	}))
+//
+// The handlers' ctx carries that other application, so they don't share the
+// database or services of the one under test. The assertions don't see them.
+func (s *Server) Serve(subscriptions ...laravelnats.Subscription) {
+	s.t.Helper()
+	other := laraveltest.New(s.t, laravel.Options{Packages: []laravel.Package{
+		laravelnats.Install(func(cfg *laravelnats.Config) { cfg.Subscriptions = subscriptions }),
+	}})
+	if err := testhook.Connect(other.Context(), s.server, func(testhook.Message) {}); err != nil {
+		s.t.Fatalf("natstest: %v", err)
+	}
+	s.listen(other, nil, func(string, error) {})
+}
+
+func (s *Server) listen(client client, services []string, handled func(string, error)) {
+	s.t.Helper()
+	ctx, cancel := context.WithCancel(client.Context())
+	ready, done := make(chan struct{}), make(chan error, 1)
+	go func() {
+		done <- testhook.Listen(ctx, services, func() { close(ready) }, handled)
+	}()
+	select {
+	case <-ready:
+	case err := <-done:
+		cancel()
+		s.t.Fatalf("natstest: nats:listen didn't start: %v", err)
+	}
+	s.t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			s.t.Errorf("natstest: nats:listen failed: %v", err)
+		}
+	})
+}
+
+// AssertPublished fails the test unless the application publishes to subject a
+// message that decodes into a T and satisfies every match function. It waits
+// up to 5 seconds, because a handler or the outbox can publish in the
+// background. Requests count too. Use [laravelnats.Raw] as T for a message that
+// isn't JSON:
+//
+//	nats.AssertPublished("orders.paid", func(o OrderPaid) bool { return o.OrderID == 42 })
+//	nats.AssertPublished[OrderPaid]("orders.paid")
+func (s *Server) AssertPublished[T any](subject string, match ...func(T) bool) {
+	s.t.Helper()
+	var bodies []string
+	if s.eventually(func() bool {
+		bodies = nil
+		for _, m := range s.sent {
+			if m.Subject != subject {
+				continue
+			}
+			bodies = append(bodies, string(m.Data))
+			v, err := decode[T](m.Data)
+			if err == nil && !slices.ContainsFunc(match, func(ok func(T) bool) bool { return !ok(v) }) {
+				return true
+			}
+		}
+		return false
+	}) {
+		return
+	}
+	if len(bodies) > 0 {
+		s.t.Errorf("natstest: no %T published to %s matches; its messages were: %#q", *new(T), subject, bodies)
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var subjects []string
+	for _, m := range s.sent {
+		subjects = append(subjects, m.Subject)
+	}
+	s.t.Errorf("natstest: nothing was published to %s; the application published to: %s", subject, list(subjects))
+}
+
+// AssertNotPublished fails the test if the application has published to
+// subject. It doesn't wait, so first wait for the work that could publish,
+// such as with [Server.AssertHandled].
+func (s *Server) AssertNotPublished(subject string) {
+	s.t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, m := range s.sent {
+		if m.Subject == subject {
+			s.t.Errorf("natstest: %q was published to %s", m.Data, subject)
+		}
+	}
+}
+
+// AssertHandled fails the test unless a handler that [Server.Listen] runs
+// succeeds for a message on subject. It waits up to 5 seconds. For several
+// messages, use [Server.AssertHandledTimes].
+func (s *Server) AssertHandled(subject string) {
+	s.t.Helper()
+	if !s.eventually(func() bool { return s.successes(subject) > 0 }) {
+		s.t.Errorf("natstest: no message on %s was handled; the handlers finished: %s", subject, s.outcomes())
+	}
+}
+
+// AssertHandledTimes fails the test unless handlers succeed exactly times
+// times for messages on subject. It waits up to 5 seconds for them, but not for
+// any more after that. Each subscription that receives a message counts.
+func (s *Server) AssertHandledTimes(subject string, times int) {
+	s.t.Helper()
+	var got int
+	s.eventually(func() bool { got = s.successes(subject); return got >= times })
+	if got != times {
+		s.t.Errorf("natstest: messages on %s were handled %d times, not %d; the handlers finished: %s", subject, got, times, s.outcomes())
+	}
+}
+
+// AssertFailed fails the test unless a handler that [Server.Listen] runs fails
+// for a message on subject with an error that errors.Is matches to target. It
+// waits up to 5 seconds. A nil target matches any failure, such as a message
+// that doesn't decode. A durable subscription still tries the message again.
+func (s *Server) AssertFailed(subject string, target error) {
+	s.t.Helper()
+	if !s.eventually(func() bool {
+		return slices.ContainsFunc(s.handled, func(h handled) bool {
+			return h.subject == subject && h.err != nil && (target == nil || errors.Is(h.err, target))
+		})
+	}) {
+		s.t.Errorf("natstest: no handler failed on %s with %v; the handlers finished: %s", subject, target, s.outcomes())
+	}
+}
+
+// eventually calls ok with s locked until it returns true or the wait ends.
+func (s *Server) eventually(ok func() bool) bool {
+	for deadline := time.Now().Add(s.wait); ; time.Sleep(5 * time.Millisecond) {
+		s.mu.Lock()
+		done := ok()
+		s.mu.Unlock()
+		if done || time.Now().After(deadline) {
+			return done
+		}
+	}
+}
+
+func (s *Server) successes(subject string) int {
+	n := 0
+	for _, h := range s.handled {
+		if h.subject == subject && h.err == nil {
+			n++
+		}
+	}
+	return n
+}
+
+func (s *Server) outcomes() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var lines []string
+	for _, h := range s.handled {
+		if h.err != nil {
+			lines = append(lines, fmt.Sprintf("%s (failed: %v)", h.subject, h.err))
+		} else {
+			lines = append(lines, h.subject)
+		}
+	}
+	return list(lines)
+}
+
+func list(items []string) string {
+	if len(items) == 0 {
+		return "nothing"
+	}
+	return strings.Join(items, ", ")
+}
+
+func decode[T any](data []byte) (T, error) {
+	var v T
+	if raw, ok := any(&v).(*laravelnats.Raw); ok {
+		*raw = data
+		return v, nil
+	}
+	return v, json.Unmarshal(data, &v)
+}

@@ -36,6 +36,11 @@ type conn struct {
 	// apiPrefix replaces $JS.API for a JetStream domain or an imported API.
 	// It has no trailing dot, and is empty for the default.
 	apiPrefix string
+	// listen is the application's nats:listen command, for natstest.
+	listen *listenCommand
+	// sent, when natstest sets it, gets each publish that
+	// succeeded and each request.
+	sent func(*nats.Msg)
 
 	mu sync.Mutex
 	nc *nats.Conn

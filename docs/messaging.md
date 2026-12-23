@@ -103,7 +103,7 @@ for _, change := range changes {
 
 Core `Publish` rejects all five expectations and `WithAck`. Inside an [outbox](outbox.md) transaction, `PublishDurable` accepts only `WithExpectStream`. It rejects sequence and last message ID checks before writing a row because the caller can't handle a conflict after commit. It rejects `WithAck` too, because nothing is published before the commit. These restrictions also apply to the equivalent NATS headers. Unsupported options return an error that wraps `nats.ErrInvalidArg`.
 
-In tests, which run with `APP_ENV=testing`, publishing does nothing, so tests need no NATS server. `LastSequence` returns an error instead, because it has no sequence to give. To publish in a test, set `cfg.PublishInTests = true` in `Install`.
+In tests, which run with `APP_ENV=testing`, publishing does nothing, so tests need no NATS server. `LastSequence` returns an error instead, because it has no sequence to give. To publish and handle messages in a test, use [`natstest`](testing.md), which runs a real server inside the test.
 
 [examples/events](../examples/events) runs core publishes, and [examples/stream](../examples/stream) runs durable ones.
 
