@@ -5,7 +5,7 @@ go 1.27.5
 require (
 	github.com/danielmichaels/laravel-nats v0.8.0
 	github.com/nats-io/nats.go v1.56.0
-	go.laravel.com v0.4.0
+	go.laravel.com v0.5.0
 )
 
 require (

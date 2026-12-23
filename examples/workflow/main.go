@@ -112,7 +112,7 @@ type DecisionNeeded struct {
 	Cents     int64
 }
 
-func (n DecisionNeeded) Messages(notification.Routes) (notification.Messages, error) {
+func (n DecisionNeeded) Messages(context.Context, notification.Routes) (notification.Messages, error) {
 	return notification.Messages{Mail: mail.Message{
 		Subject: fmt.Sprintf("Expense %d needs a decision", n.ExpenseID),
 		Text:    fmt.Sprintf("Approve or reject expense %d of %d cents.", n.ExpenseID, n.Cents),
