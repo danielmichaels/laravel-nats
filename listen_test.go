@@ -2,6 +2,7 @@ package laravelnats
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -1104,6 +1105,75 @@ func TestAConfiguredFanoutConsumerIsCreatedAgain(t *testing.T) {
 	if calls.Load() != 1 {
 		t.Errorf("Configure ran %d times, want once", calls.Load())
 	}
+}
+
+// A stream created again counts from 1, so a fanout consumer that kept its
+// old position would skip the first messages.
+func TestDurablesReadAStreamThatWasDeletedAndCreatedAgain(t *testing.T) {
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()})
+	js, err := jetstream.New(connect(t, s))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := jetstream.StreamConfig{Name: "PRICES", Subjects: []string{"prices.>"}}
+	if _, err := js.CreateStream(t.Context(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	var shared, fanout atomic.Int64
+	count := func(got *atomic.Int64) func(context.Context, order) error {
+		return func(_ context.Context, o order) error { got.Add(int64(o.N)); return nil }
+	}
+	listen(t, s, client,
+		Subscribe("prices.changed", count(&shared)).Durable("shared"),
+		Subscribe("prices.changed", count(&fanout)).Durable("fanout").Fanout())
+	send(t, s, "prices.changed", `{"n":1}`, `{"n":1}`, `{"n":1}`)
+	waitFor(t, func() bool { return shared.Load() == 3 && fanout.Load() == 3 })
+
+	if err := js.DeleteStream(t.Context(), "PRICES"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if _, err := js.CreateStream(t.Context(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	send(t, s, "prices.changed", `{"n":10}`, `{"n":20}`)
+	for deadline := time.Now().Add(15 * time.Second); shared.Load() != 33 || fanout.Load() != 33; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the handlers got messages that add up to %d and %d, want 33 for each", shared.Load(), fanout.Load())
+		}
+	}
+}
+
+// The client stops reading a consumer that the server deleted, even when
+// another process has created it again before the listener checks.
+func TestAListenerReadsAConsumerThatAnotherProcessCreatedAgain(t *testing.T) {
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, eventSubjects("prices.>"))
+	var got atomic.Int64
+	listen(t, s, client, Subscribe("prices.changed", func(_ context.Context, o order) error { got.Add(int64(o.N)); return nil }).Durable("prices"))
+	nc := connect(t, s)
+	js, err := jetstream.New(nc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	consumer, err := js.Consumer(t.Context(), "LARAVEL_EVENTS", "prices")
+	if err != nil {
+		t.Fatal(err)
+	}
+	create, err := json.Marshal(map[string]any{"stream_name": "LARAVEL_EVENTS", "config": consumer.CachedInfo().Config})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Send both requests at once, so the listener can't check in between.
+	if err := nc.PublishRequest("$JS.API.CONSUMER.DELETE.LARAVEL_EVENTS.prices", nc.NewInbox(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nc.Request("$JS.API.CONSUMER.DURABLE.CREATE.LARAVEL_EVENTS.prices", create, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	send(t, s, "prices.changed", `{"n":1}`)
+	waitFor(t, func() bool { return got.Load() == 1 })
 }
 
 func startAt(t time.Time) func(*jetstream.ConsumerConfig) {

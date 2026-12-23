@@ -653,10 +653,22 @@ type reader struct {
 
 	mu sync.Mutex
 	cc jetstream.ConsumeContext
-	// last is the stream sequence of the newest message that a fanout
-	// consumer delivered, and unsettled holds the sequences that it
-	// delivered but the process hasn't finished. A fanout consumer created
-	// again starts after the oldest message the process hasn't finished.
+	// lost is true after the server says it deleted the consumer that cc
+	// reads. The client then stops cc, even if another process creates the
+	// consumer again.
+	lost     bool
+	progress *progress
+}
+
+// progress is how far a fanout consumer got in one stream. A fanout consumer
+// created again starts after the oldest message the process hasn't finished.
+// A stream created again counts from 1, so it gets a new progress.
+type progress struct {
+	// created is when the stream was created.
+	created time.Time
+	// last is the stream sequence of the newest message that the consumer
+	// delivered, and unsettled holds the sequences that it delivered but
+	// the process hasn't finished.
 	last      uint64
 	unsettled map[uint64]bool
 }
@@ -683,7 +695,7 @@ func (c *conn) prepareReaders(ctx context.Context, nc *nats.Conn, subs []subscri
 		}
 		r := &reader{
 			js: js, stream: stream, s: s, name: s.durable, fatal: fatal,
-			check: make(chan struct{}, 1), done: make(chan struct{}), unsettled: map[uint64]bool{},
+			check: make(chan struct{}, 1), done: make(chan struct{}),
 		}
 		if s.fanout {
 			r.name += "_" + nuid.Next()
@@ -778,18 +790,22 @@ func listedSubjects(cfg jetstream.StreamConfig) []string {
 
 // start creates or updates the consumer and reads it. When resume is set,
 // the server deleted the consumer, and a fanout consumer starts after the
-// messages the process finished.
+// messages the process finished, or with the first message of a new stream.
 func (r *reader) start(ctx context.Context, resume bool) error {
 	cfg := r.s.consumer
 	cfg.Durable = r.name
-	if resume && r.s.fanout {
-		r.mu.Lock()
-		cfg.DeliverPolicy, cfg.OptStartSeq, cfg.OptStartTime = jetstream.DeliverByStartSequencePolicy, r.finished()+1, nil
-		r.mu.Unlock()
-	}
 	consumer := r.bound
 	var err error
+	var p *progress
 	if r.s.fanout {
+		if p, err = r.streamProgress(ctx); err != nil {
+			return err
+		}
+		if resume {
+			r.mu.Lock()
+			cfg.DeliverPolicy, cfg.OptStartSeq, cfg.OptStartTime = jetstream.DeliverByStartSequencePolicy, p.finished()+1, nil
+			r.mu.Unlock()
+		}
 		// Each process has its own consumer, which it can create again, so
 		// one replica is enough.
 		cfg.Replicas = 1
@@ -802,8 +818,8 @@ func (r *reader) start(ctx context.Context, resume bool) error {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if !resume {
-		r.last = consumer.CachedInfo().Delivered.Stream
+	if p != nil && !resume {
+		p.last = consumer.CachedInfo().Delivered.Stream
 	}
 	batch := r.s.concurrency
 	if cfg.MaxRequestBatch > 0 {
@@ -813,16 +829,33 @@ func (r *reader) start(ctx context.Context, resume bool) error {
 	if cfg.MaxRequestExpires > 0 {
 		opts = append(opts, jetstream.PullExpiry(min(cfg.MaxRequestExpires, jetstream.DefaultExpires)))
 	}
-	cc, err := consumer.Consume(r.receive, opts...)
+	cc, err := consumer.Consume(func(msg jetstream.Msg) { r.receive(msg, p) }, opts...)
 	if err != nil {
 		return fmt.Errorf("laravelnats: read the consumer %s: %w", r.name, err)
 	}
 	if r.cc != nil {
 		r.cc.Stop()
 	}
-	r.cc = cc
+	r.cc, r.lost, r.progress = cc, false, p
 
 	return nil
+}
+
+// streamProgress returns the progress in the stream as it is now, which is
+// new when someone deleted the stream and created it again.
+func (r *reader) streamProgress(ctx context.Context) (*progress, error) {
+	stream, err := r.js.Stream(ctx, r.stream)
+	if err != nil {
+		return nil, fmt.Errorf("laravelnats: read the stream %s of the durable subscription %s: %w", r.stream, r.s.durable, err)
+	}
+	created := stream.CachedInfo().Created
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.progress != nil && r.progress.created.Equal(created) {
+		return r.progress, nil
+	}
+
+	return &progress{created: created, unsettled: map[uint64]bool{}}, nil
 }
 
 // consumerConfig returns the consumer settings of the durable subscription
@@ -931,35 +964,37 @@ func (r *reader) shared(ctx context.Context, cfg jetstream.ConsumerConfig) (jets
 }
 
 // finished returns the stream sequence up to which the process finished
-// every message of a fanout consumer. The caller holds r.mu.
-func (r *reader) finished() uint64 {
-	seq := r.last
-	for unsettled := range r.unsettled {
+// every message of a fanout consumer. The caller holds the reader's mu.
+func (p *progress) finished() uint64 {
+	seq := p.last
+	for unsettled := range p.unsettled {
 		seq = min(seq, unsettled-1)
 	}
 
 	return seq
 }
 
-func (r *reader) receive(msg jetstream.Msg) {
+// receive hands msg to the handler. A nil p means that the consumer doesn't
+// fan out.
+func (r *reader) receive(msg jetstream.Msg, p *progress) {
 	if r.bound != nil && !server.SubjectsCollide(r.s.subject, msg.Subject()) {
 		r.failBinding(fmt.Errorf("received %s outside filter %s", msg.Subject(), r.s.subject))
 		return
 	}
 	meta, err := msg.Metadata()
-	if !r.s.fanout || err != nil {
+	if p == nil || err != nil {
 		r.handle(msg, func(bool) {})
 		return
 	}
 	seq := meta.Sequence.Stream
 	r.mu.Lock()
-	r.last = max(r.last, seq)
-	r.unsettled[seq] = true
+	p.last = max(p.last, seq)
+	p.unsettled[seq] = true
 	r.mu.Unlock()
 	r.handle(msg, func(finished bool) {
 		if finished {
 			r.mu.Lock()
-			delete(r.unsettled, seq)
+			delete(p.unsettled, seq)
 			r.mu.Unlock()
 		}
 	})
@@ -967,10 +1002,15 @@ func (r *reader) receive(msg jetstream.Msg) {
 
 // failed asks recreate to check the consumer after an error that a deleted
 // consumer causes.
-func (r *reader) failed(_ jetstream.ConsumeContext, err error) {
+func (r *reader) failed(cc jetstream.ConsumeContext, err error) {
 	if r.bound != nil && (errors.Is(err, jetstream.ErrConsumerDeleted) || errors.Is(err, jetstream.ErrBadRequest)) {
 		r.failBinding(err)
 		return
+	}
+	if errors.Is(err, jetstream.ErrConsumerDeleted) {
+		r.mu.Lock()
+		r.lost = r.lost || cc == r.cc
+		r.mu.Unlock()
 	}
 	if errors.Is(err, nats.ErrNoResponders) || errors.Is(err, jetstream.ErrConsumerDeleted) ||
 		errors.Is(err, jetstream.ErrConsumerNotFound) || errors.Is(err, jetstream.ErrNoHeartbeat) {
@@ -993,28 +1033,53 @@ func (r *reader) recheck() {
 }
 
 // recreate creates the consumer again each time a check finds that the
-// server deleted it, until stop is called.
+// server deleted it, until stop is called. While the stream is gone, it
+// waits for someone to create the stream again.
 func (r *reader) recreate(ctx context.Context) {
+	waiting := false
 	for {
 		select {
 		case <-r.done:
 			return
 		case <-r.check:
 		}
-		if _, err := r.js.Consumer(ctx, r.stream, r.name); !errors.Is(err, jetstream.ErrConsumerNotFound) {
+		_, err := r.js.Consumer(ctx, r.stream, r.name)
+		gone := errors.Is(err, jetstream.ErrConsumerNotFound) || errors.Is(err, jetstream.ErrStreamNotFound)
+		r.mu.Lock()
+		lost := r.lost
+		r.mu.Unlock()
+		switch {
+		case r.bound != nil:
+			if gone {
+				r.failBinding(err)
+				return
+			}
 			continue
-		}
-		if r.bound != nil {
-			r.failBinding(jetstream.ErrConsumerNotFound)
-			return
+		case err == nil && !lost:
+			continue
+		case errors.Is(err, jetstream.ErrStreamNotFound):
+			if !waiting {
+				slog.WarnContext(ctx, "the NATS stream was deleted, so nats:listen waits for it to exist again", "consumer", r.name, "stream", r.stream)
+			}
+			waiting = true
+			r.recheckLater()
+			continue
+		case err != nil && !gone:
+			r.recheckLater()
+			continue
 		}
 		if err := r.start(ctx, true); err != nil {
 			slog.WarnContext(ctx, "the NATS consumer was deleted, and creating it again failed", "consumer", r.name, "stream", r.stream, "error", err)
-			time.AfterFunc(5*time.Second, r.recheck)
+			r.recheckLater()
 			continue
 		}
+		waiting = false
 		slog.WarnContext(ctx, "the NATS consumer was deleted, so nats:listen created it again", "consumer", r.name, "stream", r.stream)
 	}
+}
+
+func (r *reader) recheckLater() {
+	time.AfterFunc(5*time.Second, r.recheck)
 }
 
 // stop stops reading, and lets the messages the process received reach

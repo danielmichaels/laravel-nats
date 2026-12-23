@@ -498,7 +498,7 @@ laravelnats.Subscribe("payments.received", NotifyPayment).
 	Configure(func(c *jetstream.ConsumerConfig) { c.DeliverPolicy = jetstream.DeliverNewPolicy }),
 ```
 
-To start with the messages stored at or after a time, set `DeliverByStartTimePolicy` and `OptStartTime`. A work queue stream accepts only the default. The start applies when the consumer is created, and a consumer that exists keeps its place. If someone deletes a shared consumer while listeners run, a listener creates it again with the start that the subscription sets, so handlers can see old messages again. With `DeliverNewPolicy`, it skips the messages stored before it creates the consumer again. To replay on purpose, give the subscription a new name:
+To start with the messages stored at or after a time, set `DeliverByStartTimePolicy` and `OptStartTime`. A work queue stream accepts only the default. The start applies when the consumer is created, and a consumer that exists keeps its place. If someone deletes a shared consumer while listeners run, a listener creates it again with the start that the subscription sets, so handlers can see old messages again. With `DeliverNewPolicy`, it skips the messages stored before it creates the consumer again. If someone deletes the stream, the listener logs a warning, checks for the stream every 5 seconds, and creates the consumer when the stream exists again. A `Bind` subscription stops the listener with an error instead, because it never creates a consumer. To replay on purpose, give the subscription a new name:
 
 ```go
 laravelnats.Event[events.PaymentReceived]("payments.received").Durable("payments-backfill"),
@@ -506,7 +506,7 @@ laravelnats.Event[events.PaymentReceived]("payments.received").Durable("payments
 
 ### Fanout
 
-`Durable("name").Fanout()` gives every `nats:listen` process every stored message, for state that each process keeps. Each process creates its own consumer when it starts and deletes it when it stops. The consumer keeps messages for its process through a network break or a server restart, and retries failures as a shared consumer does. When a process crashes, the server deletes its consumer after 5 minutes without a reader. A process that is cut off longer than that creates its consumer again after the last message it finished. A process that restarts gets a new consumer, which replays everything the stream keeps. For new messages only, set [`DeliverNewPolicy`](#start-position). For recent ones, set `DeliverByStartTimePolicy` with `OptStartTime`. A work queue stream gives each message to one consumer, so it refuses `Fanout`.
+`Durable("name").Fanout()` gives every `nats:listen` process every stored message, for state that each process keeps. Each process creates its own consumer when it starts and deletes it when it stops. The consumer keeps messages for its process through a network break or a server restart, and retries failures as a shared consumer does. When a process crashes, the server deletes its consumer after 5 minutes without a reader. A process that is cut off longer than that creates its consumer again after the last message it finished. If someone deletes the stream and creates it again, the process starts with the first message of the new stream. A process that restarts gets a new consumer, which replays everything the stream keeps. For new messages only, set [`DeliverNewPolicy`](#start-position). For recent ones, set `DeliverByStartTimePolicy` with `OptStartTime`. A work queue stream gives each message to one consumer, so it refuses `Fanout`.
 
 ### Streams and retention
 
