@@ -55,9 +55,10 @@ func outboxApp(t *testing.T, natsURL, databaseURL string, options ...laraveltest
 	t.Helper()
 
 	return laraveltest.New(t, laravel.Options{
-		Packages: []laravel.Package{Install(publishInTests)},
+		Packages: []laravel.Package{Install()},
 		Drivers:  []db.Driver{sqlite.Driver, postgres.Driver, mysql.Driver},
 	}, append([]laraveltest.Option{laraveltest.Env(map[string]string{
+		"APP_ENV":      "local",
 		"NATS_URL":     natsURL,
 		"NATS_OUTBOX":  "true",
 		"DATABASE_URL": databaseURL,
@@ -296,17 +297,13 @@ func TestOutboxPreservesHeadersThroughCommitAndRetry(t *testing.T) {
 	}
 	waitForRelay(t, ctx)
 	if err := db.Transaction(ctx, func(ctx context.Context) error {
-		for _, opt := range []PublishDurableOption{
-			WithExpectLastSequence(0), WithExpectLastSequencePerSubject(0),
-			WithExpectLastSequenceForSubject(0, "orders.created"), WithExpectLastMsgID("previous"),
-			WithAck(new(jetstream.PubAck)),
-		} {
-			if err := PublishDurable(ctx, "orders.paid", 1, opt); !errors.Is(err, nats.ErrInvalidArg) {
-				t.Errorf("outbox expectation returned %v, want invalid argument", err)
+		for _, name := range []string{jetstream.ExpectedLastSeqHeader, jetstream.ExpectedLastSubjSeqHeader, jetstream.ExpectedLastMsgIDHeader} {
+			if err := PublishDurable(ctx, "orders.paid", 1, WithHeader(name, "0")); !errors.Is(err, nats.ErrInvalidArg) {
+				t.Errorf("%s in the outbox returned %v, want invalid argument", name, err)
 			}
 		}
 		return PublishDurable(ctx, "orders.paid", 2,
-			WithHeaders(nats.Header{"X-Trace": {"retry"}}), WithMessageID("paid-2"), WithExpectStream("ORDERS"))
+			WithHeader("X-Trace", "retry"), WithMessageID("paid-2"), WithHeader(jetstream.ExpectedStreamHeader, "ORDERS"))
 	}); err != nil {
 		t.Fatal(err)
 	}

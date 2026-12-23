@@ -104,7 +104,7 @@ type Response[T any] struct {
 // fails at once with an error that wraps nats.ErrNoResponders. When the
 // service answers with an error, Request returns a [*ServiceError]. When
 // the application runs its tests, Request returns an error, unless the test
-// uses natstest, which is recommended, or Config.PublishInTests is set.
+// uses natstest.
 // Laravel tracing records a nats.request span.
 // Config.PropagateTraces also sends its W3C traceparent header.
 func Request[T any](ctx context.Context, subject string, req any, opts ...RequestOption) (Response[T], error) {

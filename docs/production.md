@@ -64,7 +64,7 @@ INFO the nats queue connection is ready server=nats://nats-1:4222 stream=LARAVEL
 
 After a lost connection, each process logs a warning and reconnects without limit. It also keeps trying when the server rejects its credentials, so a process recovers after you rotate them on the server. A process that reads a rotated credentials file (`NATS_CREDS`) uses the new contents on its next attempt. For any other changed credential, restart the process. To limit the attempts, add `nats.MaxReconnects` to `Config.NATSOptions`. When the connection then closes, `nats:listen` returns an error so that a supervisor can restart it.
 
-On a hosted account that requires `max_bytes`, such as some Synadia Cloud accounts, set a limit for each resource you use with the [callbacks](configuration.md#configure-the-streams). Without one, the first use fails with error 10113. Review [queue durability](queues.md#durability), [cache limits](cache.md#limits-of-the-cache), [session limits](sessions.md#limits-of-sessions), [feature flag limits](feature-flags.md#limits-of-feature-flags) and [event retention](messaging.md#streams-and-retention) before setting storage limits.
+On a hosted account that requires `max_bytes`, such as some Synadia Cloud accounts, set a limit for each resource you use in the [stream settings](configuration.md#configure-the-streams). Without one, the first use fails with error 10113. Review [queue durability](queues.md#durability), [cache limits](cache.md#limits-of-the-cache), [session limits](sessions.md#limits-of-sessions), [feature flag limits](feature-flags.md#limits-of-feature-flags) and [event retention](messaging.md#streams-and-retention) before setting storage limits.
 
 ## Authentication
 
@@ -77,7 +77,7 @@ Choose one authentication method if your server requires credentials. The app re
 | NKey | `NATS_NKEY_SEED` (a seed file) |
 | Decentralized JWT | `NATS_CREDS` (a credentials file), or `NATS_USER_JWT` and `NATS_USER_SEED` |
 
-For mutual TLS, set `NATS_TLS_CERT` and `NATS_TLS_KEY` together. `NATS_TLS_CA` sets the CA that verifies the servers, and `NATS_TLS_HANDSHAKE_FIRST=true` matches servers with `handshake_first`. You can combine TLS with any of the models above. For an auth callout, or a JWT signed by a callback, add your own `nats.Option` values to `Config.NATSOptions`.
+For mutual TLS, set `NATS_TLS_CERT` and `NATS_TLS_KEY` together. `NATS_TLS_CA` sets the CA that verifies the servers, and `NATS_TLS_HANDSHAKE_FIRST=true` matches servers with `handshake_first`. You can combine TLS with any of the models above. To set any of these in code, or for an auth callout or a JWT signed by a callback, add the client's own options to `Config.NATSOptions`, such as `nats.UserCredentials(path)`. The app doesn't check those at startup.
 
 ## Permissions
 
@@ -99,9 +99,7 @@ Grant only the permissions for the features each process uses. These examples as
 | Publish the subjects of your events, such as `orders.>` | Publish events. Only needed when you publish |
 | Publish the subjects you send requests to, such as `shipping.quote` | Send requests. Only needed with `Request` or `RequestMany` |
 | Publish `$JS.API.STREAM.NAMES` | Find the stream that stores a subject for `Durable`. Not needed with `Stream` or `Bind`. Also publish `$JS.API.STREAM.INFO.<stream>` for `Stream` or `Fanout` |
-| Publish `$JS.API.CONSUMER.INFO.<stream>.<consumer>` and `$JS.API.STREAM.INFO.<stream>` | Check for loops when a durable `Event` can publish back to NATS, including with `Bind`. `nats:listen` refuses to start without them |
 | Publish `$JS.API.CONSUMER.INFO.<stream>.<consumer>`, `$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>`, `$JS.ACK.<stream>.<consumer>.>` | Read and acknowledge messages with `Bind`. No consumer creation, update or deletion permission is needed. For a consumer without a filter, also publish `$JS.API.STREAM.INFO.<stream>` |
-| Publish `$JS.API.STREAM.NAMES`, `$JS.API.STREAM.INFO.<stream>`, `$JS.API.STREAM.MSG.GET.<stream>` | Read the last sequence of a subject. Only needed with `LastSequence`. For a stream that allows direct get, publish `$JS.API.DIRECT.GET.<stream>.>` instead of the message get |
 | Subscribe the subjects of your subscriptions, such as `orders.processed` | Handle messages. Only needed for `nats:listen` |
 | Publish to the requester's inbox, or set `allow_responses` on the user | Allow one reply per advertised service for global discovery. For `ReplyMany`, allow all replies plus the final empty message |
 | Subscribe `$SRV.>` | Answer [service discovery](messaging.md#discover-services). Only needed for a service with `Version`. A listener that can't subscribe stops at startup. Allow only operators to publish to `$SRV.>`, because the answers list every endpoint, its subject and the last error that callers got |

@@ -22,16 +22,8 @@ type cacheStore struct {
 
 var _ cache.Store = (*cacheStore)(nil)
 
-func newCacheStore(c *conn, name, lockBucket, prefix string, cfg, locks jetstream.StreamConfig) *cacheStore {
-	requireSetting(cfg.Name, "MaxMsgsPerSubject", &cfg.MaxMsgsPerSubject, 1)
-	requireSetting(locks.Name, "MaxMsgsPerSubject", &locks.MaxMsgsPerSubject, 1)
-	requireSetting(locks.Name, "Discard", &locks.Discard, jetstream.DiscardNew)
-
-	return &cacheStore{
-		values: newBucket(c, "cache", name, cfg),
-		locks:  newBucket(c, "lock", lockBucket, locks),
-		prefix: prefix,
-	}
+func newCacheStore(c *conn, prefix string, values, locks jetstream.StreamConfig) *cacheStore {
+	return &cacheStore{values: newBucket(c, "cache", values), locks: newBucket(c, "lock", locks), prefix: prefix}
 }
 
 func (s *cacheStore) key(key string) string {

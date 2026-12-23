@@ -36,30 +36,6 @@ const duplicateWindow = 5 * time.Minute
 // requestTimeout bounds a request to the server when ctx has no deadline.
 const requestTimeout = 5 * time.Second
 
-// QueueOptions configures the nats queue connection through [Config.Queues].
-type QueueOptions struct {
-	// Stream is the JetStream stream that keeps every queue's jobs. It
-	// defaults to LARAVEL_QUEUES with reservations in LARAVEL_LEASES.
-	// A custom stream uses LEASES_<stream> after ConfigureStream runs.
-	Stream string
-	// Subject prefixes the subjects of every queue. It defaults to
-	// laravel.queues, so the default queue's jobs are on
-	// laravel.queues.jobs.default.
-	Subject string
-	// BlockFor is how long Reserve waits for a job to be pushed when no job
-	// is available. Zero returns at once, and the worker sleeps instead.
-	BlockFor time.Duration
-	// ConfigureStream changes the stream's configuration after the driver
-	// fills it in from the settings above, such as to set MaxBytes. The
-	// stream must cover Subject. The driver keeps work queue retention,
-	// original subjects, acknowledgements, purges and scheduling enabled.
-	ConfigureStream func(*jetstream.StreamConfig)
-	// ConfigureLeases configures the lease bucket. The driver warns and
-	// ignores changes to Bucket and TTL because each stream needs its own
-	// reservation records for 5 times queue.Lease.
-	ConfigureLeases func(*jetstream.KeyValueConfig)
-}
-
 // driver is a NATS JetStream [queue.Driver], [queue.BulkPusher], and
 // [queue.Sizer].
 //
@@ -70,9 +46,7 @@ type QueueOptions struct {
 // reservation, because the server accepts an acknowledgement from any
 // delivery of a message.
 type driver struct {
-	// stream and leases are the configurations of the stream and the lease
-	// bucket, after QueueOptions.ConfigureStream and
-	// QueueOptions.ConfigureLeases.
+	// stream and leases are Config.QueueStream and Config.QueueLeases.
 	stream   jetstream.StreamConfig
 	leases   jetstream.KeyValueConfig
 	subject  string
@@ -117,55 +91,8 @@ func (d *driver) Close() error {
 	return d.conn.Close()
 }
 
-func newDriver(c *conn, options QueueOptions, replicas int) *driver {
-	if options.Stream == "" {
-		options.Stream = "LARAVEL_QUEUES"
-	}
-	if options.Subject == "" {
-		options.Subject = "laravel.queues"
-	}
-	stream := jetstream.StreamConfig{
-		Name:              options.Stream,
-		Subjects:          []string{options.Subject + ".>"},
-		Retention:         jetstream.WorkQueuePolicy,
-		Storage:           jetstream.FileStorage,
-		Replicas:          replicas,
-		Duplicates:        duplicateWindow,
-		AllowRollup:       true,
-		AllowMsgSchedules: true,
-	}
-	if options.ConfigureStream != nil {
-		options.ConfigureStream(&stream)
-		requireWritable(&stream)
-		requireSetting(stream.Name, "Retention", &stream.Retention, jetstream.WorkQueuePolicy)
-		requireSetting(stream.Name, "AllowMsgSchedules", &stream.AllowMsgSchedules, true)
-		requireSetting(stream.Name, "AllowRollup", &stream.AllowRollup, true)
-	}
-	leases := jetstream.KeyValueConfig{
-		Bucket:   "LEASES_" + stream.Name,
-		TTL:      5 * queue.Lease,
-		Storage:  jetstream.FileStorage,
-		Replicas: replicas,
-	}
-	if stream.Name == "LARAVEL_QUEUES" {
-		leases.Bucket = "LARAVEL_LEASES"
-	}
-	if options.ConfigureLeases != nil {
-		bucket, ttl := leases.Bucket, leases.TTL
-		options.ConfigureLeases(&leases)
-		if leases.Bucket != bucket {
-			slog.Warn("laravelnats: ignoring custom lease bucket because each queue stream needs its own reservations",
-				"requested", leases.Bucket, "actual", bucket)
-			leases.Bucket = bucket
-		}
-		if leases.TTL != ttl {
-			slog.Warn("laravelnats: ignoring custom lease TTL because reservation records must survive redelivery",
-				"requested", leases.TTL, "actual", ttl)
-			leases.TTL = ttl
-		}
-	}
-
-	return &driver{stream: stream, leases: leases, subject: options.Subject, blockFor: options.BlockFor, lease: queue.Lease, conn: c}
+func newDriver(c *conn, cfg Config) *driver {
+	return &driver{stream: cfg.QueueStream, leases: cfg.QueueLeases, subject: cfg.QueueSubject, blockFor: cfg.QueueBlockFor, lease: queue.Lease, conn: c}
 }
 
 // ready connects and sets up the stream and the bucket the first time it
@@ -237,26 +164,6 @@ func (d *driver) check(b *backend, err error) {
 	if d.backend == b {
 		d.backend = nil
 	}
-}
-
-func requireSetting[T comparable](stream, field string, value *T, required T) {
-	if *value != required {
-		slog.Warn("laravelnats: ignoring incompatible stream setting",
-			"stream", stream, "field", field, "requested", *value, "actual", required)
-		*value = required
-	}
-}
-
-func requireAcknowledgements(cfg *jetstream.StreamConfig) {
-	requireSetting(cfg.Name, "NoAck", &cfg.NoAck, false)
-	requireSetting(cfg.Name, "Sealed", &cfg.Sealed, false)
-}
-
-func requireWritable(cfg *jetstream.StreamConfig) {
-	requireAcknowledgements(cfg)
-	requireSetting(cfg.Name, "SubjectTransform", &cfg.SubjectTransform, nil)
-	requireSetting(cfg.Name, "DenyPurge", &cfg.DenyPurge, false)
-	requireSetting(cfg.Name, "DiscardNewPerSubject", &cfg.DiscardNewPerSubject, false)
 }
 
 // provision creates the stream of cfg, or updates the existing stream of

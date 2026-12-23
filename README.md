@@ -91,7 +91,7 @@ To scale a group of subscriptions on its own, [put it in a service](docs/messagi
 
 Live subscribers miss messages while offline. For work that needs to survive downtime, use [durable publishing and subscriptions](docs/messaging.md#durable-subscriptions). Durable handlers can receive a message more than once. Try the [stream example](examples/stream) to replay stored price changes.
 
-**Upgrading to v0.9.0?** `APP_NAME` no longer controls delivery. Live `Subscribe` and `Event` fan out, replies join `q`, and JetStream uses the durable name you give it. [Check your groups and consumer names before upgrading](docs/messaging.md#upgrade-from-v080) to avoid duplicate work or losing your place in a stream.
+**Upgrading from v0.9.0?** Settings moved to native stream configurations, and old and new processes can't run together. [Read the upgrade notes](docs/configuration.md#upgrade-from-v090) first. From an earlier release, also [check your groups and consumer names](docs/messaging.md#upgrade-from-v080).
 
 To ask another service for an answer, use `Request`. The [events example](examples/events) gets a shipping quote from Python.
 
@@ -144,7 +144,7 @@ The embedded server is local to one host. For multiple hosts, connect every proc
 NATS_URL=nats://nats-1:4222,nats://nats-2:4222,nats://nats-3:4222
 ```
 
-To set storage limits or replicas for each stream and bucket, such as on a hosted account that requires `max_bytes`, use the [configuration callbacks](docs/configuration.md#configure-the-streams).
+To set storage limits or replicas for each stream and bucket, such as on a hosted account that requires `max_bytes`, set its [native configuration](docs/configuration.md#configure-the-streams).
 
 Review [permissions](docs/production.md#permissions) before granting access. Anyone who can publish to the queue subjects can submit jobs for your workers to run.
 

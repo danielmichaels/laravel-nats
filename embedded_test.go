@@ -90,7 +90,7 @@ func TestAnotherProcessTakesTheEmbeddedServerOver(t *testing.T) {
 	}
 	t.Cleanup(func() { owner.server.Shutdown() })
 
-	d := newDriver(dial(owner.url(), nats.SetCustomDialer(&embedded{dir: dir, port: port}), nats.ReconnectWait(100*time.Millisecond)), QueueOptions{}, 0)
+	d := newDriver(dial(owner.url(), nats.SetCustomDialer(&embedded{dir: dir, port: port}), nats.ReconnectWait(100*time.Millisecond)), testConfig(t))
 	push(t, d, "q", "kept", 0)
 	owner.server.Shutdown()
 	owner.server.WaitForShutdown()
@@ -138,38 +138,6 @@ func TestTheEmbeddedServerStartsInProductionButRefusesCredentials(t *testing.T) 
 	}
 	if err := start(map[string]string{"NATS_TOKEN": "t"}); err == nil || !strings.Contains(err.Error(), "takes no credentials") {
 		t.Errorf("laravel.New with NATS_TOKEN and no NATS_URL returned %v, want an error about credentials", err)
-	}
-}
-
-func TestPublishInTestsNeedsANamedServer(t *testing.T) {
-	start := func(environment config.Environment, env map[string]string, configure ...func(*Config)) error {
-		cfg := laraveltest.Config()
-		cfg.App.Env = environment
-		packages := []laravel.Package{Install(append(configure, publishInTests)...)}
-		_, err := laravel.New(laravel.Options{Config: cfg, Env: config.NewEnv(env), Packages: packages})
-		return err
-	}
-	for _, url := range []string{"", ",", " , , ", " ", "nats://", ":4222", "nats://user:secret@:4222", "nats://127.0.0.1:1, nats://"} {
-		for name, err := range map[string]error{
-			"NATS_URL": start(config.Testing, map[string]string{"NATS_URL": url}),
-			"cfg.URL":  start(config.Testing, nil, func(cfg *Config) { cfg.URL = url }),
-		} {
-			if err == nil || !strings.Contains(err.Error(), "natstest") {
-				t.Errorf("PublishInTests with %s %q returned %v, want an error that suggests natstest", name, url, err)
-			}
-		}
-	}
-	for name, err := range map[string]error{
-		"NATS_URL":               start(config.Testing, map[string]string{"NATS_URL": "nats://127.0.0.1:1"}),
-		"cfg.URL":                start(config.Testing, nil, func(cfg *Config) { cfg.URL = "nats://127.0.0.1:1" }),
-		"no scheme":              start(config.Testing, map[string]string{"NATS_URL": "localhost:1"}),
-		"a blank and an address": start(config.Testing, map[string]string{"NATS_URL": ",nats://127.0.0.1:1"}),
-		"cfg.Embedded":           start(config.Testing, nil, func(cfg *Config) { cfg.Embedded = runServer(t) }),
-		"production":             start(config.Production, nil),
-	} {
-		if err != nil {
-			t.Errorf("PublishInTests with %s returned %v, want it to start", name, err)
-		}
 	}
 }
 

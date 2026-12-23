@@ -25,7 +25,7 @@ func sessionStoreOn(t *testing.T, url string, lifetime time.Duration) *sessionSt
 	t.Helper()
 	nc := mustConnect(t, url)
 
-	return newSessionStore(&conn{connect: func() (*nats.Conn, error) { return nc, nil }}, "TEST_SESSIONS", storeStream("TEST_SESSIONS", 1), lifetime)
+	return newSessionStore(&conn{connect: func() (*nats.Conn, error) { return nc, nil }}, testStore("TEST_SESSIONS", 1), lifetime)
 }
 
 func readSession(t *testing.T, s *sessionStore, id string) string {

@@ -71,7 +71,7 @@ func clusterDriver(t *testing.T, lease time.Duration, nodes []*server.Server) (*
 		t.Fatal(err)
 	}
 	t.Cleanup(nc.Close)
-	d := newDriver(&conn{nc: nc}, QueueOptions{}, 3)
+	d := newDriver(&conn{nc: nc}, testConfig(t, func(cfg *Config) { cfg.Replicas = 3 }))
 	d.lease = lease
 	d.leases.TTL = 5 * lease
 	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(250 * time.Millisecond) {
@@ -150,20 +150,16 @@ func TestOnlyAnExplicitReplicaCountChangesTheReplicas(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	leases := func(replicas int) func(*jetstream.KeyValueConfig) {
-		return func(cfg *jetstream.KeyValueConfig) { cfg.Replicas = replicas }
-	}
 	for _, c := range []struct {
 		name           string
-		replicas       int
-		options        QueueOptions
+		configure      func(*Config)
 		stream, leases int
 	}{
-		{"no replicas", 0, QueueOptions{}, 3, 3},
-		{"1 replica, and 3 for the leases", 1, QueueOptions{ConfigureLeases: leases(3)}, 1, 3},
-		{"1 replica for the leases", 0, QueueOptions{ConfigureLeases: leases(1)}, 1, 1},
+		{"no replicas", func(*Config) {}, 3, 3},
+		{"1 replica, and 3 for the leases", func(cfg *Config) { cfg.Replicas, cfg.QueueLeases.Replicas = 1, 3 }, 1, 3},
+		{"1 replica for the leases", func(cfg *Config) { cfg.QueueLeases.Replicas = 1 }, 1, 1},
 	} {
-		d := newDriver(&conn{nc: nc}, c.options, c.replicas)
+		d := newDriver(&conn{nc: nc}, testConfig(t, c.configure))
 		for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(250 * time.Millisecond) {
 			_, err := d.ready(t.Context())
 			if err == nil {
@@ -192,7 +188,7 @@ func TestOnlyAnExplicitReplicaCountChangesTheReplicas(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, name := range []string{"LARAVEL_CACHE", "LARAVEL_SESSIONS", "LARAVEL_FEATURES"} {
-			if _, _, err := newBucket(c, "cache", name, storeStream(name, replicas.start)).ready(t.Context()); err != nil {
+			if _, _, err := newBucket(c, "cache", testStore(name, replicas.start)).ready(t.Context()); err != nil {
 				t.Fatal(err)
 			}
 		}

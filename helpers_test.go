@@ -6,6 +6,9 @@ import (
 
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
+
+	"go.laravel.com/config"
 )
 
 // runServer starts an embedded nats-server with JetStream for the test,
@@ -36,16 +39,39 @@ func runServer(t testing.TB, configure ...func(*server.Options)) *server.Server 
 	return s
 }
 
+// testConfig returns the settings of an application without an environment,
+// after configure changes them.
+func testConfig(t testing.TB, configure ...func(*Config)) Config {
+	t.Helper()
+	cfg := defaults(config.NewEnv(nil), t.TempDir())
+	for _, change := range configure {
+		change(&cfg)
+	}
+	if err := cfg.complete(); err != nil {
+		t.Fatal(err)
+	}
+
+	return cfg
+}
+
+// testStore returns the default stream of the bucket name with replicas.
+func testStore(name string, replicas int) jetstream.StreamConfig {
+	cfg := storeStream(name)
+	cfg.Replicas = replicas
+
+	return cfg
+}
+
 // testDriver returns a driver on a new embedded server whose leases last
 // lease.
-func testDriver(t testing.TB, lease time.Duration, options QueueOptions) *driver {
+func testDriver(t testing.TB, lease time.Duration, configure ...func(*Config)) *driver {
 	t.Helper()
 	nc, err := nats.Connect(runServer(t).ClientURL())
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(nc.Close)
-	d := newDriver(&conn{nc: nc}, options, 0)
+	d := newDriver(&conn{nc: nc}, testConfig(t, configure...))
 	d.lease = lease
 	d.leases.TTL = 5 * lease
 

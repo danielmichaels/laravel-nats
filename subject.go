@@ -241,7 +241,7 @@ func fieldIndex(t reflect.Type, name string) ([]int, error) {
 }
 
 // Pattern binds named subject tokens to the tagged fields of a struct.
-// Construct it with [NewPattern] or [MustPattern] and share it between callers
+// Construct it with [MustPattern] and share it between callers
 // and listeners. T can be a message, so an event checks its own tags when the
 // application starts:
 //
@@ -258,10 +258,7 @@ type Pattern[T any] struct {
 	fields [][]int
 }
 
-// NewPattern requires one exported string or integer field per named token,
-// tagged with its name, such as `nats:"account"`. Fields without the tag are
-// allowed. It rejects anonymous wildcards, and a tag that pattern doesn't name.
-func NewPattern[T any](pattern string) (Pattern[T], error) {
+func newPattern[T any](pattern string) (Pattern[T], error) {
 	var zero Pattern[T]
 	p, err := compilePattern(pattern)
 	if err != nil {
@@ -296,9 +293,13 @@ func NewPattern[T any](pattern string) (Pattern[T], error) {
 	return Pattern[T]{p, fields}, nil
 }
 
-// MustPattern is like [NewPattern] but panics on an invalid declaration.
+// MustPattern returns the [Pattern] of T, and panics when it's invalid, so
+// declare it in a package variable. T needs one exported string or integer
+// field per named token, tagged with its name, such as `nats:"account"`.
+// Fields without the tag are allowed. A pattern can't have anonymous
+// wildcards, and a tag must name one of its tokens.
 func MustPattern[T any](pattern string) Pattern[T] {
-	p, err := NewPattern[T](pattern)
+	p, err := newPattern[T](pattern)
 	if err != nil {
 		panic(err)
 	}

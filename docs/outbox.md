@@ -12,7 +12,7 @@ go run . migrate
 
 If you already use the outbox, run the migration with the new package before starting updated publishers or relays. It adds a nullable `headers` column. Existing rows still work. Upgrade all relay processes before sending headers because older relays ignore them.
 
-The release after v0.9.0 adds a `base64` column, for [`Raw`](messaging.md#send-and-receive-messages-that-arent-json) bodies that a text column can't hold. Run the migration before starting updated processes, and upgrade all relay processes before publishing such bodies in a transaction. An older relay sends their base64 text.
+Releases after v0.9.0 also need a `base64` column, for [`Raw`](messaging.md#send-and-receive-messages-that-arent-json) bodies that a text column can't hold. Run the migration before starting updated processes, and upgrade all relay processes before publishing such bodies in a transaction. An older relay sends their base64 text.
 
 **Before you roll back to a version that doesn't know the `base64` column, drain those rows.** An older relay publishes their base64 text and deletes them. Stop publishing binary bodies in transactions, keep the updated relays running, and wait until no such row is left. A row that failed to publish can wait up to an hour for its next try:
 
@@ -44,7 +44,7 @@ Handlers should tolerate duplicates and out-of-order delivery. A crash after pub
 | Failure | Relay behaviour |
 | --- | --- |
 | NATS unreachable | Stops the current run without counting an attempt. |
-| Invalid subject, payload larger than `max_payload`, headers that don't decode, or an `ErrConflict`, such as a `WithExpectStream` mismatch | Reports and deletes the row immediately. |
+| Invalid subject, payload larger than `max_payload`, headers that don't decode, or an `ErrConflict`, such as a `Nats-Expected-Stream` mismatch | Reports and deletes the row immediately. |
 | Other publish failure, such as a stream rejecting a message | Continues with later rows. Retries start after 20 seconds and double up to an hour. After 20 attempts (about 12 hours), the relay reports and deletes the row. |
 
 ## When the commit reply is lost

@@ -166,41 +166,34 @@ func TestEachWayToAuthenticateRunsAJob(t *testing.T) {
 }
 
 // An account that requires max bytes, as some hosted accounts do, refuses
-// a resource without a limit, and takes each limit the callbacks set.
+// a resource without a limit, and takes each configured limit.
 func TestAnAccountThatRequiresMaxBytesTakesTheConfiguredLimits(t *testing.T) {
 	operator := newOperator(t, func(a *jwt.AccountClaims) { a.Limits.MaxBytesRequired = true })
 	userJWT, userSeed := operator.user(t)
 	s := runServer(t, operator.configure)
 	env := map[string]string{
 		"NATS_URL": s.ClientURL(), "NATS_USER_JWT": userJWT, "NATS_USER_SEED": string(userSeed),
-		"CACHE_STORE": "nats", "SESSION_DRIVER": "nats", "FEATURE_STORE": "nats",
+		"CACHE_STORE": "nats", "SESSION_DRIVER": "nats", "FEATURE_STORE": "nats", "APP_ENV": "local",
 	}
 	limits := map[string]int64{
 		"LARAVEL_QUEUES": 1 << 20, "KV_LARAVEL_LEASES": 2 << 20, "LARAVEL_EVENTS": 3 << 20,
 		"KV_LARAVEL_CACHE": 4 << 20, "KV_LARAVEL_SESSIONS": 5 << 20, "KV_LARAVEL_FEATURES": 6 << 20,
 		"KV_LARAVEL_LOCKS": 7 << 20,
 	}
-	limit := func(name string) func(*jetstream.StreamConfig) {
-		return func(cfg *jetstream.StreamConfig) { cfg.MaxBytes = limits[name] }
-	}
 	limited := func(cfg *Config) {
-		cfg.PublishInTests = true
-		cfg.Queues.ConfigureStream = limit("LARAVEL_QUEUES")
-		cfg.Queues.ConfigureLeases = func(kv *jetstream.KeyValueConfig) { kv.MaxBytes = limits["KV_LARAVEL_LEASES"] }
-		cfg.ConfigureEvents = func(s *jetstream.StreamConfig) {
-			s.Subjects = []string{"payments.>"}
-			s.MaxBytes = limits[s.Name]
-			s.NoAck, s.Sealed = true, true
-		}
-		cfg.ConfigureCache = limit("KV_LARAVEL_CACHE")
-		cfg.ConfigureLocks = limit("KV_LARAVEL_LOCKS")
-		cfg.ConfigureSessions = limit("KV_LARAVEL_SESSIONS")
-		cfg.ConfigureFeatures = limit("KV_LARAVEL_FEATURES")
+		cfg.EventsStream.Subjects = []string{"payments.>"}
+		cfg.QueueStream.MaxBytes = limits["LARAVEL_QUEUES"]
+		cfg.QueueLeases.MaxBytes = limits["KV_LARAVEL_LEASES"]
+		cfg.EventsStream.MaxBytes = limits["LARAVEL_EVENTS"]
+		cfg.CacheStream.MaxBytes = limits["KV_LARAVEL_CACHE"]
+		cfg.LocksStream.MaxBytes = limits["KV_LARAVEL_LOCKS"]
+		cfg.SessionsStream.MaxBytes = limits["KV_LARAVEL_SESSIONS"]
+		cfg.FeaturesStream.MaxBytes = limits["KV_LARAVEL_FEATURES"]
 	}
 
 	for name, unlimited := range map[string]func(*Config){
-		"the stream": func(cfg *Config) { cfg.Queues.ConfigureStream = nil },
-		"the leases": func(cfg *Config) { cfg.Queues.ConfigureLeases = nil },
+		"the stream": func(cfg *Config) { cfg.QueueStream.MaxBytes = 0 },
+		"the leases": func(cfg *Config) { cfg.QueueLeases.MaxBytes = 0 },
 	} {
 		client := newApp(t, env, limited, unlimited)
 		_, err := queue.Dispatch(client.Context(), recordJob{Key: t.Name() + ":" + name})
@@ -324,7 +317,9 @@ func TestTheListenerFailsWhenItsConnectionCloses(t *testing.T) {
 
 func TestAnEmbeddedServerNeedsNoNetwork(t *testing.T) {
 	s := runServer(t, func(o *server.Options) { o.DontListen = true })
-	assertWorkerRuns(t, newApp(t, nil, func(cfg *Config) { cfg.Embedded = s }))
+	assertWorkerRuns(t, newApp(t, nil, func(cfg *Config) {
+		cfg.URL, cfg.NATSOptions = s.ClientURL(), []nats.Option{nats.InProcessServer(s)}
+	}))
 }
 
 func TestReplyInboxesUseTheProcessPrefix(t *testing.T) {
@@ -342,18 +337,20 @@ func TestReplyInboxesUseTheProcessPrefix(t *testing.T) {
 func TestIncompleteOrConflictingSettingsStopTheApp(t *testing.T) {
 	seed := write(t, t.TempDir(), "user.nk", []byte("seed"))
 	for _, c := range []struct {
-		cfg  Config
+		env  map[string]string
 		want string
 	}{
-		{Config{Token: "t", User: "u", Password: "p"}, "only one way"},
-		{Config{User: "u"}, "both NATS_USER and NATS_PASSWORD"},
-		{Config{UserJWT: "jwt"}, "both NATS_USER_JWT and NATS_USER_SEED"},
-		{Config{TLSCert: seed}, "both NATS_TLS_CERT and NATS_TLS_KEY"},
-		{Config{Credentials: "/missing.creds"}, "NATS_CREDS"},
-		{Config{InboxPrefix: "_INBOX.>"}, "NATS_INBOX_PREFIX"},
+		{map[string]string{"NATS_TOKEN": "t", "NATS_USER": "u", "NATS_PASSWORD": "p"}, "only one way"},
+		{map[string]string{"NATS_USER": "u"}, "both NATS_USER and NATS_PASSWORD"},
+		{map[string]string{"NATS_USER_JWT": "jwt"}, "both NATS_USER_JWT and NATS_USER_SEED"},
+		{map[string]string{"NATS_TLS_CERT": seed}, "both NATS_TLS_CERT and NATS_TLS_KEY"},
+		{map[string]string{"NATS_CREDS": "/missing.creds"}, "NATS_CREDS"},
+		{map[string]string{"NATS_INBOX_PREFIX": "_INBOX.>"}, "NATS_INBOX_PREFIX"},
 	} {
-		if _, err := c.cfg.options(); err == nil || !strings.Contains(err.Error(), c.want) {
-			t.Errorf("options() for %+v returned %v, want an error about %s", c.cfg, err, c.want)
+		c.env["NATS_URL"] = "nats://127.0.0.1:1"
+		_, err := laravel.New(laravel.Options{Config: laraveltest.Config(), Env: config.NewEnv(c.env), Packages: []laravel.Package{Install()}})
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("laravel.New with %v returned %v, want an error about %s", c.env, err, c.want)
 		}
 	}
 }
@@ -489,7 +486,7 @@ func TestRequestAndReplyWorkWithOnlyTheDocumentedPermissions(t *testing.T) {
 				}
 			})
 			as := func(user string) *laraveltest.Client {
-				return newApp(t, map[string]string{"NATS_URL": s.ClientURL(), "NATS_USER": user, "NATS_PASSWORD": "s3cret"}, publishInTests)
+				return newApp(t, map[string]string{"NATS_URL": s.ClientURL(), "NATS_USER": user, "NATS_PASSWORD": "s3cret", "APP_ENV": "local"})
 			}
 			listen(t, s, as("service"), Reply("pricing.quote", func(_ context.Context, req quoteRequest) (quote, error) {
 				return quote{Cents: req.Items * 125}, nil
@@ -497,65 +494,6 @@ func TestRequestAndReplyWorkWithOnlyTheDocumentedPermissions(t *testing.T) {
 			caller := as("caller")
 			if got, err := Request[quote](caller.Context(), "pricing.quote", quoteRequest{Items: 2}); err != nil || got.Value.Cents != 250 {
 				t.Errorf("Request returned %+v, %v, want 250 cents", got, err)
-			}
-		})
-	}
-}
-
-// An event that publishes to NATS needs its consumer and stream for each
-// message, so a missing permission must stop the listener, not every message.
-func TestAnEventWithoutItsPermissionsStopsTheListenerAtStartup(t *testing.T) {
-	consumerInfo, streamInfo := "$JS.API.CONSUMER.INFO.REGIONS.>", "$JS.API.STREAM.INFO.REGIONS"
-	event := Event[regionMoved]("regions.*.planned").Durable("moves").Stream("REGIONS")
-	for name, c := range map[string]struct {
-		sub  Subscription
-		deny string
-		want string
-	}{
-		"consumer info": {event.Fanout(), consumerInfo, "$JS.API.CONSUMER.INFO.REGIONS.<consumer>"},
-		"stream info":   {Event[regionMoved]("regions.*.planned").Durable("moves"), streamInfo, streamInfo},
-		"both allowed":  {event.Fanout(), "unused", ""},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			s := runServer(t, func(o *server.Options) {
-				o.Users = []*server.User{{Username: "admin", Password: "p"}, {Username: "laravel", Password: "p", Permissions: &server.Permissions{
-					Publish: &server.SubjectPermission{Deny: []string{c.deny}},
-				}}}
-			})
-			nc, err := nats.Connect(s.ClientURL(), nats.UserInfo("admin", "p"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(nc.Close)
-			js, err := jetstream.New(nc)
-			if err != nil {
-				t.Fatal(err)
-			}
-			stream, err := js.CreateStream(t.Context(), jetstream.StreamConfig{Name: "REGIONS", Subjects: []string{"regions.*.planned"}})
-			if err != nil {
-				t.Fatal(err)
-			}
-			client := newApp(t, map[string]string{"NATS_URL": s.ClientURL(), "NATS_USER": "laravel", "NATS_PASSWORD": "p"})
-			if c.want == "" {
-				listenWith(t, client, []Subscription{c.sub}, nil)
-				return
-			}
-			l, err := newListen(laravel.ServicesOf[*conn](client.Context()), []Subscription{c.sub}, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			ctx, cancel := context.WithTimeout(client.Context(), 3*time.Second)
-			defer cancel()
-			if err := l.Run(ctx, console.New(nil, io.Discard, io.Discard)); err == nil || !strings.Contains(err.Error(), c.want) {
-				t.Errorf("the listener returned %v, want an error that names %s", err, c.want)
-			}
-			info, err := stream.Info(t.Context())
-			if err != nil {
-				t.Fatal(err)
-			}
-			if info.State.Consumers != 0 {
-				t.Errorf("the refused listener left %d consumers", info.State.Consumers)
 			}
 		})
 	}
@@ -575,7 +513,8 @@ func TestEventsWorkWithOnlyTheDocumentedPermissions(t *testing.T) {
 	})
 	client := newApp(t, map[string]string{
 		"NATS_URL": s.ClientURL(), "NATS_USER": "laravel", "NATS_PASSWORD": "s3cret",
-	}, publishInTests, eventSubjects("payments.>"))
+		"APP_ENV": "local",
+	}, eventSubjects("payments.>"))
 	var shared, fanout atomic.Int64
 	stop := listen(t, s, client,
 		Subscribe("payments.received", func(context.Context, order) error { shared.Add(1); return nil }).Durable("payments"),

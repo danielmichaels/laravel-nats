@@ -34,7 +34,7 @@ type bucket struct {
 	// name is the bucket, whose keys are subjects under $KV.<name>.
 	name string
 	kind string
-	// cfg is the stream that keeps the keys, after the store's callback.
+	// cfg is the stream that keeps the keys.
 	cfg jetstream.StreamConfig
 
 	mu     sync.Mutex
@@ -42,18 +42,20 @@ type bucket struct {
 	stream jetstream.Stream
 }
 
-// storeStream returns the configuration of the stream behind the bucket
-// name, before the store's callback changes it. History 1 prevents an
-// expired value from exposing an older revision. Direct reads are off so
+// storeStream returns the default configuration of the stream behind the
+// bucket name, or one without a name when name is empty. History 1 prevents
+// an expired value from exposing an older revision. Direct reads are off so
 // the leader answers even just after a write. At a size limit, the stream
 // refuses new keys rather than delete live locks or other keys, and still
 // replaces a key with a value of the same size.
-func storeStream(name string, replicas int) jetstream.StreamConfig {
+func storeStream(name string) jetstream.StreamConfig {
+	if name != "" {
+		name = "KV_" + name
+	}
+
 	return jetstream.StreamConfig{
-		Name:              "KV_" + name,
-		Subjects:          []string{"$KV." + name + ".>"},
+		Name:              name,
 		Storage:           jetstream.FileStorage,
-		Replicas:          replicas,
 		MaxMsgsPerSubject: 1,
 		AllowRollup:       true,
 		DenyDelete:        true,
@@ -62,14 +64,11 @@ func storeStream(name string, replicas int) jetstream.StreamConfig {
 	}
 }
 
-// newBucket returns the bucket name of the kind of store, such as cache,
-// kept in the stream of cfg.
-func newBucket(c *conn, kind, name string, cfg jetstream.StreamConfig) *bucket {
-	requireWritable(&cfg)
-	requireSetting(cfg.Name, "Retention", &cfg.Retention, jetstream.LimitsPolicy)
-	if kind != "feature" {
-		requireSetting(cfg.Name, "AllowMsgTTL", &cfg.AllowMsgTTL, true)
-	}
+// newBucket returns the bucket of the kind of store, such as cache, kept in
+// the stream of cfg.
+func newBucket(c *conn, kind string, cfg jetstream.StreamConfig) *bucket {
+	name := strings.TrimPrefix(cfg.Name, "KV_")
+	cfg.Subjects = []string{"$KV." + name + ".>"}
 
 	return &bucket{conn: c, name: name, kind: kind, cfg: cfg}
 }

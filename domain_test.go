@@ -37,8 +37,8 @@ func TestEveryFeatureUsesTheJetStreamDomain(t *testing.T) {
 		"prefix": {"NATS_JETSTREAM_API_PREFIX": "$JS.hub.API."},
 	} {
 		t.Run(name, func(t *testing.T) {
-			env["NATS_URL"] = leaf.ClientURL()
-			client := newApp(t, env, publishInTests, eventSubjects("payments.>"))
+			env["NATS_URL"], env["APP_ENV"] = leaf.ClientURL(), "local"
+			client := newApp(t, env, eventSubjects("payments.>"))
 			ctx := client.Context()
 			check := func(what string, err error) {
 				t.Helper()
@@ -60,17 +60,13 @@ func TestEveryFeatureUsesTheJetStreamDomain(t *testing.T) {
 			check("publish", PublishDurable(ctx, "payments.received", order{N: 1}))
 			waitFor(t, func() bool { return got.Load() > before })
 			check("listen", stop())
-			if seq, err := LastSequence(ctx, "payments.received"); seq == 0 || err != nil {
-				t.Errorf("the last sequence is %d, %v", seq, err)
-			}
-
 			js, err := JetStream(ctx)
 			check("jetstream", err)
 			_, err = js.Stream(ctx, "LARAVEL_EVENTS")
 			check("read the events stream", err)
 
 			c := laravel.ServicesOf[*conn](ctx)
-			store := newCacheStore(c, "LARAVEL_CACHE", "LARAVEL_LOCKS", "", storeStream("LARAVEL_CACHE", 0), storeStream("LARAVEL_LOCKS", 0))
+			store := newCacheStore(c, "", testStore("LARAVEL_CACHE", 0), testStore("LARAVEL_LOCKS", 0))
 			check("cache put", store.Put(ctx, name, []byte("1"), time.Minute))
 			if v, err := store.Get(ctx, name); string(v) != "1" || err != nil {
 				t.Errorf("the cache returned %q, %v", v, err)
@@ -82,7 +78,7 @@ func TestEveryFeatureUsesTheJetStreamDomain(t *testing.T) {
 				t.Errorf("released the lock: %v, %v", ok, err)
 			}
 			check("cache flush", store.Flush(ctx))
-			features := newFeatureStore(c, "LARAVEL_FEATURES", storeStream("LARAVEL_FEATURES", 0))
+			features := newFeatureStore(c, testStore("LARAVEL_FEATURES", 0))
 			check("feature", features.Set(ctx, name, "user", []byte("true")))
 			if names, err := features.Names(ctx); !slices.Contains(names, name) || err != nil {
 				t.Errorf("the features are %q, %v", names, err)

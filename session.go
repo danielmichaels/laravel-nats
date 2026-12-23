@@ -28,8 +28,8 @@ type revision struct {
 
 var _ session.Store = (*sessionStore)(nil)
 
-func newSessionStore(c *conn, name string, cfg jetstream.StreamConfig, lifetime time.Duration) *sessionStore {
-	return &sessionStore{bucket: newBucket(c, "session", name, cfg), lifetime: lifetime}
+func newSessionStore(c *conn, cfg jetstream.StreamConfig, lifetime time.Duration) *sessionStore {
+	return &sessionStore{bucket: newBucket(c, "session", cfg), lifetime: lifetime}
 }
 
 // StartSession passes the same context to Read and Write, but only passes

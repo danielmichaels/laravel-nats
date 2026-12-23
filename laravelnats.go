@@ -13,10 +13,10 @@
 package laravelnats
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/url"
 	"os"
 	"regexp"
 	"slices"
@@ -45,16 +45,9 @@ type Config struct {
 	// EmbeddedDir is where the shared embedded server keeps its jobs.
 	// NATS_EMBEDDED_DIR sets it, and it defaults to storage/nats.
 	EmbeddedDir string
-	// Embedded is a server in this process, such as a *server.Server from
-	// github.com/nats-io/nats-server/v2. When set, the driver connects to it
-	// without a network connection and ignores URL.
-	Embedded nats.InProcessConnProvider
 	// Queue is the connection's default queue. NATS_QUEUE sets it, and it
 	// defaults to default.
 	Queue string
-	// InboxPrefix sets the connection's reply inbox prefix. NATS_INBOX_PREFIX
-	// sets it. An empty value keeps the NATS client's default.
-	InboxPrefix string
 	// JetStreamDomain selects the JetStream domain that every feature uses,
 	// such as hub from a leaf node. NATS_JETSTREAM_DOMAIN sets it.
 	JetStreamDomain string
@@ -63,94 +56,69 @@ type Config struct {
 	// JetStreamDomain, not both.
 	JetStreamAPIPrefix string
 
-	// Token authenticates with a token. NATS_TOKEN sets it.
-	Token string
-	// User and Password authenticate with a user name and password.
-	// NATS_USER and NATS_PASSWORD set them.
-	User, Password string
-	// NKeySeed is the path of a file with a user NKey seed. NATS_NKEY_SEED
-	// sets it.
-	NKeySeed string
-	// Credentials is the path of a credentials file with a user JWT and
-	// seed, for decentralized JWT authentication. NATS_CREDS sets it.
-	Credentials string
-	// UserJWT and UserSeed are a user JWT and its NKey seed given directly
-	// rather than in a file. NATS_USER_JWT and NATS_USER_SEED set them.
-	UserJWT, UserSeed string
-
-	// TLSCA is the path of the CA certificates that verify the servers.
-	// NATS_TLS_CA sets it.
-	TLSCA string
-	// TLSCert and TLSKey are the paths of a client certificate and its key,
-	// for servers that require one or map it to a user. NATS_TLS_CERT and
-	// NATS_TLS_KEY set them.
-	TLSCert, TLSKey string
-	// TLSFirst starts the TLS handshake before the server sends its INFO,
-	// for servers with handshake_first. NATS_TLS_HANDSHAKE_FIRST sets it.
-	TLSFirst bool
-
 	// Subscriptions are the subjects that the nats:listen command handles.
 	Subscriptions []Subscription
 	// Services are named groups of subscriptions. nats:listen runs them
 	// all, with Subscriptions, and nats:listen --service=Name runs only the
 	// named service. See [Service].
 	Services []Service
-	// EventsSubjects are the subjects that the package's events stream
-	// stores, for PublishDurable, DurablePublishable events, and durable
-	// subscriptions. Use * for a token, not a {name}. Without subjects, the
-	// package creates no events stream.
-	EventsSubjects []string
-
 	// Replicas is the number of replicas of each stream and bucket that the
 	// package manages: the queue stream and its leases, the events stream,
 	// the cache and its locks, sessions and feature flags. Zero keeps the
 	// replicas of an existing stream or bucket, and gives a new one 1. Any
-	// other value is applied exactly, so it can also lower them. The
-	// Configure callback of a stream or bucket can override it.
+	// other value is applied exactly, so it can also lower them. Replicas in
+	// the configuration of a stream or bucket below override it.
 	Replicas int
 
-	// CacheBucket defaults to LARAVEL_CACHE with locks in LARAVEL_LOCKS.
-	// A custom NATS_CACHE_BUCKET uses LOCKS_<bucket>.
-	CacheBucket string
-	// SessionBucket is the key-value bucket of the nats session store.
-	// NATS_SESSION_BUCKET sets it, and it defaults to LARAVEL_SESSIONS.
-	SessionBucket string
-	// FeatureBucket is the key-value bucket of the nats feature store.
-	// NATS_FEATURE_BUCKET sets it, and it defaults to LARAVEL_FEATURES.
-	FeatureBucket string
+	// EventsStream is the package's events stream, for [PublishDurable],
+	// [DurablePublishable] events, and durable subscriptions. Set Subjects to
+	// what it stores, with * for a token, not a {name}. Without subjects, the
+	// package creates no events stream. Its Name is LARAVEL_EVENTS, and it has
+	// no limits by default, as in JetStream. It can't be sealed or turn off
+	// acknowledgements.
+	EventsStream jetstream.StreamConfig
 
-	// ConfigureEvents changes the events stream's configuration after the
-	// package fills it in from the settings above, such as to set MaxAge or
-	// MaxBytes. The stream has no limits by default, as in JetStream. Its
-	// Name defaults to LARAVEL_EVENTS. The package publishes to and
-	// provisions the stream of the final configuration. Durable publishing
-	// requires an unsealed stream with acknowledgements enabled.
-	ConfigureEvents func(*jetstream.StreamConfig)
-	// ConfigureCache changes the stream of the cache's value bucket, such as
-	// to set MaxBytes or Replicas. Set Discard to DiscardOld to evict the
-	// oldest values when the bucket is full. The store keeps one revision
-	// per key and message TTLs.
-	ConfigureCache func(*jetstream.StreamConfig)
-	// ConfigureLocks changes the stream of the cache's lock bucket,
-	// LARAVEL_LOCKS by default. The store keeps DiscardNew, so a full bucket
-	// refuses new locks and never evicts a live one, and one revision per
-	// key, so a release checks only the current owner. Leave MaxAge unset,
-	// because it removes locks before they expire.
-	ConfigureLocks func(*jetstream.StreamConfig)
-	// ConfigureSessions changes the stream of the session bucket. The store
-	// keeps message TTLs so the server expires each session.
-	ConfigureSessions func(*jetstream.StreamConfig)
-	// ConfigureFeatures changes the stream of the feature bucket.
-	ConfigureFeatures func(*jetstream.StreamConfig)
+	// QueueStream is the stream that keeps every queue's jobs. Its Name is
+	// LARAVEL_QUEUES. Its Subjects default to what QueueSubject needs. It
+	// needs work queue retention, original subjects, acknowledgements,
+	// purges, rollups and schedules.
+	QueueStream jetstream.StreamConfig
+	// QueueLeases is the bucket that keeps the reservations of jobs. The
+	// package sets its Bucket and TTL, because each queue stream needs its own
+	// reservations for 5 times queue.Lease. The bucket is LARAVEL_LEASES, or
+	// LEASES_<stream> for a QueueStream with another name.
+	QueueLeases jetstream.KeyValueConfig
+	// QueueSubject prefixes the subjects of every queue. It defaults to
+	// laravel.queues, so the default queue's jobs are on
+	// laravel.queues.jobs.default.
+	QueueSubject string
+	// QueueBlockFor is how long a worker waits for a job to be pushed when no
+	// job is available. Zero returns at once, and the worker sleeps instead.
+	// NATS_QUEUE_BLOCK_FOR sets it in seconds.
+	QueueBlockFor time.Duration
 
-	// PublishInTests makes application tests publish and send requests to the
-	// server that URL or Embedded names, and the application refuses to start
-	// its tests without one. To test messaging, use the natstest package
-	// instead, which gives each test its own server. Use PublishInTests for what
-	// natstest can't test, such as the server's permissions. With neither,
-	// publishing checks each message and sends nothing, and Request and
-	// RequestMany return errors.
-	PublishInTests bool
+	// CacheStream is the stream behind the cache's key-value bucket. As every
+	// bucket's stream, its Name is KV_ and the bucket, and the package sets its
+	// Subjects. NATS_CACHE_BUCKET sets the bucket, which defaults to
+	// LARAVEL_CACHE. Set Discard to DiscardOld to evict the oldest values when
+	// the bucket is full. It needs one message per subject and message TTLs.
+	CacheStream jetstream.StreamConfig
+	// LocksStream is the stream behind the cache's lock bucket. An empty Name
+	// follows the cache: LARAVEL_LOCKS, or LOCKS_<bucket> for another cache
+	// bucket. It needs one message per subject, message TTLs and DiscardNew,
+	// so a full bucket refuses new locks and never evicts a live one. Leave
+	// MaxAge unset, because it removes locks before they expire.
+	LocksStream jetstream.StreamConfig
+	// SessionsStream is the stream behind the session bucket.
+	// NATS_SESSION_BUCKET sets the bucket, which defaults to
+	// LARAVEL_SESSIONS. It needs message TTLs, so the server expires each
+	// session.
+	SessionsStream jetstream.StreamConfig
+	// FeaturesStream is the stream behind the feature bucket.
+	// NATS_FEATURE_BUCKET sets the bucket, which defaults to
+	// LARAVEL_FEATURES.
+	FeaturesStream jetstream.StreamConfig
+
 	// Outbox stores events and messages from Publish and PublishDurable in
 	// nats_outbox during a database transaction. Laravel publishes them in
 	// the background after commit, without a separate worker.
@@ -166,13 +134,14 @@ type Config struct {
 	// NATS_PROPAGATE_TRACES sets it.
 	PropagateTraces bool
 
-	// Queues holds the stream, subject, blocking time, and the callbacks of
-	// the queue stream and the lease bucket. NATS_QUEUE_BLOCK_FOR sets
-	// BlockFor in seconds.
-	Queues QueueOptions
-	// NATSOptions are passed to nats.Connect after the ones the package
-	// makes from the settings above, for other ways to authenticate, such
-	// as nats.UserJWT with a signing callback.
+	// NATSOptions are passed to nats.Connect after the ones that the package
+	// makes from the environment. The package reads credentials, TLS files and
+	// the inbox prefix only from the environment, such as NATS_CREDS. To set
+	// them in code, use the client's options, such as nats.UserCredentials.
+	//
+	// To use a server that runs in this process, pass nats.InProcessServer and
+	// set URL to any address, such as the server's ClientURL, so the package
+	// doesn't start its own.
 	NATSOptions []nats.Option
 }
 
@@ -192,60 +161,76 @@ func Install(configure ...func(cfg *Config)) laravel.Package {
 	return &natsPackage{configure: configure}
 }
 
-func (p *natsPackage) Register(app *laravel.Registrar) error {
-	env := app.Env()
-	cfg := Config{
-		URL:           env.String("NATS_URL", ""),
-		EmbeddedPort:  env.Int("NATS_EMBEDDED_PORT", nats.DefaultPort),
-		EmbeddedDir:   env.String("NATS_EMBEDDED_DIR", app.Config().App.StoragePath("nats")),
-		Queue:         env.String("NATS_QUEUE", "default"),
-		InboxPrefix:   env.String("NATS_INBOX_PREFIX", ""),
-		Token:         env.String("NATS_TOKEN", ""),
-		User:          env.String("NATS_USER", ""),
-		Password:      env.String("NATS_PASSWORD", ""),
-		NKeySeed:      env.String("NATS_NKEY_SEED", ""),
-		Credentials:   env.String("NATS_CREDS", ""),
-		UserJWT:       env.String("NATS_USER_JWT", ""),
-		UserSeed:      env.String("NATS_USER_SEED", ""),
-		TLSCA:         env.String("NATS_TLS_CA", ""),
-		TLSCert:       env.String("NATS_TLS_CERT", ""),
-		TLSKey:        env.String("NATS_TLS_KEY", ""),
-		TLSFirst:      env.Bool("NATS_TLS_HANDSHAKE_FIRST", false),
-		Outbox:        env.Bool("NATS_OUTBOX", false),
-		CacheBucket:   env.String("NATS_CACHE_BUCKET", "LARAVEL_CACHE"),
-		SessionBucket: env.String("NATS_SESSION_BUCKET", "LARAVEL_SESSIONS"),
-		FeatureBucket: env.String("NATS_FEATURE_BUCKET", "LARAVEL_FEATURES"),
+// defaults returns the settings from env, before the application changes
+// them. The embedded server keeps its data in dir unless env names another
+// directory.
+func defaults(env *config.Env, dir string) Config {
+	return Config{
+		URL:          env.String("NATS_URL", ""),
+		EmbeddedPort: env.Int("NATS_EMBEDDED_PORT", nats.DefaultPort),
+		EmbeddedDir:  env.String("NATS_EMBEDDED_DIR", dir),
+		Queue:        env.String("NATS_QUEUE", "default"),
+		Outbox:       env.Bool("NATS_OUTBOX", false),
 
 		JetStreamDomain:    env.String("NATS_JETSTREAM_DOMAIN", ""),
 		JetStreamAPIPrefix: env.String("NATS_JETSTREAM_API_PREFIX", ""),
 
 		PropagateTraces: env.Bool("NATS_PROPAGATE_TRACES", false),
-		Queues: QueueOptions{
-			Stream:   "LARAVEL_QUEUES",
-			Subject:  "laravel.queues",
-			BlockFor: time.Duration(env.Int("NATS_QUEUE_BLOCK_FOR", 0)) * time.Second,
+
+		EventsStream: jetstream.StreamConfig{
+			Name:      "LARAVEL_EVENTS",
+			Retention: jetstream.LimitsPolicy,
+			Storage:   jetstream.FileStorage,
 		},
+		QueueStream: jetstream.StreamConfig{
+			Name:              "LARAVEL_QUEUES",
+			Retention:         jetstream.WorkQueuePolicy,
+			Storage:           jetstream.FileStorage,
+			Duplicates:        duplicateWindow,
+			AllowRollup:       true,
+			AllowMsgSchedules: true,
+		},
+		QueueLeases:    jetstream.KeyValueConfig{TTL: 5 * queue.Lease, Storage: jetstream.FileStorage},
+		QueueSubject:   "laravel.queues",
+		QueueBlockFor:  time.Duration(env.Int("NATS_QUEUE_BLOCK_FOR", 0)) * time.Second,
+		CacheStream:    storeStream(env.String("NATS_CACHE_BUCKET", "LARAVEL_CACHE")),
+		LocksStream:    storeStream(""),
+		SessionsStream: storeStream(env.String("NATS_SESSION_BUCKET", "LARAVEL_SESSIONS")),
+		FeaturesStream: storeStream(env.String("NATS_FEATURE_BUCKET", "LARAVEL_FEATURES")),
 	}
+}
+
+func (p *natsPackage) Register(app *laravel.Registrar) error {
+	cfg := defaults(app.Env(), app.Config().App.StoragePath("nats"))
 	for _, change := range p.configure {
 		change(&cfg)
 	}
+	if err := cfg.complete(); err != nil {
+		return err
+	}
 
-	options, err := cfg.options()
+	auth, err := authentication(app.Env())
 	if err != nil {
 		return err
 	}
+	inbox := app.Env().String("NATS_INBOX_PREFIX", "")
+	options := []nats.Option{nats.Name("laravel"), nats.ErrorHandler(warn), nats.DisconnectErrHandler(disconnected), nats.ReconnectHandler(reconnected), nats.ReconnectErrHandler(refused)}
+	if inbox != "" {
+		if err := checkSubject(inbox); err != nil {
+			return fmt.Errorf("laravelnats: NATS_INBOX_PREFIX: %w", err)
+		}
+		options = append(options, nats.CustomInboxPrefix(inbox))
+	}
+	options = slices.Concat(options, auth, cfg.NATSOptions)
 	apiPrefix, err := cfg.apiPrefix()
 	if err != nil {
 		return err
 	}
 	url := cfg.URL
-	shared := cfg.URL == "" && cfg.Embedded == nil
+	shared := cfg.URL == ""
 	var e *embedded
-	if cfg.PublishInTests && !cfg.namesServer() && app.Config().App.Env == config.Testing {
-		return errors.New("laravelnats: Config.PublishInTests needs a server, or tests could publish to a development server: remove it and use natstest, or set Config.Embedded, or NATS_URL with a host in each address")
-	}
 	if shared {
-		if cfg.authenticates() {
+		if len(auth) > 0 {
 			return errors.New("laravelnats: the embedded NATS server takes no credentials or TLS: set NATS_URL to use them")
 		}
 		e = &embedded{dir: cfg.EmbeddedDir, port: cfg.EmbeddedPort}
@@ -255,85 +240,27 @@ func (p *natsPackage) Register(app *laravel.Registrar) error {
 	c := dial(url, options...)
 	c.shared = e
 	c.apiPrefix = apiPrefix
-	c.muted = app.Config().App.Env == config.Testing && !cfg.PublishInTests
+	c.muted = app.Config().App.Env == config.Testing
 	c.outbox = cfg.Outbox
 	c.propagateTraces = cfg.PropagateTraces
-	c.events = jetstream.StreamConfig{
-		Name:      "LARAVEL_EVENTS",
-		Subjects:  cfg.EventsSubjects,
-		Retention: jetstream.LimitsPolicy,
-		Storage:   jetstream.FileStorage,
-		Replicas:  cfg.Replicas,
-	}
-	if cfg.ConfigureEvents != nil {
-		cfg.ConfigureEvents(&c.events)
-		requireAcknowledgements(&c.events)
-	}
-	for _, subject := range c.events.Subjects {
-		if strings.ContainsAny(subject, "{}") {
-			return fmt.Errorf("laravelnats: the events stream %s can't store %q: use * for a token, not a {name}", c.events.Name, subject)
-		}
-	}
-	d := newDriver(c, cfg.Queues, cfg.Replicas)
-	cache := storeStream(cfg.CacheBucket, cfg.Replicas)
-	lockBucket := "LOCKS_" + cfg.CacheBucket
-	if cfg.CacheBucket == "LARAVEL_CACHE" {
-		lockBucket = "LARAVEL_LOCKS"
-	}
-	locks := storeStream(lockBucket, cfg.Replicas)
-	sessions := storeStream(cfg.SessionBucket, cfg.Replicas)
-	features := storeStream(cfg.FeatureBucket, cfg.Replicas)
-	if cfg.ConfigureCache != nil {
-		cfg.ConfigureCache(&cache)
-	}
-	if cfg.ConfigureLocks != nil {
-		cfg.ConfigureLocks(&locks)
-	}
-	if cfg.ConfigureSessions != nil {
-		cfg.ConfigureSessions(&sessions)
-	}
-	if cfg.ConfigureFeatures != nil {
-		cfg.ConfigureFeatures(&features)
-	}
-	if c.events.Name == d.stream.Name {
-		return fmt.Errorf("laravelnats: the queue stream and the events stream are both %q: use separate streams", d.stream.Name)
-	}
-	streams := map[string]string{d.stream.Name: "the queue stream", c.events.Name: "the events stream"}
-	buckets := map[string]string{}
-	for _, bucket := range []struct{ variable, name, stream string }{
-		{"the lease bucket of the queue stream", d.leases.Bucket, "KV_" + d.leases.Bucket},
-		{"NATS_CACHE_BUCKET", cfg.CacheBucket, cache.Name},
-		{"the lock bucket of NATS_CACHE_BUCKET", lockBucket, locks.Name},
-		{"NATS_SESSION_BUCKET", cfg.SessionBucket, sessions.Name},
-		{"NATS_FEATURE_BUCKET", cfg.FeatureBucket, features.Name},
-	} {
-		if !bucketName.MatchString(bucket.name) {
-			return fmt.Errorf("laravelnats: %s is %q: use letters, digits, - and _", bucket.variable, bucket.name)
-		}
-		if other, ok := buckets[bucket.name]; ok {
-			return fmt.Errorf("laravelnats: %s and %s are both the bucket %q: give each store its own bucket", other, bucket.variable, bucket.name)
-		}
-		if other, ok := streams[bucket.stream]; ok {
-			return fmt.Errorf("laravelnats: %s and %s both use stream %q: give each store its own bucket", other, bucket.variable, bucket.stream)
-		}
-		buckets[bucket.name], streams[bucket.stream] = bucket.variable, bucket.variable
-	}
-	d.embedded = shared || cfg.Embedded != nil
+	c.events = cfg.EventsStream
+	d := newDriver(c, cfg)
+	d.embedded = shared
 	d.production = app.Config().App.Env == config.Production
 	app.QueueConnection("nats", queue.Connection{Driver: d, Queue: cfg.Queue})
 	// Laravel closes only the drivers of queue connections, each once, and an
 	// application can replace nats. This one keeps the driver registered, so
 	// the shared connection always closes.
 	app.QueueConnection("nats-shutdown", queue.Connection{Driver: d, Queue: cfg.Queue})
-	app.CacheStore("nats", newCacheStore(c, cfg.CacheBucket, lockBucket, app.Config().Cache.Prefix, cache, locks))
-	store := newSessionStore(c, cfg.SessionBucket, sessions, app.Config().Session.Lifetime)
+	app.CacheStore("nats", newCacheStore(c, app.Config().Cache.Prefix, cfg.CacheStream, cfg.LocksStream))
+	store := newSessionStore(c, cfg.SessionsStream, app.Config().Session.Lifetime)
 	app.SessionStore("nats", store)
 	if app.Config().Session.Driver == "nats" {
 		app.Middleware(func(m *laravel.Middleware) {
 			m.Web.Prepend(web.MiddlewareFunc(store.trackRevision))
 		})
 	}
-	app.FeatureStore("nats", newFeatureStore(c, cfg.FeatureBucket, features))
+	app.FeatureStore("nats", newFeatureStore(c, cfg.FeaturesStream))
 	app.Services(c)
 	app.Listeners(laravel.ListenAtDispatch(c.publishEvent), laravel.ListenAtDispatch(c.publishDurableEvent))
 	if cfg.Outbox {
@@ -348,6 +275,104 @@ func (p *natsPackage) Register(app *laravel.Registrar) error {
 	app.Commands(listen)
 
 	return nil
+}
+
+// complete fills in the names, subjects and replicas that follow from other
+// settings, and refuses streams that the package can't work with.
+func (cfg *Config) complete() error {
+	leases, locks := "LEASES_"+cfg.QueueStream.Name, "KV_LOCKS_"+strings.TrimPrefix(cfg.CacheStream.Name, "KV_")
+	if cfg.QueueStream.Name == "LARAVEL_QUEUES" {
+		leases = "LARAVEL_LEASES"
+	}
+	if cfg.CacheStream.Name == "KV_LARAVEL_CACHE" {
+		locks = "KV_LARAVEL_LOCKS"
+	}
+	cfg.QueueLeases.Bucket = cmp.Or(cfg.QueueLeases.Bucket, leases)
+	cfg.LocksStream.Name = cmp.Or(cfg.LocksStream.Name, locks)
+	if cfg.QueueStream.Subjects == nil {
+		cfg.QueueStream.Subjects = []string{cfg.QueueSubject + ".>"}
+	}
+	for _, replicas := range []*int{
+		&cfg.EventsStream.Replicas, &cfg.QueueStream.Replicas, &cfg.QueueLeases.Replicas, &cfg.CacheStream.Replicas,
+		&cfg.LocksStream.Replicas, &cfg.SessionsStream.Replicas, &cfg.FeaturesStream.Replicas,
+	} {
+		*replicas = cmp.Or(*replicas, cfg.Replicas)
+	}
+
+	for _, subject := range cfg.EventsStream.Subjects {
+		if strings.ContainsAny(subject, "{}") {
+			return fmt.Errorf("laravelnats: the events stream %s can't store %q: use * for a token, not a {name}", cfg.EventsStream.Name, subject)
+		}
+	}
+	q, l := cfg.QueueStream, cfg.QueueLeases
+	errs := []error{
+		acknowledges(cfg.EventsStream),
+		writable(q),
+		require(q.Name, "Retention", q.Retention, jetstream.WorkQueuePolicy),
+		require(q.Name, "AllowMsgSchedules", q.AllowMsgSchedules, true),
+		require(q.Name, "AllowRollup", q.AllowRollup, true),
+		require(l.Bucket, "Bucket", l.Bucket, leases),
+		require(l.Bucket, "TTL", l.TTL, 5*queue.Lease),
+		require(cfg.LocksStream.Name, "Discard", cfg.LocksStream.Discard, jetstream.DiscardNew),
+	}
+	used := map[string]string{}
+	for _, s := range []struct {
+		setting string
+		stream  jetstream.StreamConfig
+	}{
+		{"EventsStream", cfg.EventsStream},
+		{"QueueStream", q},
+		{"QueueLeases", jetstream.StreamConfig{Name: "KV_" + l.Bucket}},
+		{"CacheStream (NATS_CACHE_BUCKET)", cfg.CacheStream},
+		{"LocksStream", cfg.LocksStream},
+		{"SessionsStream (NATS_SESSION_BUCKET)", cfg.SessionsStream},
+		{"FeaturesStream (NATS_FEATURE_BUCKET)", cfg.FeaturesStream},
+	} {
+		if other, ok := used[s.stream.Name]; ok {
+			errs = append(errs, fmt.Errorf("laravelnats: %s and %s both use the stream %q: give each its own", other, s.setting, s.stream.Name))
+		}
+		used[s.stream.Name] = s.setting
+	}
+	for i, s := range []jetstream.StreamConfig{cfg.CacheStream, cfg.LocksStream, cfg.SessionsStream, cfg.FeaturesStream} {
+		if name, ok := strings.CutPrefix(s.Name, "KV_"); !ok || !bucketName.MatchString(name) {
+			errs = append(errs, fmt.Errorf("laravelnats: %q can't be the stream of a bucket: use KV_ and a name of letters, digits, - and _", s.Name))
+		}
+		if s.Subjects != nil {
+			errs = append(errs, fmt.Errorf("laravelnats: the package sets the subjects of the stream %s: leave Subjects empty", s.Name))
+		}
+		errs = append(errs, writable(s), require(s.Name, "Retention", s.Retention, jetstream.LimitsPolicy))
+		if i < 2 {
+			errs = append(errs, require(s.Name, "MaxMsgsPerSubject", s.MaxMsgsPerSubject, 1))
+		}
+		if i < 3 {
+			errs = append(errs, require(s.Name, "AllowMsgTTL", s.AllowMsgTTL, true))
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+// require returns an error unless a stream's field has the value that the
+// package needs.
+func require[T comparable](stream, field string, got, want T) error {
+	if got == want {
+		return nil
+	}
+
+	return fmt.Errorf("laravelnats: %s needs %s to be %v, not %v", stream, field, want, got)
+}
+
+func acknowledges(s jetstream.StreamConfig) error {
+	return errors.Join(require(s.Name, "NoAck", s.NoAck, false), require(s.Name, "Sealed", s.Sealed, false))
+}
+
+func writable(s jetstream.StreamConfig) error {
+	return errors.Join(
+		acknowledges(s),
+		require(s.Name, "SubjectTransform", s.SubjectTransform, nil),
+		require(s.Name, "DenyPurge", s.DenyPurge, false),
+		require(s.Name, "DiscardNewPerSubject", s.DiscardNewPerSubject, false),
+	)
 }
 
 // apiPrefix returns the prefix of the JetStream API without a trailing dot,
@@ -374,49 +399,23 @@ func (cfg Config) apiPrefix() (string, error) {
 	return prefix, nil
 }
 
-// namesServer reports whether cfg names each server that the client can
-// connect to. For an address without a host, and for a list with only blank
-// entries, the client connects to this machine, on port 4222 by default.
-func (cfg Config) namesServer() bool {
-	if cfg.Embedded != nil {
-		return true
-	}
-	named := false
-	for address := range strings.SplitSeq(cfg.URL, ",") {
-		address = strings.TrimSpace(address)
-		if address == "" {
-			continue
-		}
-		if !strings.Contains(address, "://") {
-			address = "nats://" + address
-		}
-		// The client refuses an address that doesn't parse.
-		if u, err := url.Parse(address); err == nil && u.Hostname() == "" {
-			return false
-		}
-		named = true
-	}
+// authentication returns the connection options for the credentials and TLS
+// settings in env, or an error that names the variables to fix.
+func authentication(env *config.Env) ([]nats.Option, error) {
+	token := env.String("NATS_TOKEN", "")
+	user, password := env.String("NATS_USER", ""), env.String("NATS_PASSWORD", "")
+	seed, creds := env.String("NATS_NKEY_SEED", ""), env.String("NATS_CREDS", "")
+	userJWT, userSeed := env.String("NATS_USER_JWT", ""), env.String("NATS_USER_SEED", "")
+	ca := env.String("NATS_TLS_CA", "")
+	cert, key := env.String("NATS_TLS_CERT", ""), env.String("NATS_TLS_KEY", "")
 
-	return named
-}
-
-// authenticates reports whether cfg sets credentials or TLS.
-func (cfg Config) authenticates() bool {
-	return cfg.Token != "" || cfg.User != "" || cfg.Password != "" || cfg.NKeySeed != "" ||
-		cfg.Credentials != "" || cfg.UserJWT != "" || cfg.UserSeed != "" ||
-		cfg.TLSCA != "" || cfg.TLSCert != "" || cfg.TLSKey != "" || cfg.TLSFirst
-}
-
-// options returns the connection options for the settings, or an error
-// that names the settings to fix.
-func (cfg Config) options() ([]nats.Option, error) {
 	var ways []string
 	for way, set := range map[string]bool{
-		"NATS_TOKEN":                       cfg.Token != "",
-		"NATS_USER and NATS_PASSWORD":      cfg.User != "" || cfg.Password != "",
-		"NATS_NKEY_SEED":                   cfg.NKeySeed != "",
-		"NATS_CREDS":                       cfg.Credentials != "",
-		"NATS_USER_JWT and NATS_USER_SEED": cfg.UserJWT != "" || cfg.UserSeed != "",
+		"NATS_TOKEN":                       token != "",
+		"NATS_USER and NATS_PASSWORD":      user != "" || password != "",
+		"NATS_NKEY_SEED":                   seed != "",
+		"NATS_CREDS":                       creds != "",
+		"NATS_USER_JWT and NATS_USER_SEED": userJWT != "" || userSeed != "",
 	} {
 		if set {
 			ways = append(ways, way)
@@ -426,19 +425,16 @@ func (cfg Config) options() ([]nats.Option, error) {
 	switch {
 	case len(ways) > 1:
 		return nil, fmt.Errorf("laravelnats: set only one way to authenticate, not %q", ways)
-	case (cfg.User == "") != (cfg.Password == ""):
+	case (user == "") != (password == ""):
 		return nil, errors.New("laravelnats: set both NATS_USER and NATS_PASSWORD")
-	case (cfg.UserJWT == "") != (cfg.UserSeed == ""):
+	case (userJWT == "") != (userSeed == ""):
 		return nil, errors.New("laravelnats: set both NATS_USER_JWT and NATS_USER_SEED")
-	case (cfg.TLSCert == "") != (cfg.TLSKey == ""):
+	case (cert == "") != (key == ""):
 		return nil, errors.New("laravelnats: set both NATS_TLS_CERT and NATS_TLS_KEY")
 	}
 	for name, path := range map[string]string{
-		"NATS_CREDS":     cfg.Credentials,
-		"NATS_NKEY_SEED": cfg.NKeySeed,
-		"NATS_TLS_CA":    cfg.TLSCA,
-		"NATS_TLS_CERT":  cfg.TLSCert,
-		"NATS_TLS_KEY":   cfg.TLSKey,
+		"NATS_CREDS": creds, "NATS_NKEY_SEED": seed,
+		"NATS_TLS_CA": ca, "NATS_TLS_CERT": cert, "NATS_TLS_KEY": key,
 	} {
 		if path == "" {
 			continue
@@ -448,43 +444,34 @@ func (cfg Config) options() ([]nats.Option, error) {
 		}
 	}
 
-	options := []nats.Option{nats.Name("laravel"), nats.ErrorHandler(warn), nats.DisconnectErrHandler(disconnected), nats.ReconnectHandler(reconnected), nats.ReconnectErrHandler(refused)}
-	if cfg.InboxPrefix != "" {
-		if err := checkSubject(cfg.InboxPrefix); err != nil {
-			return nil, fmt.Errorf("laravelnats: NATS_INBOX_PREFIX: %w", err)
-		}
-		options = append(options, nats.CustomInboxPrefix(cfg.InboxPrefix))
-	}
-	if cfg.Embedded != nil {
-		options = append(options, nats.InProcessServer(cfg.Embedded))
-	}
+	var options []nats.Option
 	switch {
-	case cfg.Token != "":
-		options = append(options, nats.Token(cfg.Token))
-	case cfg.User != "":
-		options = append(options, nats.UserInfo(cfg.User, cfg.Password))
-	case cfg.NKeySeed != "":
-		option, err := nats.NkeyOptionFromSeed(cfg.NKeySeed)
+	case token != "":
+		options = append(options, nats.Token(token))
+	case user != "":
+		options = append(options, nats.UserInfo(user, password))
+	case seed != "":
+		option, err := nats.NkeyOptionFromSeed(seed)
 		if err != nil {
 			return nil, fmt.Errorf("laravelnats: NATS_NKEY_SEED: %w", err)
 		}
 		options = append(options, option)
-	case cfg.Credentials != "":
-		options = append(options, nats.UserCredentials(cfg.Credentials))
-	case cfg.UserJWT != "":
-		options = append(options, nats.UserJWTAndSeed(cfg.UserJWT, cfg.UserSeed))
+	case creds != "":
+		options = append(options, nats.UserCredentials(creds))
+	case userJWT != "":
+		options = append(options, nats.UserJWTAndSeed(userJWT, userSeed))
 	}
-	if cfg.TLSCA != "" {
-		options = append(options, nats.RootCAs(cfg.TLSCA))
+	if ca != "" {
+		options = append(options, nats.RootCAs(ca))
 	}
-	if cfg.TLSCert != "" {
-		options = append(options, nats.ClientCert(cfg.TLSCert, cfg.TLSKey))
+	if cert != "" {
+		options = append(options, nats.ClientCert(cert, key))
 	}
-	if cfg.TLSFirst {
+	if env.Bool("NATS_TLS_HANDSHAKE_FIRST", false) {
 		options = append(options, nats.TLSHandshakeFirst())
 	}
 
-	return append(options, cfg.NATSOptions...), nil
+	return options, nil
 }
 
 // disconnected logs a lost connection. The error is nil when the application

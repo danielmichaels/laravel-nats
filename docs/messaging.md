@@ -79,7 +79,7 @@ err := event.Dispatch(ctx, Shipped{ID: "7", Grams: 300}) // publishes to orders.
 
 **`MustPattern` checks the tags when the app starts**, and panics when `Shipped` has no field for a token. You can also return the string `"orders.{id}.shipped"` from `PublishOn`, but then a missing tag fails only when you dispatch the event. The values are always checked when you publish.
 
-Exactly one exported string or integer field must have the tag. An embedded struct can hold it, even if the outer struct has a field with the same Go name. A field with `json:"-"` fills the subject and stays out of the body. Publishing can read a field through an embedded pointer if it isn't nil. `NewPattern` and `MustPattern` require an embedded value instead, so `Params` can fill the field in a zero value.
+Exactly one exported string or integer field must have the tag. An embedded struct can hold it, even if the outer struct has a field with the same Go name. A field with `json:"-"` fills the subject and stays out of the body. Publishing can read a field through an embedded pointer if it isn't nil. `MustPattern` requires an embedded value instead, so `Params` can fill the field in a zero value.
 
 The publish fails with an error that wraps `nats.ErrBadSubject` for a nil event pointer, a missing or duplicate tag, or an invalid token such as `""`, `7.eu` or `7 8`. Joining strings instead would send the ID `7.eu` to `orders.7.eu.shipped`. Return `""` from `PublishOn` only to skip the publish on purpose.
 
@@ -99,23 +99,24 @@ A subject or encoding error fails the dispatch before commit and stops later lis
 
 To publish a message that isn't an event, call `laravelnats.Publish(ctx, "audit.login", v)` for a core publish, or `laravelnats.PublishDurable(ctx, "payments.refunded", v)` for a JetStream publish.
 
-`Publish`, `PublishDurable`, `Request` and `RequestMany` accept `WithHeader` for one value or `WithHeaders` for a `nats.Header`. `WithHeaders` copies the values when you create the option, so you can reuse it even if the original map changes. Both publish functions also accept `WithMessageID`:
+`Publish`, `PublishDurable`, `Request` and `RequestMany` accept `WithHeader`. Repeat it for more headers. Both publish functions also accept `WithMessageID`:
 
 ```go
 return laravelnats.PublishDurable(ctx, "payments.refunded", refund,
-	laravelnats.WithHeaders(nats.Header{"X-Trace": {traceID}, "X-Tag": {"billing", "refund"}}),
+	laravelnats.WithHeader("X-Trace", traceID),
 	laravelnats.WithMessageID(refundID),
 )
 ```
 
 Header names are case-sensitive. Repeating a name appends values in order. `Nats-Msg-Id` takes one non-empty value without spaces around it, and each JetStream expectation takes one non-empty value. In a `Subscribe`, `Reply` or `ReplyMany` handler, or a listener for an incoming `Event`, call `laravelnats.MessageFrom(ctx)` to read the incoming subject and headers, such as `m.Header.Get("X-Trace")`. Use `Values` to read all values for a name. Treat the headers as read-only. In a durable subscription, `m.Metadata` holds the JetStream metadata, such as the stream sequence and the delivery count.
 
-`PublishDurable` can check the stream before it stores a message. For example, to publish only if nobody has updated this order since you read it:
+### Publish only if the stream hasn't changed
+
+`PublishDurable` sends JetStream's [expectation headers](https://docs.nats.io/nats-concepts/jetstream/headers), and the stream refuses the message when one doesn't match. For example, to publish only if nobody has updated this order since you read it:
 
 ```go
 err := laravelnats.PublishDurable(ctx, "orders.123", order,
-	laravelnats.WithExpectStream("ORDERS"),
-	laravelnats.WithExpectLastSequencePerSubject(lastSeq),
+	laravelnats.WithHeader(jetstream.ExpectedLastSubjSeqHeader, strconv.FormatUint(lastSeq, 10)),
 )
 if errors.Is(err, laravelnats.ErrConflict) {
 	return reloadOrder(ctx)
@@ -123,26 +124,41 @@ if errors.Is(err, laravelnats.ErrConflict) {
 return err
 ```
 
-Use the stream sequence of the last message on that subject, not a message count. Zero requires that the subject has no messages. `WithExpectLastSequenceForSubject(seq, subject)` checks another subject in the same stream. `WithExpectLastSequence(seq)` and `WithExpectLastMsgID(id)` check the last message across the whole stream. If JetStream rejects an expectation, `errors.As` can still recover the `*jetstream.APIError`.
+Use the stream sequence of the last message on that subject, not a message count. Zero requires that the subject has no messages. In a durable handler, `MessageFrom(ctx).Metadata.Sequence.Stream` holds the sequence of the message. If JetStream rejects an expectation, `errors.As` can still recover the `*jetstream.APIError`.
 
-Get the sequence from `laravelnats.LastSequence(ctx, "orders.123")`, which returns 0 when the subject has no messages, or from `MessageFrom(ctx).Metadata.Sequence.Stream` in a durable handler. To chain writes without reading again, pass `WithAck(&ack)` and use `ack.Sequence` as the expectation of the next publish:
+To read the last sequence, or to get the acknowledgement of a publish, use the [native client](configuration.md#access-the-connection). It takes encoded bytes, skips the outbox, and also publishes in tests. It doesn't create the events stream:
 
 ```go
-var ack jetstream.PubAck
+js, err := laravelnats.JetStream(ctx)
+if err != nil {
+	return err
+}
+stream, err := js.Stream(ctx, "ORDERS")
+if err != nil {
+	return err
+}
+var seq uint64
+last, err := stream.GetLastMsgForSubject(ctx, "orders.123")
+switch {
+case err == nil:
+	seq = last.Sequence
+case !errors.Is(err, jetstream.ErrMsgNotFound):
+	return err
+}
 for _, change := range changes {
-	if err := laravelnats.PublishDurable(ctx, "orders.123", change,
-		laravelnats.WithExpectLastSequencePerSubject(seq),
-		laravelnats.WithAck(&ack),
-	); err != nil {
+	ack, err := js.Publish(ctx, "orders.123", change, jetstream.WithExpectLastSequencePerSubject(seq))
+	if err != nil {
 		return err
 	}
 	seq = ack.Sequence
 }
 ```
 
-The expectations and `WithAck` don't compile with core `Publish`, which also refuses the equivalent NATS headers. Inside an [outbox](outbox.md) transaction, `PublishDurable` accepts only `WithExpectStream`. It rejects sequence and last message ID checks before writing a row because the caller can't handle a conflict after commit. It rejects `WithAck` too, because nothing is published before the commit. The outbox applies the same rules to the equivalent headers. Unsupported options and headers return an error that wraps `nats.ErrInvalidArg`.
+Core `Publish` refuses the expectation headers. Inside an [outbox](outbox.md) transaction, `PublishDurable` accepts only `jetstream.ExpectedStreamHeader`. It rejects the others before writing a row, because the caller can't handle a conflict after commit. These errors wrap `nats.ErrInvalidArg`.
 
-In tests, which run with `APP_ENV=testing`, publishing checks the subject and encodes the message, but sends nothing, so tests need no NATS server. An invalid subject, or a value that can't be encoded, fails as it does in production. `LastSequence` returns an error instead, because it has no sequence to give. To publish and handle messages in a test, use [`natstest`](testing.md), which runs a real server inside the test.
+### Publish in tests
+
+In tests, which run with `APP_ENV=testing`, publishing checks the subject and encodes the message, but sends nothing, so tests need no NATS server. An invalid subject, or a value that can't be encoded, fails as it does in production. `Request` and `RequestMany` return an error, because nothing can answer. To publish and handle messages in a test, use [`natstest`](testing.md), which runs a real server inside the test.
 
 [examples/events](../examples/events) runs core publishes, and [examples/stream](../examples/stream) runs durable ones.
 
@@ -166,17 +182,14 @@ Check `nats consumer info <stream> <name>` before deploying. Use the full existi
 
 **A message that fails its last try stays in the stream.** v0.8.0 terminated it. If you collect dead letters, read the `MAX_DELIVERIES` advisory as well as `MSG_TERMINATED`.
 
-**The events stream has no age limit, and deduplicates for 2 minutes.** v0.8.0 deleted events after 7 days and dropped repeated message IDs for 5 minutes. An existing stream loses the old values when v0.9.0 first sets it up. To keep them, add `s.MaxAge` and `s.Duplicates` to the `ConfigureEvents` callback that sets your subjects. A second callback replaces the first:
+**The events stream has no age limit, and deduplicates for 2 minutes.** v0.8.0 deleted events after 7 days and dropped repeated message IDs for 5 minutes. An existing stream loses the old values when v0.9.0 first sets it up. To keep them, set both:
 
 ```go
-cfg.ConfigureEvents = func(s *jetstream.StreamConfig) {
-	s.Subjects = []string{"payments.>"} // your existing settings
-	s.MaxAge = 7 * 24 * time.Hour
-	s.Duplicates = 5 * time.Minute
-}
+cfg.EventsStream.MaxAge = 7 * 24 * time.Hour
+cfg.EventsStream.Duplicates = 5 * time.Minute
 ```
 
-**If the events stream has `Sources`, set `s.Duplicates`.** NATS gives such a stream no default window, so without it the stream stores every repeated message ID.
+**If the events stream has `Sources`, set `Duplicates`.** NATS gives such a stream no default window, so without it the stream stores every repeated message ID.
 
 During a rolling upgrade, a v0.8.0 process that sets up the stream restores its 7-day limit and deletes older events.
 
@@ -208,11 +221,9 @@ func ForgetPrice(ctx context.Context, e PriceUpdated) error {
 }
 ```
 
-An event that `Event` dispatches must not publish to a subject the subscription receives, or it would receive itself forever. The listener checks the event's zero value at startup and each decoded event against the incoming subject before dispatch.
+**An event that came from NATS isn't published again**, even if its type has `PublishOn` or `PublishDurableOn`. So two applications can share a package of events: one dispatches `events.OrderPaid`, and the other receives it with `Event[events.OrderPaid]("orders.paid")`. Other events that its listeners dispatch are published as usual. To forward the event itself to another subject, call `laravelnats.Publish` in a listener.
 
-Another reader can change a JetStream consumer's filters while the listener runs. Before dispatching an event that would publish to a different subject, the listener asks JetStream for the current filters. If a filter matches or the consumer has no filters, the listener also checks the stream's subjects when available. For example, a consumer filtered to `regions.>` can safely publish to `regions.eu.moved` if its stream stores only `regions.*.planned`. If either request fails, the listener follows the consumer's retry policy instead of dispatching the event.
-
-An event with a [named token](#put-event-fields-in-the-subject), such as `orders.{id}.shipped`, is refused at startup when the subscription receives every subject of the pattern. When it receives only some, such as `orders.7.*`, the listener rejects each message that would publish back to it. It also rejects a message whose fields can't fill the subject.
+**An application that both dispatches an event and receives it runs its listeners twice**, once where it dispatches the event and once in `nats:listen`. To run them only once, receive the subject with `Subscribe` and a handler that dispatches no event, or leave the subscription out. In a listener, `MessageFrom(ctx)` reports whether the event came from NATS.
 
 The `nats:listen` command runs the subscriptions. `laravel dev` doesn't start it, so run it in another terminal, next to the web server and the queue worker, and restart it after you change its code:
 
@@ -278,7 +289,7 @@ if err != nil {
 
 `Build` rejects empty tokens, dots, wildcards, braces, whitespace and control characters. **It can't tell a missing integer from `0`**, so set every field. A pattern can't contain anonymous wildcards. `Request` and `RequestMany` do not fill tokens. They refuse a subject with braces, so a pattern can't reach a handler as if it were a value. The events stream takes native subjects, such as `billing.*.paid`, and the app refuses to start when one has braces.
 
-Share the pattern between callers and listeners: register `invoices.String()` and read `invoices.Params(ctx)` in the handler. `Params` fills only the tagged fields. `MustPattern` panics on an invalid declaration, such as a name without a field or a tag that the pattern doesn't name. `NewPattern` returns the error.
+Share the pattern between callers and listeners: register `invoices.String()` and read `invoices.Params(ctx)` in the handler. `Params` fills only the tagged fields. `MustPattern` panics on an invalid declaration, such as a name without a field or a tag that the pattern doesn't name.
 
 Return an error from `Params` as it is. An invalid token, such as `07` or a number too large for the field, is already marked with `Reject`. A subscription to a different pattern is a mistake in the listener, so its error is not. Use string fields for identifiers that must retain their spelling. See a [typed credit contract](application.md#layout-2-let-a-native-client-call-billing) for a full example.
 
@@ -399,13 +410,11 @@ Core subscriptions deliver at most once.
 
 ## Durable subscriptions
 
-To resume after downtime, add `Durable` to your subscription. Set the subjects in `ConfigureEvents` if the application manages the stream.
+To resume after downtime, add `Durable` to your subscription. Set the subjects in `EventsStream` if the application manages the stream.
 
 ```go
 laravelnats.Install(func(cfg *laravelnats.Config) {
-	cfg.ConfigureEvents = func(s *jetstream.StreamConfig) {
-		s.Subjects = []string{"payments.>"}
-	}
+	cfg.EventsStream.Subjects = []string{"payments.>"}
 	cfg.Subscriptions = []laravelnats.Subscription{
 		laravelnats.Event[events.PaymentReceived]("payments.received").Durable("payments"),
 	}
@@ -425,7 +434,7 @@ laravelnats.Subscribe("orders.>", AuditOrder).Durable("audit").Stream("ORDERS_US
 
 ### Bind to an existing consumer
 
-Use `Bind` when another team owns the consumer. Leave the stream's subjects out of `ConfigureEvents` and `EventsSubjects` if that team also manages the stream.
+Use `Bind` when another team owns the consumer. Leave the stream's subjects out of `EventsStream` if that team also manages the stream.
 
 ```go
 laravelnats.Subscribe("payments.received", RecordPayment).Bind("PAYMENTS", "ledger").Concurrency(4),
@@ -552,10 +561,8 @@ laravelnats.Event[events.PaymentReceived]("payments.received").Durable("payments
 Retention belongs to the JetStream stream, not the subscription. Core NATS has no retention. Choose a policy when creating a stream:
 
 ```go
-cfg.ConfigureEvents = func(s *jetstream.StreamConfig) {
-	s.Subjects = []string{"images.uploaded"}
-	s.Retention = jetstream.WorkQueuePolicy
-}
+cfg.EventsStream.Subjects = []string{"images.uploaded"}
+cfg.EventsStream.Retention = jetstream.WorkQueuePolicy
 cfg.Subscriptions = []laravelnats.Subscription{
 	laravelnats.Subscribe("images.uploaded", ResizeImage).Durable("images"),
 }
@@ -569,24 +576,22 @@ cfg.Subscriptions = []laravelnats.Subscription{
 
 Stream age, size and count limits still apply to all three policies. `Queue("images")` only distributes live Core NATS messages. It does not store work.
 
-Set `s.Subjects` in `ConfigureEvents` to manage `LARAVEL_EVENTS`. Use `s.Name` for another name. The application can add subjects to an existing stream with that name and replace its limits if the retention policy and subject transform match. It keeps subjects that you did not declare, so a rolling deploy or another application does not lose events. Two processes that change the subjects at the same moment can still overwrite each other, so start one process first when you add a subject. Applications that share a stream also overwrite its limits, so use a separate name for each application. A durable publish to a managed subject fails if another stream receives it.
+Set `EventsStream.Subjects` to manage `LARAVEL_EVENTS`. Set `EventsStream.Name` for another name. The application can add subjects to an existing stream with that name and replace its limits if the retention policy and subject transform match. It keeps subjects that you did not declare, so a rolling deploy or another application does not lose events. Two processes that change the subjects at the same moment can still overwrite each other, so start one process first when you add a subject. Applications that share a stream also overwrite its limits, so use a separate name for each application. A durable publish to a managed subject fails if another stream receives it.
 
-Each process applies the configuration when `nats:listen` starts or on the first durable publish to the managed stream. Lowering `s.MaxAge` deletes older messages then.
+Each process applies the configuration when `nats:listen` starts or on the first durable publish to the managed stream. Lowering `MaxAge` deletes older messages then.
 
 **The events stream has no age, size or count limit by default, as in JetStream.** It grows until the server or account runs out of JetStream storage, and then durable publishes fail. In production, set a limit. For example, to keep a week of events:
 
 ```go
-cfg.ConfigureEvents = func(s *jetstream.StreamConfig) {
-	s.Subjects = []string{"payments.>"}
-	s.MaxAge = 7 * 24 * time.Hour
-}
+cfg.EventsStream.Subjects = []string{"payments.>"}
+cfg.EventsStream.MaxAge = 7 * 24 * time.Hour
 ```
 
-You can also set `s.MaxBytes` or `s.MaxMsgs` there.
+You can also set `MaxBytes` or `MaxMsgs` there.
 
 To read a stream that someone else owns, leave its subjects out of the managed stream. `Durable` finds it by subject, or by name with `Stream`. With no managed subjects, the package creates no events stream. The app refuses to start `nats:listen` when no stream stores a durable subscription's subject.
 
-- **`MessageID` deduplicates only within the stream's duplicate window.** The server default is 2 minutes, or the stream's age limit when that is shorter. A stream with `Sources` has no default window and stores every repeat. A repeat after the window is stored again. Set `s.Duplicates` in `ConfigureEvents` for a longer window.
+- **`MessageID` deduplicates only within the stream's duplicate window.** The server default is 2 minutes, or the stream's age limit when that is shorter. A stream with `Sources` has no default window and stores every repeat. A repeat after the window is stored again. Set `EventsStream.Duplicates` for a longer window.
 - **A stream keeps messages only up to its limits.** A consumer that is down longer than the retention period misses older messages. At a size limit, the default discard policy deletes the oldest messages.
 
 [examples/events](../examples/events) runs a durable subscription, and [examples/stream](../examples/stream) demonstrates `Durable("name").Fanout()`, start positions and event retention.
@@ -603,7 +608,7 @@ if err != nil {
 fmt.Println(reply.Value, reply.Header.Get("X-Carrier"))
 ```
 
-`Request` waits until `ctx` ends, or 5 seconds when `ctx` has no deadline. When nothing listens on the subject, it fails at once with an error that wraps `nats.ErrNoResponders`. A reply with `Nats-Service-Error` or `Nats-Service-Error-Code` returns a `*laravelnats.ServiceError` with the available code and description. In tests, `Request` returns an error unless the test uses [`natstest`](testing.md), which is recommended, or sets `cfg.PublishInTests`.
+`Request` waits until `ctx` ends, or 5 seconds when `ctx` has no deadline. When nothing listens on the subject, it fails at once with an error that wraps `nats.ErrNoResponders`. A reply with `Nats-Service-Error` or `Nats-Service-Error-Code` returns a `*laravelnats.ServiceError` with the available code and description. In tests, `Request` returns an error unless the test uses [`natstest`](testing.md).
 
 To answer requests, add a `Reply` to the subscriptions:
 

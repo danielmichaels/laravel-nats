@@ -42,51 +42,54 @@ exports: [
 
 On a leaf node or with an imported prefix, replace `$JS.API` with the new prefix in the [permissions](production.md#permissions), such as `$JS.hub.API`. The stores write keys through that prefix too, so allow `$JS.hub.API.$KV.<bucket>.>` instead of `$KV.<bucket>.>`. A connection made directly to a server in the domain keeps the original permissions.
 
-**Use different subjects in each domain.** Jobs and events are published to plain subjects, which cross a leaf node connection. If streams in both domains store `laravel.queues.>`, each stores the job and it runs twice. Set another `Queues.Subject` and other event subjects for the applications in one domain.
+**Use different subjects in each domain.** Jobs and events are published to plain subjects, which cross a leaf node connection. If streams in both domains store `laravel.queues.>`, each stores the job and it runs twice. Set another `QueueSubject` and other event subjects for the applications in one domain.
 
 ## Configure the streams
 
-Set subjects, stream names, replicas and retention in Go. Each callback runs after the package applies your `Install` settings. `cfg.Replicas` sets the initial replica count for each resource. Each callback can override it. Zero keeps the existing count or creates a new resource with one replica.
-
-| Field | Resource |
-| --- | --- |
-| `Queues.ConfigureStream` | The queue stream, `LARAVEL_QUEUES` by default. Its subjects must cover the `Queues.Subject` prefix, which defaults to `laravel.queues` |
-| `Queues.ConfigureLeases` | The queue's lease bucket, for settings such as storage limits and replicas |
-| `ConfigureEvents` | The events stream, `LARAVEL_EVENTS` by default. Set `s.Name` to rename it. |
-| `ConfigureLocks` | The [lock bucket](cache.md#how-it-maps-to-kv), `LARAVEL_LOCKS` by default. Its limits are independent of `ConfigureCache`. |
-| `ConfigureCache`, `ConfigureSessions`, `ConfigureFeatures` | The stream behind each store's bucket |
+Each stream and bucket has its native JetStream configuration in `Config`. The package fills in its defaults before your `Install` function runs, so change only what you need:
 
 ```go
 laravelnats.Install(func(cfg *laravelnats.Config) {
-	limit := func(bytes int64) func(*jetstream.StreamConfig) {
-		return func(s *jetstream.StreamConfig) { s.MaxBytes = bytes }
-	}
-	cfg.Queues.ConfigureStream = limit(2 * humanize.GiByte)
-	cfg.Queues.ConfigureLeases = func(kv *jetstream.KeyValueConfig) { kv.MaxBytes = 256 * humanize.MiByte }
-	cfg.ConfigureEvents = func(s *jetstream.StreamConfig) {
-		s.Subjects = []string{"payments.>"}
-		s.MaxBytes = humanize.GiByte
-	}
-	cfg.ConfigureCache = limit(512 * humanize.MiByte)
-	cfg.ConfigureLocks = limit(16 * humanize.MiByte)
-	cfg.ConfigureSessions = limit(512 * humanize.MiByte)
-	cfg.ConfigureFeatures = limit(64 * humanize.MiByte)
+	cfg.Replicas = 3
+	cfg.EventsStream.Subjects = []string{"payments.>"}
+	cfg.EventsStream.MaxAge = 7 * 24 * time.Hour
+	cfg.EventsStream.MaxBytes = humanize.GiByte
+	cfg.QueueStream.MaxBytes = 2 * humanize.GiByte
+	cfg.QueueLeases.MaxBytes = 256 * humanize.MiByte
+	cfg.CacheStream.MaxBytes = 512 * humanize.MiByte
+	cfg.LocksStream.MaxBytes = 16 * humanize.MiByte
+	cfg.SessionsStream.MaxBytes = 512 * humanize.MiByte
+	cfg.FeaturesStream.MaxBytes = 64 * humanize.MiByte
 })
 ```
 
-The package warns and ignores changes to required settings. Other callback settings still apply, including storage limits.
+| Field | Resource | Default name |
+| --- | --- | --- |
+| `EventsStream` | The events stream. Without `Subjects`, the package creates none | `LARAVEL_EVENTS` |
+| `QueueStream` | The stream of every queue. If you set `Subjects`, they must cover the `QueueSubject` prefix, `laravel.queues` by default | `LARAVEL_QUEUES` |
+| `QueueLeases` | The queue's lease bucket, for settings such as storage limits and replicas | `LARAVEL_LEASES` |
+| `CacheStream` | The stream behind the [value bucket](cache.md#how-it-maps-to-kv) | `KV_LARAVEL_CACHE` |
+| `LocksStream` | The stream behind the lock bucket. Its limits are independent of `CacheStream` | `KV_LARAVEL_LOCKS` |
+| `SessionsStream`, `FeaturesStream` | The streams behind the session and feature buckets | `KV_LARAVEL_SESSIONS`, `KV_LARAVEL_FEATURES` |
+
+`cfg.Replicas` sets the replicas of every resource whose own `Replicas` is zero. When both are zero, an existing resource keeps its count and a new one gets one replica.
+
+To rename a bucket, set its [environment variable](#environment-variables), or set the stream's `Name` to `KV_` and the bucket. Leave `Subjects` empty on the four store streams, because the package derives them from the name.
+
+**The application refuses to start when a setting can't work.** The error names the stream, the field and the value it needs.
 
 | Resource | Required settings |
 | --- | --- |
-| Queue, managed events and stores | `NoAck = false` and `Sealed = false` so writes can succeed and receive an acknowledgement |
+| Queue, events and stores | `NoAck = false` and `Sealed = false` so writes can succeed and receive an acknowledgement |
 | Queue and stores | No `SubjectTransform`, `DenyPurge` or `DiscardNewPerSubject`. Consumers and keys use their original subjects, clear operations need purge access and stores must replace keys. |
 | Queue | `WorkQueuePolicy`, `AllowMsgSchedules` and `AllowRollup` so jobs can wait for workers and delayed jobs can run. JetStream rejects `DiscardNew` with schedules. |
+| Queue leases | The package's `Bucket` and `TTL` |
 | Stores | `LimitsPolicy` so keys stay readable without a consumer |
 | Cache, locks and sessions | `AllowMsgTTL` so the server can expire each key |
 | Cache and locks | `MaxMsgsPerSubject = 1` so only the current revision is visible |
 | Locks | `DiscardNew` so a full bucket cannot evict live locks |
 
-The driver chooses the lease bucket after `ConfigureStream` runs. `LARAVEL_QUEUES` uses `LARAVEL_LEASES` and custom streams use `LEASES_<stream>`. Two streams can assign the same sequence number to different jobs, so sharing reservation records could cause a worker to skip a job. The driver keeps each record for 5 times `queue.Lease` to cover redelivery. If `ConfigureLeases` changes `Bucket` or `TTL`, the driver logs a warning for each changed field at construction and ignores only those changes.
+The lease bucket follows the queue stream. `LARAVEL_QUEUES` uses `LARAVEL_LEASES`, and a stream with another name uses `LEASES_<stream>`. Two streams can assign the same sequence number to different jobs, so sharing reservation records could cause a worker to skip a job. The driver keeps each record for 5 times `queue.Lease` to cover redelivery.
 
 The queue stream, lease bucket and store buckets keep their subjects. The package refuses to change an existing stream of the same name with other subjects, retention or subject transform. **The application owns the events stream by name** and can add subjects and replace its limits. It keeps subjects that you no longer declare. Use a distinct name for each application sharing an account unless they deliberately manage the same stream.
 
@@ -104,10 +107,13 @@ The embedded server listens only on loopback and takes no credentials or TLS, so
 
 In production, each process logs a warning when it uses an embedded server, because each host then has its own queue that only its own workers see. That suits a single-host app. For more than one host, set `NATS_URL`.
 
-To run a server you made yourself inside the process, pass it as `Embedded`. The driver then connects to it in memory and ignores `NATS_URL`. Laravel closes the client connection. You must stop the server yourself after `App.Close()`:
+To run a server you made yourself inside the process, pass it to the client with `nats.InProcessServer`. Set `cfg.URL` too, or the package starts its own server. The client then connects in memory and doesn't use the address. Laravel closes the client connection. You must stop the server yourself after `App.Close()`:
 
 ```go
-laravelnats.Install(func(cfg *laravelnats.Config) { cfg.Embedded = ns })
+laravelnats.Install(func(cfg *laravelnats.Config) {
+	cfg.URL = ns.ClientURL()
+	cfg.NATSOptions = append(cfg.NATSOptions, nats.InProcessServer(ns))
+})
 ```
 
 ## Access the connection
@@ -152,30 +158,66 @@ Native calls skip the outbox, and they also run in the application's tests.
 - Old and new queue workers don't see each other's reservations. A job whose lease runs out while both run can run twice.
 - With the [embedded server](#embedded-server), an updated process refuses to connect to a server that an old process runs, even with the same directory. It also refuses another application's server and your own `nats-server`. Set `NATS_EMBEDDED_PORT` or `NATS_URL` for those.
 
-These settings have new names. The old names don't compile, and the streams and buckets don't change.
+### Move your settings
+
+Each stream and bucket now has its [native configuration](#configure-the-streams) in `Config`. The old names don't compile, and the streams and buckets on the server don't change.
 
 | v0.9.0 | Now |
 | --- | --- |
+| `cfg.EventsSubjects`, `cfg.EventsMaxAge` | `cfg.EventsStream.Subjects`, `cfg.EventsStream.MaxAge` |
+| `cfg.EventsStream = "NAME"` | `cfg.EventsStream.Name = "NAME"` |
+| `cfg.CacheBucket = "NAME"` | `cfg.CacheStream.Name = "KV_NAME"`, or `NATS_CACHE_BUCKET=NAME` |
+| `cfg.SessionBucket`, `cfg.FeatureBucket` | `cfg.SessionsStream.Name` and `cfg.FeaturesStream.Name`, also with `KV_`, or their variables |
+| `cfg.ConfigureEvents`, `ConfigureCache`, `ConfigureLocks`, `ConfigureSessions`, `ConfigureFeatures` | Set the fields of `cfg.EventsStream`, `CacheStream`, `LocksStream`, `SessionsStream` and `FeaturesStream` |
+| `cfg.Driver.Stream`, `cfg.Driver.ConfigureStream` | `cfg.QueueStream.Name`, the fields of `cfg.QueueStream` |
+| `cfg.Driver.ConfigureLeases` | The fields of `cfg.QueueLeases` |
+| `cfg.Driver.Subject`, `cfg.Driver.BlockFor` | `cfg.QueueSubject`, `cfg.QueueBlockFor` |
 | `cfg.Driver.Replicas` | `cfg.Replicas` |
-| `cfg.Driver` | `cfg.Queues` |
-| `cfg.EventsStream` | `s.Name` in `ConfigureEvents` |
-| `cfg.EventsMaxAge` | `s.MaxAge` in `ConfigureEvents` |
-| `laravelnats.Options` | `laravelnats.QueueOptions` |
+| `cfg.Embedded = ns` | `nats.InProcessServer(ns)` in `cfg.NATSOptions`, with [`cfg.URL` set](#embedded-server) |
+| `cfg.PublishInTests = true` | `APP_ENV=local` in [that test's environment](testing.md#test-permissions) |
 | `*laravelnats.Package` | `laravel.Package`, returned by `laravelnats.Install` |
 
-**Move `EventsMaxAge` rather than delete it.** Without `s.MaxAge`, the events stream has no age limit. If you already set `ConfigureEvents`, add the line to that callback, because a second one replaces it.
+**Move `EventsMaxAge` rather than delete it.** Without `MaxAge`, the events stream has no age limit.
 
-Options that only `RequestMany` or `PublishDurable` accept no longer compile with `Request` or `Publish`. If you keep options in a slice, use `[]laravelnats.RequestManyOption` for `RequestMany` and `[]laravelnats.PublishDurableOption` for `PublishDurable`.
+**Settings that the package ignored with a warning now stop the application.** The error names the field to remove.
+
+The fields for credentials, TLS files and the inbox prefix are gone. Their [environment variables](production.md#authentication) stay. If you set them in code, use the client's options:
+
+| v0.9.0 | In `cfg.NATSOptions` |
+| --- | --- |
+| `cfg.Token` | `nats.Token` |
+| `cfg.User`, `cfg.Password` | `nats.UserInfo` |
+| `cfg.NKeySeed` | The option that `nats.NkeyOptionFromSeed` returns |
+| `cfg.Credentials` | `nats.UserCredentials` |
+| `cfg.UserJWT`, `cfg.UserSeed` | `nats.UserJWTAndSeed` |
+| `cfg.TLSCA` | `nats.RootCAs` |
+| `cfg.TLSCert`, `cfg.TLSKey` | `nats.ClientCert` |
+| `cfg.TLSFirst` | `nats.TLSHandshakeFirst` |
+| `cfg.InboxPrefix` | `nats.CustomInboxPrefix` |
+
+### Replace publish options
+
+| v0.9.0 | Now |
+| --- | --- |
+| `WithHeaders(headers)` | `WithHeader(name, value)`, repeated |
+| `WithExpectStream(s)`, `WithExpectLastSequence(n)`, `WithExpectLastSequencePerSubject(n)`, `WithExpectLastMsgID(id)` | `WithHeader` with `jetstream.ExpectedStreamHeader`, `ExpectedLastSeqHeader`, `ExpectedLastSubjSeqHeader` or `ExpectedLastMsgIDHeader` |
+| `WithExpectLastSequenceForSubject(n, subject)` | `WithHeader` with `ExpectedLastSubjSeqHeader`, and again with `ExpectedLastSubjSeqSubjHeader` |
+| `WithAck(&ack)` | `Publish` on the [native client](messaging.md#publish-only-if-the-stream-hasnt-changed), which returns the acknowledgement |
+| `LastSequence(ctx, subject)` | `GetLastMsgForSubject` on the native client's stream |
+
+Options that only `RequestMany` accepts no longer compile with `Request`. If you keep them in a slice, use `[]laravelnats.RequestManyOption`.
 
 ### Check your events and tests
 
 - **An event's message is fixed at dispatch.** In a transaction without the outbox, v0.9.0 built the message after the commit, so it included changes that listeners made to the event. Make those changes before you dispatch.
 - **Tests that don't send messages still check them.** An invalid subject, or a value that can't be encoded, now returns an error instead of `nil`.
-- **`PublishInTests` needs a server.** The application refuses to start its tests unless you set `NATS_URL`, `cfg.URL` or `cfg.Embedded`. To test messaging without a server of your own, use [`natstest`](testing.md) instead.
+- **An event that came from NATS isn't published again.** v0.9.0 published it if its type names another subject than the one it arrived on. To forward it, call `laravelnats.Publish` in a listener.
+- **An application can now receive an event type that it also publishes.** v0.9.0 refused to start. If the application both dispatches and receives the event, its listeners [run twice](messaging.md#handle-messages).
+- **`nats:listen` exits with an error when its connection closes for good**, such as after `nats.MaxReconnects` attempts. Run it under a supervisor that restarts it. It still reconnects without limit by default.
 
 ### Replace Subject and Params
 
-`laravelnats.Subject` and the `laravelnats.Params` map are gone, because a wrong name failed only when the code ran. Declare the pattern with a struct instead. `MustPattern` checks the names when the application starts:
+`laravelnats.Subject` and the `laravelnats.Params` map are gone, because a wrong name failed only when the code ran. Declare the pattern with a struct instead. `MustPattern` checks the names when the application starts. `NewPattern` is gone too:
 
 ```go
 // v0.9.0
@@ -203,14 +245,14 @@ To publish a message that holds the values, tag its fields and [let the publish 
 Packages: []laravel.Package{
 	laravelnats.Install(func(cfg *laravelnats.Config) {
 		cfg.Queue = "billing"
-		cfg.Queues.Stream = "JOBS"
-		cfg.Queues.Subject = "jobs"
+		cfg.QueueStream.Name = "JOBS"
+		cfg.QueueSubject = "jobs"
 		cfg.Replicas = 3
 	}),
 },
 ```
 
-Keep your existing default queue, stream name, subject prefix and replica count. **Set `cfg.Queue` or `NATS_QUEUE` to the `Queue` of your old connection.** Otherwise, jobs without a queue name go to `default`. Move queue settings to `cfg.Queues` and `Options.Replicas` to `cfg.Replicas`. That count applies to all managed resources. To change only the queue and its leases, set `Replicas` in `cfg.Queues.ConfigureStream` and `cfg.Queues.ConfigureLeases` instead.
+Keep your existing default queue, stream name, subject prefix and replica count. **Set `cfg.Queue` or `NATS_QUEUE` to the `Queue` of your old connection.** Otherwise, jobs without a queue name go to `default`. `Options.Replicas` becomes `cfg.Replicas`, which applies to all managed resources. To change only the queue and its leases, set `cfg.QueueStream.Replicas` and `cfg.QueueLeases.Replicas` instead.
 
 Set `NATS_URL` to your servers and move client options to `cfg.NATSOptions`. Laravel opens the shared connection on first use and closes it on shutdown. Use `QUEUE_CONNECTION=nats` and replace any custom connection name with `nats`.
 
