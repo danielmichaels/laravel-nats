@@ -202,7 +202,7 @@ func (c *conn) flush(ctx context.Context, row outboxRow) error {
 	msg.Header.Set(nats.MsgIdHdr, row.MsgID)
 	publish, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
-	_, err := c.send(publish, msg, row.Durable)
+	err := c.send(publish, msg, row.Durable)
 	if err == nil && !row.Durable {
 		// A core publish only buffers the message, so the row stays until
 		// the server has read it.

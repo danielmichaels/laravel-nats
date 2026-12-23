@@ -148,10 +148,10 @@ func TestDurablePublishExpectations(t *testing.T) {
 	if _, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "ORDERS", Subjects: []string{"orders.>"}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := PublishDurable(ctx, "orders.a", 1, WithExpectStream("ORDERS"), WithExpectLastSequence(0), WithMessageID("a")); err != nil {
+	if err := PublishDurable(ctx, "orders.a", 1, WithHeader(jetstream.ExpectedStreamHeader, "ORDERS"), WithHeader(jetstream.ExpectedLastSeqHeader, "0"), WithMessageID("a")); err != nil {
 		t.Fatal(err)
 	}
-	if err := PublishDurable(ctx, "orders.b", 2, WithExpectLastSequencePerSubject(0), WithExpectLastMsgID("a"), WithMessageID("b")); err != nil {
+	if err := PublishDurable(ctx, "orders.b", 2, WithHeader(jetstream.ExpectedLastSubjSeqHeader, "0"), WithHeader(jetstream.ExpectedLastMsgIDHeader, "a"), WithMessageID("b")); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range []string{
@@ -162,53 +162,36 @@ func TestDurablePublishExpectations(t *testing.T) {
 			t.Errorf("a core publish with %s returned %v", name, err)
 		}
 	}
-	for name, opt := range map[string]PublishDurableOption{
-		"stream":        WithExpectStream("OTHER"),
-		"sequence":      WithExpectLastSequence(1),
-		"subject":       WithExpectLastSequencePerSubject(2),
-		"other subject": WithExpectLastSequenceForSubject(1, "orders.b"),
-		"message ID":    WithExpectLastMsgID("a"),
+	for name, expect := range map[string]nats.Header{
+		"stream":        {jetstream.ExpectedStreamHeader: {"OTHER"}},
+		"sequence":      {jetstream.ExpectedLastSeqHeader: {"1"}},
+		"subject":       {jetstream.ExpectedLastSubjSeqHeader: {"2"}},
+		"other subject": {jetstream.ExpectedLastSubjSeqHeader: {"1"}, jetstream.ExpectedLastSubjSeqSubjHeader: {"orders.b"}},
+		"message ID":    {jetstream.ExpectedLastMsgIDHeader: {"a"}},
 	} {
-		err := PublishDurable(ctx, "orders.a", 3, opt)
+		var opts []PublishOption
+		for header, values := range expect {
+			opts = append(opts, WithHeader(header, values[0]))
+		}
+		err := PublishDurable(ctx, "orders.a", 3, opts...)
 		var apiErr *jetstream.APIError
 		if !errors.Is(err, ErrConflict) || !errors.As(err, &apiErr) {
 			t.Errorf("%s: got %v, want conflict with JetStream error", name, err)
 		}
 	}
-	if err := PublishDurable(ctx, "orders.a", 3, WithExpectLastSequence(2), WithExpectLastSequenceForSubject(2, "orders.b")); err != nil {
+	if err := PublishDurable(ctx, "orders.a", 3, WithHeader(jetstream.ExpectedLastSeqHeader, "2"),
+		WithHeader(jetstream.ExpectedLastSubjSeqHeader, "2"), WithHeader(jetstream.ExpectedLastSubjSeqSubjHeader, "orders.b")); err != nil {
 		t.Fatal(err)
-	}
-	for _, subject := range []string{"orders.a", "orders.c"} {
-		seq, err := LastSequence(ctx, subject)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var ack jetstream.PubAck
-		for range 2 {
-			if err := PublishDurable(ctx, subject, 4, WithExpectLastSequencePerSubject(seq), WithAck(&ack)); err != nil {
-				t.Fatalf("%s after sequence %d: %v", subject, seq, err)
-			}
-			seq = ack.Sequence
-		}
-		if last, err := LastSequence(ctx, subject); err != nil || last != ack.Sequence || ack.Stream != "ORDERS" {
-			t.Errorf("%s: got last sequence %d, %v, want %d from %+v", subject, last, err, ack.Sequence, ack)
-		}
-	}
-	if _, err := LastSequence(ctx, "invoices.a"); !errors.Is(err, jetstream.ErrStreamNotFound) {
-		t.Errorf("LastSequence without a stream returned %v", err)
 	}
 }
 
 func TestManagedStreamHonoursPublishExpectations(t *testing.T) {
 	s := runServer(t)
 	ctx := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests, eventSubjects("orders.>")).Context()
-	if seq, err := LastSequence(ctx, "orders.a"); seq != 0 || err != nil {
-		t.Fatalf("before the stream exists: got %d, %v, want 0", seq, err)
-	}
-	if err := PublishDurable(ctx, "orders.a", 1, WithExpectStream("OTHER")); !errors.Is(err, ErrConflict) {
+	if err := PublishDurable(ctx, "orders.a", 1, WithHeader(jetstream.ExpectedStreamHeader, "OTHER")); !errors.Is(err, ErrConflict) {
 		t.Fatalf("got %v, want managed stream conflict", err)
 	}
-	if err := PublishDurable(ctx, "orders.a", 2, WithExpectStream("LARAVEL_EVENTS"), WithExpectLastSequence(0)); err != nil {
+	if err := PublishDurable(ctx, "orders.a", 2, WithHeader(jetstream.ExpectedStreamHeader, "LARAVEL_EVENTS"), WithHeader(jetstream.ExpectedLastSeqHeader, "0")); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -316,9 +299,6 @@ func TestTestsDontPublishUnlessTheyAsk(t *testing.T) {
 	}
 	if err := PublishDurable(client.Context(), "orders.direct", 1); err != nil {
 		t.Fatal(err)
-	}
-	if _, err := LastSequence(client.Context(), "orders.direct"); err == nil {
-		t.Error("LastSequence succeeded in a test that didn't ask to publish, want an error")
 	}
 	if err := Publish(client.Context(), "orders.direct", 1, WithHeader("bad name", "x")); err == nil {
 		t.Error("an invalid header passed in a test that didn't ask to publish, want the error that production gets")

@@ -60,10 +60,6 @@ func TestEveryFeatureUsesTheJetStreamDomain(t *testing.T) {
 			check("publish", PublishDurable(ctx, "payments.received", order{N: 1}))
 			waitFor(t, func() bool { return got.Load() > before })
 			check("listen", stop())
-			if seq, err := LastSequence(ctx, "payments.received"); seq == 0 || err != nil {
-				t.Errorf("the last sequence is %d, %v", seq, err)
-			}
-
 			js, err := JetStream(ctx)
 			check("jetstream", err)
 			_, err = js.Stream(ctx, "LARAVEL_EVENTS")
