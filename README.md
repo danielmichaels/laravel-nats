@@ -12,7 +12,7 @@ Run your first job with just Go. The app starts an embedded NATS server and shar
 - [Cache and locks](docs/cache.md) let servers share cached values, rate limits and scheduler locks.
 - [Sessions](docs/sessions.md) let any server handle a user's next request, without sticky sessions.
 - [Feature flags](docs/feature-flags.md) keep each user's stored value the same on every server.
-- [Messaging](docs/messaging.md) connects Laravel events and handlers to any NATS client using JSON. Subscribe to live updates, replay stored messages or request a reply.
+- [Messaging](docs/messaging.md) connects Laravel events and handlers to any NATS client using JSON or raw bytes. Subscribe to live updates, replay stored messages or request a reply.
 - [Transactional outbox](docs/outbox.md) saves outgoing messages in the same transaction as your database changes.
 
 ## Installation
@@ -157,4 +157,5 @@ Review [permissions](docs/production.md#permissions) before granting access. Any
 - [Feature flags](docs/feature-flags.md) — stored values, bulk changes and limits
 - [Messaging](docs/messaging.md) — choosing a pattern, subscriptions, replay and request/reply
 - [Transactional outbox](docs/outbox.md) — retries, delivery and database requirements
+- [Testing](docs/testing.md) — a real NATS server inside your tests
 - [Production](docs/production.md) — clusters, authentication, permissions and listener deployment

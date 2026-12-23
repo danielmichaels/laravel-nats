@@ -122,7 +122,7 @@ func Connect(url string, options Options, natsOptions ...nats.Option) *Driver {
 func dial(url string, natsOptions ...nats.Option) *conn {
 	natsOptions = append([]nats.Option{nats.MaxReconnects(-1)}, natsOptions...)
 
-	return &conn{connect: func() (*nats.Conn, error) { return nats.Connect(url, natsOptions...) }, owns: true}
+	return &conn{connect: func() (*nats.Conn, error) { return nats.Connect(url, natsOptions...) }, options: natsOptions, owns: true}
 }
 
 // Close closes the connection that [Connect] made, and stops the shared

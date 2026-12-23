@@ -387,6 +387,9 @@ func (c *conn) send(ctx context.Context, msg *nats.Msg, durable bool) (*jetstrea
 	if err != nil {
 		return nil, fmt.Errorf("laravelnats: publish to %s: %w", msg.Subject, err)
 	}
+	if c.sent != nil {
+		c.sent(msg)
+	}
 
 	return ack, nil
 }

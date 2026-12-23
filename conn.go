@@ -36,6 +36,16 @@ type conn struct {
 	// apiPrefix replaces $JS.API for a JetStream domain or an imported API.
 	// It has no trailing dot, and is empty for the default.
 	apiPrefix string
+	// listen is the application's nats:listen command, for natstest.
+	listen *listenCommand
+	// options are the options that connect uses.
+	options []nats.Option
+	// sent, when natstest sets it, gets each publish that succeeded and each
+	// request that left the client.
+	sent func(*nats.Msg)
+	// oneReplica gives each stream, bucket and consumer one replica, for
+	// natstest's single server.
+	oneReplica bool
 
 	mu sync.Mutex
 	nc *nats.Conn
@@ -68,6 +78,10 @@ func (c *conn) get() (*nats.Conn, error) {
 
 // jetStream returns the JetStream API that the settings select.
 func (c *conn) jetStream(nc *nats.Conn) (jetstream.JetStream, error) {
+	if c.oneReplica {
+		js, err := jetstream.New(nc)
+		return oneReplica{js}, err
+	}
 	if c.apiPrefix == "" {
 		return jetstream.New(nc)
 	}

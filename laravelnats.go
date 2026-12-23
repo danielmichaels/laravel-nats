@@ -337,6 +337,7 @@ func (p *Package) Register(app *laravel.Registrar) error {
 	if err != nil {
 		return err
 	}
+	c.listen = listen
 	app.Commands(listen)
 
 	return nil
