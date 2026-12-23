@@ -415,7 +415,7 @@ func (cfg Config) options() ([]nats.Option, error) {
 		}
 	}
 
-	options := []nats.Option{nats.Name("laravel"), nats.ErrorHandler(warn), nats.DisconnectErrHandler(disconnected), nats.ReconnectHandler(reconnected)}
+	options := []nats.Option{nats.Name("laravel"), nats.ErrorHandler(warn), nats.DisconnectErrHandler(disconnected), nats.ReconnectHandler(reconnected), nats.ReconnectErrHandler(refused)}
 	if cfg.InboxPrefix != "" {
 		if err := checkSubject(cfg.InboxPrefix); err != nil {
 			return nil, fmt.Errorf("laravelnats: NATS_INBOX_PREFIX: %w", err)
@@ -464,6 +464,15 @@ func disconnected(_ *nats.Conn, err error) {
 
 func reconnected(nc *nats.Conn) {
 	slog.Info("the NATS connection is back", "server", nc.ConnectedUrlRedacted())
+}
+
+// refused logs that another application took the embedded server's port. The
+// client drops the errors of its attempts to reconnect, and the others are
+// logged by warn or end when the server is back.
+func refused(_ *nats.Conn, err error) {
+	if errors.Is(err, errForeign) {
+		slog.Warn("the NATS client can't reconnect", "error", err)
+	}
 }
 
 // warn logs an error that the connection reports outside a call, such as

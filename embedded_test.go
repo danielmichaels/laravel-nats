@@ -65,6 +65,22 @@ func TestAnotherProcessTakesTheEmbeddedServerOver(t *testing.T) {
 	}
 }
 
+// Two applications on one machine use the same port by default, and each
+// one's workers would take the other's jobs from a shared server.
+func TestAnApplicationRefusesAnotherApplicationsEmbeddedServer(t *testing.T) {
+	port := strconv.Itoa(freePort(t))
+	env := func() map[string]string {
+		return map[string]string{"NATS_EMBEDDED_DIR": t.TempDir(), "NATS_EMBEDDED_PORT": port}
+	}
+	first, second := newApp(t, env()), newApp(t, env())
+	if _, err := Connection(first.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Connection(second.Context()); err == nil || !strings.Contains(err.Error(), "NATS_EMBEDDED_PORT") {
+		t.Errorf("the second application connected with error %v, want an error that names NATS_EMBEDDED_PORT", err)
+	}
+}
+
 func TestTheEmbeddedServerStartsInProductionButRefusesCredentials(t *testing.T) {
 	start := func(env map[string]string) error {
 		cfg := laraveltest.Config()

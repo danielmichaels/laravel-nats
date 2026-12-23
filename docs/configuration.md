@@ -104,6 +104,8 @@ The ownership check and the update are separate requests, because JetStream has 
 
 `laravel dev` runs the web server and the queue worker as separate processes, so they share one embedded server. The first process to connect starts the server on `127.0.0.1:4222`, and the others connect to it. When that process stops, as it does each time `laravel dev` rebuilds, the next process to reconnect starts the server again with the jobs it kept. A lock on `storage/nats` keeps two processes from running a server on it at once.
 
+**Each application needs its own port.** An application connects only to an embedded server that uses the same `storage/nats` directory. If another application or your own `nats-server` holds the port, connecting fails with an error. To run two applications on one machine, set `NATS_EMBEDDED_PORT` to a free port in one of them. To use your own server, set `NATS_URL`, such as `NATS_URL=nats://127.0.0.1:4222`.
+
 The embedded server listens only on loopback and takes no credentials or TLS, so the application refuses to start when you set them without `NATS_URL`. **Use it only when you trust every process that can reach that listener.** Any such process can read and write the buckets. While it runs, the `nats` CLI reaches it with no options.
 
 In production, each process logs a warning when it uses an embedded server, because each host then has its own queue that only its own workers see. That suits a single-host app. For more than one host, set `NATS_URL`.
