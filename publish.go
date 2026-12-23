@@ -275,9 +275,8 @@ func addHeader(h nats.Header, name, value string) error {
 // message. It fills each {name} in subject from the field of v tagged
 // nats:"name", as for a [Publishable] event. With Config.Outbox, Publish in
 // a database transaction writes the message to the outbox for background
-// delivery after commit. When the
-// application runs its tests, Publish does nothing, unless
-// Config.PublishInTests is set.
+// delivery after commit. When the application runs its tests, Publish checks
+// the subject and encodes v, but sends nothing. Use natstest to send it.
 func Publish(ctx context.Context, subject string, v any, opts ...PublishOption) error {
 	return laravel.ServicesOf[*conn](ctx).publish(ctx, subject, v, false, opts...)
 }
@@ -292,8 +291,7 @@ func Publish(ctx context.Context, subject string, v any, opts ...PublishOption) 
 // message to the outbox for background delivery after commit. Only
 // [WithExpectStream] can be checked through the outbox. Sequence and
 // last message ID checks require a direct publish and return [ErrConflict]
-// on a mismatch. In tests, PublishDurable does nothing unless
-// Config.PublishInTests is set.
+// on a mismatch. In tests, PublishDurable sends nothing, as [Publish] does.
 func PublishDurable(ctx context.Context, subject string, v any, opts ...PublishOption) error {
 	return laravel.ServicesOf[*conn](ctx).publish(ctx, subject, v, true, opts...)
 }
@@ -368,14 +366,13 @@ func (c *conn) publish(ctx context.Context, subject string, v any, durable bool,
 	if o.ack != nil && (!durable || outbox) {
 		return fmt.Errorf("laravelnats: WithAck requires PublishDurable outside an outbox transaction: %w", nats.ErrInvalidArg)
 	}
-	if c.muted {
-		return nil
-	}
-	data, err := encodeBody(v)
+	msg.Data, err = encodeBody(v)
 	if err != nil {
 		return fmt.Errorf("laravelnats: encode the message to %s: %w", subject, err)
 	}
-	msg.Data = data
+	if c.muted {
+		return nil
+	}
 	if outbox {
 		if err := c.checkManagedStream(msg); err != nil {
 			return err

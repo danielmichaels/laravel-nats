@@ -321,6 +321,20 @@ func TestTestsDontPublishUnlessTheyAsk(t *testing.T) {
 	if _, err := RequestMany[int](client.Context(), "orders.price", 1); err == nil {
 		t.Error("RequestMany succeeded in a test that didn't ask to publish, want an error")
 	}
+	if err := event.Dispatch(client.Context(), parcelShipped{parcel{ID: "7.eu"}, 3}); !errors.Is(err, nats.ErrBadSubject) {
+		t.Errorf("an event that can't fill its subject returned %v, want the error that production gets", err)
+	}
+	for _, subject := range []string{"", "orders.{id}", "orders direct"} {
+		if err := Publish(client.Context(), subject, 1); !errors.Is(err, nats.ErrBadSubject) {
+			t.Errorf("Publish to %q returned %v, want the error that production gets", subject, err)
+		}
+	}
+	if err := PublishDurable(client.Context(), "orders.direct", make(chan int)); err == nil {
+		t.Error("a value that can't be encoded passed in a test that didn't ask to publish, want the error that production gets")
+	}
+	if err := event.Dispatch(client.Context(), tenantEvent{}); err != nil {
+		t.Errorf("an event that returns no subject failed: %v", err)
+	}
 	if n := s.NumClients(); n != 0 {
 		t.Errorf("the server has %d connections, want none from a test that didn't ask to publish", n)
 	}

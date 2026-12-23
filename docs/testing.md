@@ -1,6 +1,6 @@
 # Test messaging
 
-In tests, `Publish` and `PublishDurable` do nothing and `Request` returns an error, so most tests need no NATS server. To test what your application sends and handles, use `natstest`. It runs a real NATS server with JetStream inside the test, so subjects, streams, replies and retries work as they do in production. It needs no Docker and opens no port.
+In tests, dispatching an event, `Publish` and `PublishDurable` check the subject and encode the message, but send nothing. `Request` returns an error. So most tests need no NATS server. To test what your application sends and handles, use `natstest`. It runs a real NATS server with JetStream inside the test, so subjects, streams, replies and retries work as they do in production. It needs no Docker and opens no port.
 
 ```go
 import "github.com/danielmichaels/laravel-nats/natstest"
