@@ -212,3 +212,56 @@ func TestABulkPushFailsWhenTheServerStopsAcknowledging(t *testing.T) {
 		t.Error("PushBulk still waits for an acknowledgement")
 	}
 }
+
+// The new stream counts from 1 again, so its first job has the sequence of a
+// job whose lease record says that it was deleted.
+func TestTheQueueRecoversWhenSomeoneDeletesItsStreams(t *testing.T) {
+	for _, name := range []string{"LARAVEL_QUEUES", "KV_LARAVEL_LEASES"} {
+		t.Run(name, func(t *testing.T) {
+			d := testDriver(t, 2*time.Second, Options{})
+			ctx := t.Context()
+			push(t, d, "q", "old", 0)
+			if ok, err := reserve(t, d, "q").Delete(ctx); !ok || err != nil {
+				t.Fatalf("Delete returned %v, %v", ok, err)
+			}
+			if err := d.backend.js.DeleteStream(ctx, name); err != nil {
+				t.Fatal(err)
+			}
+
+			// The first call that needs the stream fails, and finds it gone.
+			_ = d.Push(ctx, "q", []byte("first"), 0)
+			_, _ = d.Reserve(ctx, []string{"q"})
+			push(t, d, "q", "second", 0)
+			got := map[string]bool{}
+			for deadline := time.Now().Add(10 * time.Second); !got["second"]; time.Sleep(50 * time.Millisecond) {
+				job, err := d.Reserve(ctx, []string{"q"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if job != nil {
+					got[string(job.Payload())] = true
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("Reserve returned the jobs %v, want the second one too", got)
+				}
+			}
+		})
+	}
+}
+
+func TestSizesRecoversWhenSomeoneDeletesAConsumer(t *testing.T) {
+	d := testDriver(t, queue.Lease, Options{})
+	push(t, d, "q", "later", time.Hour)
+	if _, err := d.Sizes(t.Context(), "q"); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"q", "q=delayed"} {
+		if err := d.backend.stream.DeleteConsumer(t.Context(), name); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = d.Sizes(t.Context(), "q")
+	}
+	if sizes, err := d.Sizes(t.Context(), "q"); err != nil || sizes.Delayed != 1 {
+		t.Errorf("Sizes returned %+v, %v, want one delayed job", sizes, err)
+	}
+}

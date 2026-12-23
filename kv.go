@@ -106,15 +106,22 @@ func (b *bucket) ready(ctx context.Context) (jetstream.JetStream, jetstream.Stre
 // gone returns err, and sets the bucket up again on the next call when err
 // says the bucket no longer exists, such as after someone deleted it.
 func (b *bucket) gone(err error) error {
-	apiErr, ok := errors.AsType[*jetstream.APIError](err)
-	if errors.Is(err, jetstream.ErrStreamNotFound) || errors.Is(err, jetstream.ErrNoStreamResponse) ||
-		(ok && apiErr.ErrorCode == jetstream.ErrorCode(server.JSStreamNotMatchErr)) {
+	if streamGone(err) {
 		b.mu.Lock()
 		b.js, b.stream = nil, nil
 		b.mu.Unlock()
 	}
 
 	return err
+}
+
+// streamGone reports whether err says that a stream no longer exists, or
+// that another stream took its subjects.
+func streamGone(err error) bool {
+	apiErr, ok := errors.AsType[*jetstream.APIError](err)
+
+	return errors.Is(err, jetstream.ErrStreamNotFound) || errors.Is(err, jetstream.ErrNoStreamResponse) ||
+		ok && apiErr.ErrorCode == jetstream.ErrorCode(server.JSStreamNotMatchErr)
 }
 
 // key returns the subject of the key made of tokens.
