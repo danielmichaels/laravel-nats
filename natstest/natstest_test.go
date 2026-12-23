@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -113,7 +115,7 @@ func TestAnOrderGoesThroughARealServer(t *testing.T) {
 	nats.AssertHandled("orders.paid")
 	client.AssertDatabaseHas("shipments", db.Values{"order_id": 42})
 	nats.AssertPublished("labels.print", func(b laravelnats.Raw) bool { return string(b) == "LABEL 42\xff" })
-	nats.AssertNotPublished[orderPaid]("orders.refunded")
+	nats.AssertNotPublished[any]("orders.refunded")
 }
 
 func TestAFailedHandlerIsRetriedByTheServer(t *testing.T) {
@@ -136,7 +138,7 @@ func TestTheApplicationSeesRealServiceFailures(t *testing.T) {
 
 	nats.Serve(quoted(0, &laravelnats.ReplyError{Code: "sold_out", Description: "Sold out"}))
 	client.Post("/orders/1/pay", nil).AssertStatus(409)
-	nats.AssertNotPublished[orderPaid]("orders.paid")
+	nats.AssertNotPublished[any]("orders.paid")
 
 	if err := laravelnats.Publish(client.Context(), "orders.{id}", 1); err == nil {
 		t.Error("published to an unexpanded subject")
@@ -166,7 +168,7 @@ func TestAssertionsFailWithWhatHappened(t *testing.T) {
 	for want, assert := range map[string]func(){
 		`"order_id":13`:             func() { s.AssertPublished("orders.paid", func(o orderPaid) bool { return o.OrderID == 7 }) },
 		"published to: orders.paid": func() { s.AssertPublished[orderPaid]("orders.refunded") },
-		"was published to":          func() { s.AssertNotPublished[orderPaid]("orders.paid") },
+		"was published to":          func() { s.AssertNotPublished[any]("orders.paid") },
 		"failed: the carrier":       func() { s.AssertHandled("orders.paid") },
 		"0 times, not at least 1":   func() { s.AssertHandledAtLeast("orders.paid", 1) },
 		"with EOF-like":             func() { s.AssertFailed("orders.paid", errors.New("EOF-like")) },
@@ -236,8 +238,8 @@ func TestOnlySentRequestsAreRecorded(t *testing.T) {
 	if _, err := laravelnats.RequestMany[laravelnats.Raw](ctx, "many", big); !errors.Is(err, nats.ErrMaxPayload) {
 		t.Fatal(err)
 	}
-	s.AssertNotPublished[laravelnats.Raw]("one")
-	s.AssertNotPublished[laravelnats.Raw]("many")
+	s.AssertNotPublished[any]("one")
+	s.AssertNotPublished[any]("many")
 
 	if _, err := laravelnats.Request[int](ctx, "nobody", 1); !errors.Is(err, nats.ErrNoResponders) {
 		t.Fatal(err)
@@ -265,7 +267,7 @@ func TestANegativeCheckWaitsForTheOutbox(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	assertFails(t, s, "was published to last", func() { s.AssertNotPublished[int]("last") })
+	assertFails(t, s, "was published to last", func() { s.AssertNotPublished[any]("last") })
 }
 
 func TestMatchersCanAssertAndChangeTheBody(t *testing.T) {
@@ -275,7 +277,7 @@ func TestMatchersCanAssertAndChangeTheBody(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.AssertPublished("raw", func(b laravelnats.Raw) bool {
-		s.AssertNotPublished[laravelnats.Raw]("other")
+		s.AssertNotPublished[any]("other")
 		b[0] = 'x'
 		return true
 	})
@@ -362,5 +364,62 @@ func TestARequestCancelledBeforeItIsSentIsNotRecorded(t *testing.T) {
 	if _, err := laravelnats.Request[int](ctx, "cancelled", cancelsWhenEncoded{cancel}); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
-	s.AssertNotPublished[laravelnats.Raw]("cancelled")
+	s.AssertNotPublished[any]("cancelled")
+}
+
+type abandoned struct {
+	testing.TB
+	cleanups []func()
+}
+
+func (a *abandoned) Fatalf(string, ...any) { runtime.Goexit() }
+func (a *abandoned) Cleanup(f func())      { a.cleanups = append(a.cleanups, f) }
+
+func TestARefusedNewLeavesTheConnectionOpen(t *testing.T) {
+	client := shop(t)
+	New(t, client)
+	nc, err := laravelnats.Connection(client.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := &abandoned{TB: t}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		New(refused, client)
+		t.Error("New accepted an application that was already connected")
+	}()
+	<-done
+	for _, cleanup := range slices.Backward(refused.cleanups) {
+		cleanup()
+	}
+	if nc.IsClosed() {
+		t.Error("the refused New closed the application's connection")
+	}
+}
+
+func TestARunningHandlerCanStillCallServeWhenTheTestEnds(t *testing.T) {
+	result := make(chan error, 1)
+	t.Run("test", func(t *testing.T) {
+		started := make(chan struct{})
+		client := outbox(t, func(cfg *laravelnats.Config) {
+			cfg.Subscriptions = []laravelnats.Subscription{laravelnats.Subscribe("orders", func(ctx context.Context, _ int) error {
+				close(started)
+				time.Sleep(100 * time.Millisecond)
+				_, err := laravelnats.Request[quote](ctx, "shipping.quote", map[string]int{})
+				result <- err
+				return err
+			})}
+		})
+		s := New(t, client)
+		s.Serve(quoted(1, nil))
+		s.Listen()
+		if err := laravelnats.Publish(client.Context(), "orders", 1); err != nil {
+			t.Fatal(err)
+		}
+		<-started
+	})
+	if err := <-result; err != nil {
+		t.Errorf("the handler got %v from the service", err)
+	}
 }

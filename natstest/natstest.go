@@ -91,12 +91,6 @@ func New(t testing.TB, client interface{ Context() context.Context }) *Server {
 		t.Fatalf("natstest: start the NATS server: %v", err)
 	}
 	t.Cleanup(func() {
-		if !s.outboxIdle() {
-			t.Errorf("natstest: the outbox was still publishing %s after the test", s.wait)
-		}
-		// The application closes its connection only after the server stops,
-		// which would log a warning.
-		testhook.Disconnect(client.Context())
 		s.server.Shutdown()
 		s.server.WaitForShutdown()
 	})
@@ -112,6 +106,14 @@ func New(t testing.TB, client interface{ Context() context.Context }) *Server {
 	if err != nil {
 		t.Fatalf("natstest: %v", err)
 	}
+	t.Cleanup(func() {
+		if !s.outboxIdle() {
+			t.Errorf("natstest: the outbox was still publishing %s after the test", s.wait)
+		}
+		// The application closes its connection only after the server stops,
+		// which would log a warning.
+		testhook.Disconnect(client.Context())
+	})
 
 	return s
 }
@@ -122,7 +124,9 @@ func New(t testing.TB, client interface{ Context() context.Context }) *Server {
 // message that failed to publish waits for client.Tick("laravelnats:outbox").
 //
 // Handlers run while the test does, so wait for one with [Server.AssertHandled]
-// before you check what it did.
+// before you check what it did. When the test ends, handlers that are running
+// finish first. Call [Server.Serve] before Listen, so the services that they
+// call are still there.
 func (s *Server) Listen(services ...string) {
 	s.t.Helper()
 	s.listen(s.client, services, func(subject string, err error) {
@@ -155,7 +159,9 @@ func (s *Server) Serve(subscriptions ...laravelnats.Subscription) {
 
 func (s *Server) listen(client client, services []string, handled func(string, error)) {
 	s.t.Helper()
-	ctx, cancel := context.WithCancel(client.Context())
+	// The test's context ends before its cleanups. Listen has to drain before
+	// the services that its handlers call stop.
+	ctx, cancel := context.WithCancel(context.WithoutCancel(client.Context()))
 	ready, done := make(chan struct{}), make(chan error, 1)
 	go func() {
 		done <- testhook.Listen(ctx, services, func() { close(ready) }, handled)
@@ -217,7 +223,7 @@ func (s *Server) AssertPublished[T any](subject string, match ...func(T) bool) {
 // AssertPublishedTimes fails the test unless the application has published to
 // subject exactly times times. It waits up to 5 seconds for that many and for
 // the outbox to publish what it holds, but not for handlers that could publish
-// more, so wait for those with [Server.AssertHandled].
+// more. Wait for every one of those first, with [Server.AssertHandledAtLeast].
 func (s *Server) AssertPublishedTimes(subject string, times int) {
 	s.t.Helper()
 	s.eventually(func() bool { return len(s.published(subject)) >= times })
@@ -229,17 +235,22 @@ func (s *Server) AssertPublishedTimes(subject string, times int) {
 // AssertNotPublished fails the test if the application has published to
 // subject. With match functions, it fails only for a message that satisfies all
 // of them, or that doesn't decode into a T. It first waits for the outbox to
-// publish what it holds, but not for handlers, so wait for those with
-// [Server.AssertHandled]:
+// publish what it holds, but not for handlers or for requests that still wait
+// for a reply, so wait for those yourself, such as with [Server.AssertHandled].
+// Without match functions, T can be any type:
 //
-//	nats.AssertNotPublished[OrderPaid]("orders.paid")
+//	nats.AssertNotPublished[any]("orders.paid")
 //	nats.AssertNotPublished("orders.paid", func(o OrderPaid) bool { return o.OrderID == 13 })
 func (s *Server) AssertNotPublished[T any](subject string, match ...func(T) bool) {
 	s.t.Helper()
 	for _, m := range s.settled(subject) {
+		if len(match) == 0 {
+			s.t.Errorf("natstest: %#q was published to %s", m.Data, subject)
+			continue
+		}
 		v, err := decode[T](m.Data)
 		switch {
-		case len(match) > 0 && err != nil:
+		case err != nil:
 			s.t.Errorf("natstest: can't match %#q on %s, which doesn't decode into %T: %v", m.Data, subject, v, err)
 		case !slices.ContainsFunc(match, func(ok func(T) bool) bool { return !ok(v) }):
 			s.t.Errorf("natstest: %#q was published to %s", m.Data, subject)
@@ -248,9 +259,10 @@ func (s *Server) AssertNotPublished[T any](subject string, match ...func(T) bool
 }
 
 // Published returns the messages that the application has published to subject,
-// oldest first, and fails the test for one that doesn't decode into a T. It
-// waits as [Server.AssertNotPublished] does. Use it for checks that the
-// assertions don't cover, such as order.
+// and fails the test for one that doesn't decode into a T. It waits as
+// [Server.AssertNotPublished] does. The order is the order in which the calls
+// finished, so it shows the order of sending only when one goroutine sends
+// them. A request is recorded when it ends, not when it is sent.
 func (s *Server) Published[T any](subject string) []T {
 	s.t.Helper()
 	var values []T
