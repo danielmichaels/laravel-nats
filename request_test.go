@@ -50,8 +50,8 @@ func TestRequestsRejectInvalidSubjectsAndOptionsBeforeConnecting(t *testing.T) {
 	if err := Publish(ctx, "prices.{sku}", 1); !errors.Is(err, nats.ErrBadSubject) {
 		t.Errorf("Publish: got %v, want an unexpanded pattern refused", err)
 	}
-	for _, opt := range []RequestOption{MaxReplies(2), Sentinel(nil)} {
-		if _, err := Request[int](ctx, "prices", 1, opt); !errors.Is(err, nats.ErrInvalidArg) {
+	for _, opt := range []RequestManyOption{MaxReplies(0), Stall(0), Sentinel(nil)} {
+		if _, err := RequestMany[int](ctx, "prices", 1, opt); !errors.Is(err, nats.ErrInvalidArg) {
 			t.Errorf("got %v, want invalid argument", err)
 		}
 	}
@@ -67,7 +67,7 @@ func TestRequestManyDeadlineOnlyFailsAnUnfinishedStream(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		ctx, cancel := context.WithTimeout(client.Context(), 250*time.Millisecond)
 		t.Cleanup(cancel)
-		opts := []RequestOption{Stall(time.Second)}
+		opts := []RequestManyOption{Stall(time.Second)}
 		if stream {
 			opts = append(opts, UntilEmpty())
 		}
@@ -306,7 +306,7 @@ func TestRequestManyStopsAndReleasesItsInbox(t *testing.T) {
 	before := nc.NumSubscriptions()
 	for _, tc := range []struct {
 		name string
-		opt  RequestOption
+		opt  RequestManyOption
 		want int
 	}{
 		{"limit", MaxReplies(2), 2},

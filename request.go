@@ -110,7 +110,7 @@ type Response[T any] struct {
 func Request[T any](ctx context.Context, subject string, req any, opts ...RequestOption) (Response[T], error) {
 	var resp Response[T]
 	var o requestOptions
-	nc, msg, err := o.prepare(ctx, subject, req, opts)
+	nc, msg, err := prepareRequest(ctx, &o, subject, req, opts)
 	if err != nil {
 		return resp, err
 	}
@@ -174,7 +174,6 @@ func continueTrace(ctx context.Context, h nats.Header) context.Context {
 }
 
 type requestOptions struct {
-	many            bool
 	propagateTraces bool
 	sent            func(*nats.Msg)
 	header          nats.Header
@@ -183,15 +182,21 @@ type requestOptions struct {
 	sentinel        func(*nats.Msg) bool
 }
 
-// RequestOption configures [Request] or [RequestMany]. Only [RequestMany]
-// accepts stopping conditions: [MaxReplies], [Stall], [UntilEmpty] and [Sentinel].
-type RequestOption interface {
+// RequestManyOption configures [RequestMany]. It is a [RequestOption] or a
+// stopping condition: [MaxReplies], [Stall], [UntilEmpty] or [Sentinel].
+type RequestManyOption interface {
 	applyRequest(*requestOptions) error
 }
 
-type requestOption func(*requestOptions) error
+// RequestOption configures [Request] or [RequestMany].
+type RequestOption interface {
+	RequestManyOption
+	requestOption()
+}
 
-func (opt requestOption) applyRequest(o *requestOptions) error { return opt(o) }
+type requestManyOption func(*requestOptions) error
+
+func (opt requestManyOption) applyRequest(o *requestOptions) error { return opt(o) }
 
 type replyHeadersKey struct{}
 
@@ -208,7 +213,7 @@ func ReplyHeaders(ctx context.Context) nats.Header {
 
 // UntilEmpty stops [RequestMany] at the empty end marker sent by [ReplyMany].
 // An empty reply carrying a service error is still yielded.
-func UntilEmpty() RequestOption {
+func UntilEmpty() RequestManyOption {
 	return Sentinel(func(m *nats.Msg) bool {
 		return len(m.Data) == 0 && !hasServiceError(m.Header)
 	})
@@ -219,8 +224,8 @@ func hasServiceError(h nats.Header) bool {
 }
 
 // MaxReplies stops after n replies, including service and decoding errors.
-func MaxReplies(n int) RequestOption {
-	return requestOption(func(o *requestOptions) error {
+func MaxReplies(n int) RequestManyOption {
+	return requestManyOption(func(o *requestOptions) error {
 		if n <= 0 {
 			return fmt.Errorf("laravelnats: MaxReplies needs a positive count: %w", nats.ErrInvalidArg)
 		}
@@ -230,8 +235,8 @@ func MaxReplies(n int) RequestOption {
 }
 
 // Stall limits how long to wait for each reply after the first.
-func Stall(d time.Duration) RequestOption {
-	return requestOption(func(o *requestOptions) error {
+func Stall(d time.Duration) RequestManyOption {
+	return requestManyOption(func(o *requestOptions) error {
 		if d <= 0 {
 			return fmt.Errorf("laravelnats: Stall needs a positive duration: %w", nats.ErrInvalidArg)
 		}
@@ -241,8 +246,8 @@ func Stall(d time.Duration) RequestOption {
 }
 
 // Sentinel stops before decoding or yielding the first message that matches.
-func Sentinel(match func(*nats.Msg) bool) RequestOption {
-	return requestOption(func(o *requestOptions) error {
+func Sentinel(match func(*nats.Msg) bool) RequestManyOption {
+	return requestManyOption(func(o *requestOptions) error {
 		if match == nil {
 			return fmt.Errorf("laravelnats: Sentinel needs a predicate: %w", nats.ErrInvalidArg)
 		}
@@ -258,9 +263,9 @@ func Sentinel(match func(*nats.Msg) bool) RequestOption {
 // [MaxReplies], [Stall] and [Sentinel] end iteration without an error. The
 // deadline (5 seconds by default) ends iteration normally unless waiting for
 // a sentinel, in which case it yields context.DeadlineExceeded.
-func RequestMany[T any](ctx context.Context, subject string, req any, opts ...RequestOption) (iter.Seq2[Response[T], error], error) {
-	o := requestOptions{many: true}
-	nc, msg, err := o.prepare(ctx, subject, req, opts)
+func RequestMany[T any](ctx context.Context, subject string, req any, opts ...RequestManyOption) (iter.Seq2[Response[T], error], error) {
+	var o requestOptions
+	nc, msg, err := prepareRequest(ctx, &o, subject, req, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -315,7 +320,7 @@ func RequestMany[T any](ctx context.Context, subject string, req any, opts ...Re
 
 var errStalled = errors.New("laravelnats: no further replies")
 
-func (o *requestOptions) prepare(ctx context.Context, subject string, req any, opts []RequestOption) (*nats.Conn, *nats.Msg, error) {
+func prepareRequest[O RequestManyOption](ctx context.Context, o *requestOptions, subject string, req any, opts []O) (*nats.Conn, *nats.Msg, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, fmt.Errorf("laravelnats: request %s: %w", subject, err)
 	}
@@ -325,9 +330,6 @@ func (o *requestOptions) prepare(ctx context.Context, subject string, req any, o
 		if err := opt.applyRequest(o); err != nil {
 			return nil, nil, err
 		}
-	}
-	if !o.many && (o.max != 0 || o.stall != 0 || o.sentinel != nil) {
-		return nil, nil, fmt.Errorf("laravelnats: stopping conditions require RequestMany: %w", nats.ErrInvalidArg)
 	}
 	c := laravel.ServicesOf[*conn](ctx)
 	if c.muted {
