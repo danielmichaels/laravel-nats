@@ -1,6 +1,7 @@
 package laravelnats
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"testing"
@@ -186,5 +187,28 @@ func TestPushesRefuseAStreamThatReplacedTheQueue(t *testing.T) {
 	}
 	if info.State.Msgs != 0 {
 		t.Errorf("the other stream has %d messages, want none", info.State.Msgs)
+	}
+}
+
+// A worker that waits with BlockFor subscribes to the queue's subject, so a
+// push after the stream is gone gets no reply instead of a refusal.
+func TestABulkPushFailsWhenTheServerStopsAcknowledging(t *testing.T) {
+	d := testDriver(t, time.Minute, Options{})
+	push(t, d, "q", "first", 0)
+	if err := d.backend.js.DeleteStream(t.Context(), d.stream.Name); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.backend.nc.SubscribeSync(d.jobs("q")); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- d.PushBulk(context.Background(), "q", [][]byte{[]byte("a"), []byte("b")}) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("PushBulk returned %v, want a timeout", err)
+		}
+	case <-time.After(2 * requestTimeout):
+		t.Error("PushBulk still waits for an acknowledgement")
 	}
 }

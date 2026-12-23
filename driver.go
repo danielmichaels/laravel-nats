@@ -421,7 +421,9 @@ func (d *Driver) jobMessage(queue, subject string, payload []byte) *nats.Msg {
 }
 
 // PushBulk publishes payloads to queue in order so they are immediately
-// available to workers.
+// available to workers. If ctx has no deadline, PushBulk fails when the
+// server stops acknowledging jobs for 5 seconds. The server may have stored
+// some of the jobs when PushBulk returns an error.
 func (d *Driver) PushBulk(ctx context.Context, name string, payloads [][]byte) error {
 	b, err := d.ready(ctx)
 	if err != nil {
@@ -437,17 +439,28 @@ func (d *Driver) PushBulk(ctx context.Context, name string, payloads [][]byte) e
 			acks = append(acks, ack)
 		}
 		for _, ack := range acks {
-			select {
-			case <-ack.Ok():
-			case err := <-ack.Err():
+			if err := stored(ctx, ack); err != nil {
 				return err
-			case <-ctx.Done():
-				return ctx.Err()
 			}
 		}
 	}
 
 	return nil
+}
+
+// stored waits until the server acknowledges a job. Each job gets its own
+// requestTimeout, so a slow bulk push that makes progress doesn't fail.
+func stored(ctx context.Context, ack jetstream.PubAckFuture) error {
+	ctx, cancel := requestContext(ctx)
+	defer cancel()
+	select {
+	case <-ack.Ok():
+		return nil
+	case err := <-ack.Err():
+		return err
+	case <-ctx.Done():
+		return fmt.Errorf("laravelnats: wait for the server to store a job: %w", ctx.Err())
+	}
 }
 
 // Reserve claims the next available job from the first queue in queues
