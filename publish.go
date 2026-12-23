@@ -131,8 +131,8 @@ func WithMessageID(id string) PublishOption {
 // WithAck makes [PublishDurable] store the stream's acknowledgement in ack.
 // Pass ack.Sequence to [WithExpectLastSequencePerSubject] to chain the
 // next publish to the subject. WithAck fails with [Publish], and in an
-// outbox transaction, which publishes nothing before the commit. In tests
-// without Config.PublishInTests, ack stays unchanged.
+// outbox transaction, which publishes nothing before the commit. When a
+// test sends nothing, ack stays unchanged.
 func WithAck(ack *jetstream.PubAck) PublishOption {
 	return publishOption(func(o *publishOptions) error {
 		if ack == nil {
@@ -148,8 +148,8 @@ func WithAck(ack *jetstream.PubAck) PublishOption {
 // [WithExpectLastSequencePerSubject] to publish only when no other message
 // on subject came first. It fails when no stream stores subject, unless
 // subject is a managed event subject whose stream doesn't exist yet. When
-// the application runs its tests, LastSequence returns an error, unless
-// Config.PublishInTests is set.
+// the application runs its tests, LastSequence returns an error, unless the
+// test uses natstest.
 func LastSequence(ctx context.Context, subject string) (uint64, error) {
 	return laravel.ServicesOf[*conn](ctx).lastSequence(ctx, subject)
 }
@@ -159,7 +159,7 @@ func (c *conn) lastSequence(ctx context.Context, subject string) (uint64, error)
 		return 0, err
 	}
 	if c.muted {
-		return 0, fmt.Errorf("laravelnats: LastSequence on %s doesn't run in tests: set Config.PublishInTests to read the stream", subject)
+		return 0, fmt.Errorf("laravelnats: LastSequence on %s doesn't run in tests: use natstest to read the stream", subject)
 	}
 	nc, err := c.get()
 	if err != nil {

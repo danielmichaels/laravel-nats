@@ -589,7 +589,7 @@ if err != nil {
 fmt.Println(reply.Value, reply.Header.Get("X-Carrier"))
 ```
 
-`Request` waits until `ctx` ends, or 5 seconds when `ctx` has no deadline. When nothing listens on the subject, it fails at once with an error that wraps `nats.ErrNoResponders`. A reply with `Nats-Service-Error` or `Nats-Service-Error-Code` returns a `*laravelnats.ServiceError` with the available code and description. In tests, `Request` returns an error unless `cfg.PublishInTests` is set.
+`Request` waits until `ctx` ends, or 5 seconds when `ctx` has no deadline. When nothing listens on the subject, it fails at once with an error that wraps `nats.ErrNoResponders`. A reply with `Nats-Service-Error` or `Nats-Service-Error-Code` returns a `*laravelnats.ServiceError` with the available code and description. In tests, `Request` returns an error unless the test uses [`natstest`](testing.md).
 
 To answer requests, add a `Reply` to the subscriptions:
 
@@ -705,7 +705,7 @@ The loop stops after three replies or 250 ms without another reply after the fir
 
 Use `laravelnats.UntilEmpty()` for an empty end marker. It passes service errors through to the loop even when the payload is empty. With several responders, a marker from the first one to finish would stop collection for all of them.
 
-The context deadline (5 seconds by default) ends collection normally unless you requested an end marker. If the deadline arrives before that marker, the loop yields `context.DeadlineExceeded` so you can detect an incomplete stream. `Stall` and `MaxReplies` still end collection normally if reached first. Only `RequestMany` accepts these stopping conditions. Explicit cancellation or `nats.ErrNoResponders` gives the loop a final error. Read the iterator once. Use `break` to release the inbox early. As with `Request`, set `Config.PublishInTests` to send requests in tests.
+The context deadline (5 seconds by default) ends collection normally unless you requested an end marker. If the deadline arrives before that marker, the loop yields `context.DeadlineExceeded` so you can detect an incomplete stream. `Stall` and `MaxReplies` still end collection normally if reached first. Only `RequestMany` accepts these stopping conditions. Explicit cancellation or `nats.ErrNoResponders` gives the loop a final error. Read the iterator once. Use `break` to release the inbox early. As with `Request`, use [`natstest`](testing.md) to send requests in tests.
 
 ### Stream results from one handler
 
