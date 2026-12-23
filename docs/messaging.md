@@ -13,6 +13,7 @@ Use Core NATS for live updates that can be missed. Use JetStream when subscriber
 | Send each live message to one member of a group | `Subscribe(...).Queue("workers")` | No |
 | Turn each message into a Laravel event | `Event[T]` | No |
 | Update state that every process keeps | `Subscribe` | No |
+| Handle messages that aren't JSON | `SubscribeRaw` | No |
 | Handle slow messages in parallel | `Subscribe(...).Concurrency(n)` | No |
 | Share work across processes with retries after downtime | `Subscribe(...).Durable("name")` or `Event[T](...).Durable("name")` | Yes |
 | Read a consumer managed by another team | `Subscribe(...).Bind("STREAM", "name")` or `Event[T](...).Bind("STREAM", "name")` | Yes |
@@ -148,7 +149,7 @@ During a rolling upgrade, a v0.8.0 process that sets up the stream restores its 
 - Remove `ReplayAll()`, which is now the default. Replace `ReplayFrom(t)` with a [start position](#start-position).
 - Declare a variable as `laravelnats.Subscription` if it can hold different kinds, such as `Subscribe(...)` in one branch and `Subscribe(...).Queue("shop")` in another.
 
-**`Durable` manages settings for every reader.** If the new name already exists, check its filter, retry policy, limits and metadata. `Durable` can overwrite those settings or remove metadata. Use [Bind](#bind-to-an-existing-consumer) to share work without changing the configuration, or choose an unused name for independent delivery.
+**`Durable` manages settings for every reader.** If the new name already exists, check its filter, retry policy, limits and metadata. `Durable` can overwrite those settings, including the filter, or remove metadata. Use [Bind](#bind-to-an-existing-consumer) to share work without changing the configuration, or choose an unused name for independent delivery.
 
 ## Handle messages
 
@@ -168,7 +169,7 @@ func ForgetPrice(ctx context.Context, e PriceUpdated) error {
 }
 ```
 
-An event that `Event` dispatches must not publish back to the subject it came from, or it would receive itself forever. The app refuses to start when the event type publishes to a matching subject, and a message whose event would publish to one is reported instead of dispatched.
+An event that `Event` dispatches must not publish to a subject the subscription receives, or it would receive itself forever. The listener checks the event's zero value at startup and each decoded event before dispatch. For JetStream it checks the consumer's filters, including any you set in `Configure`. For a consumer without filters it uses the stream's subjects when available. It also checks the incoming subject on every delivery.
 
 The `nats:listen` command runs the subscriptions. `laravel dev` doesn't start it, so run it in another terminal, next to the web server and the queue worker, and restart it after you change its code:
 
@@ -187,9 +188,23 @@ laravelnats.Subscribe("orders.created", SendReceipt).Queue("receipts"),
 laravelnats.Subscribe("orders.created", RecordAudit).Queue("audit"),
 ```
 
+### Handle messages that aren't JSON
+
+`SubscribeRaw` calls the handler with the message body as it arrived, such as text, Protobuf or a sensor's binary format:
+
+```go
+laravelnats.SubscribeRaw("sensors.{id}", RecordReading).Queue("readings"),
+
+func RecordReading(ctx context.Context, data []byte) error {
+	return readings.Store(ctx, laravelnats.Param(ctx, "id"), data)
+}
+```
+
+It takes the same settings as `Subscribe`, including `Queue`, `Durable` and `Bind`, and runs in services with their middleware. The listener still acknowledges and retries a durable message by the error that the handler returns. Return [`Reject`](#retries) for a body that you can't parse. `Strict` has no effect.
+
 ### Name subject tokens
 
-`Subscribe`, `Event`, `Reply` and `ReplyMany` accept a name in braces for a single token. For example, `billing.{account}.invoice` registers `billing.*.invoice` with NATS. The broker, durable consumer, duplicate check and event loop check all use that native filter. Keep native `*` and `>` when you don't need a name. Use a unique name starting with a letter or underscore, followed by letters, digits or underscores (ASCII).
+`Subscribe`, `SubscribeRaw`, `Event`, `Reply` and `ReplyMany` accept a name in braces for a single token. For example, `billing.{account}.invoice` registers `billing.*.invoice` with NATS. A durable consumer uses that filter unless you override it in `Configure`. Keep native `*` and `>` when you don't need a name. Use a unique name starting with a letter or underscore, followed by letters, digits or underscores (ASCII).
 
 **Before upgrading to v0.8**, check subscriptions for literal braces. A literal `orders.{id}` now receives every subject matching `orders.*`. Other uses of braces, such as `orders.prefix{id}`, fail registration. Rename literal tokens in producers and consumers before upgrading. Update permissions, stream filters and stored-message handling to match. There is no escape syntax.
 
@@ -350,7 +365,7 @@ laravelnats.Install(func(cfg *laravelnats.Config) {
 })
 ```
 
-`Durable("payments")` uses the consumer `payments` on the stream that stores the subject. All readers of that consumer share work and acknowledgement state, even across apps. Use separate names for independent copies. The listener creates or updates the consumer settings and refuses to replace a different subject filter. A durable subscription can't use `Queue`.
+`Durable("payments")` uses the consumer `payments` on the stream that stores the subject. All readers of that consumer share work and acknowledgement state, even across apps. Use separate names for independent copies. The listener creates the consumer or updates its settings, including its [filters](#consumer-settings). A durable subscription can't use `Queue`.
 
 A new consumer starts with the first message that the stream keeps, as in JetStream. Messages sent while no listener runs wait in the stream. Restart with the same name to resume.
 
@@ -377,7 +392,16 @@ The consumer must use explicit acknowledgements and deliver message bodies. It c
 
 ### Retries
 
-By default, `Durable` retries a handler error or panic after 1 second, 10 seconds, 1 minute, and 5 minutes. After the fifth try, it is reported and not delivered to that consumer again. It stays in the stream until the stream's retention removes it. On a work queue, it stays until a stream limit or you remove it. A message that doesn't decode is reported and terminated at once, which deletes it from a work queue. To collect both, see [Dead letters](#dead-letters). A message can arrive more than once, such as after a crash, so make the handlers idempotent. From the moment a message arrives until its handler returns, `nats:listen` tells the server it still has the message, so a slow handler, or a message that waits for one, keeps its lease.
+By default, `Durable` retries a handler error or panic after 1 second, 10 seconds, 1 minute, and 5 minutes. Use `Tries` and `Backoff` to change this, as in a job's options:
+
+```go
+laravelnats.Subscribe("payments.received", ChargePayment).
+	Durable("charge").
+	Tries(3).
+	Backoff(time.Second, 10*time.Second),
+```
+
+`Tries` counts the first run. The last wait in `Backoff` repeats if there are more retries. After the last try, the message is reported and not delivered to that consumer again. It stays in the stream until the stream's retention removes it. On a work queue, it stays until a stream limit or you remove it. A message that doesn't decode is reported and terminated at once, which deletes it from a work queue. To collect both, see [Dead letters](#dead-letters). A message can arrive more than once, such as after a crash, so make the handlers idempotent. From the moment a message arrives until its handler returns, `nats:listen` tells the server it still has the message, so a slow handler, or a message that waits for one, keeps its lease.
 
 A retry can't fix a bad message, such as one with a missing ID. To drop it at once, return the error through `laravelnats.Reject`. The message is reported and dropped without retries:
 
@@ -396,19 +420,40 @@ Later messages can arrive before a retry, so handlers may see messages out of or
 
 ### Consumer settings
 
-`Configure` runs once after the package fills in the JetStream consumer settings. Use it to change the number of tries, the waits between them, or how many messages can wait for an acknowledgement:
+`Configure` runs once after the package fills in the JetStream consumer settings. Use it for settings without a method of their own, such as how many messages can wait for an acknowledgement:
 
 ```go
 laravelnats.Subscribe("payments.received", ChargePayment).
 	Durable("charge").
 	Configure(func(c *jetstream.ConsumerConfig) {
-		c.MaxDeliver = 10
-		c.BackOff = []time.Duration{time.Second, 10 * time.Second, time.Minute}
 		c.MaxAckPending = 100
+		c.AckWait = time.Minute
 	})
 ```
 
-Retries follow `MaxDeliver`, and `BackOff` replaces the waits between them. The application refuses to start if you change `Durable`, `FilterSubject` or `AckPolicy`, set `DeliverSubject` or enable `HeadersOnly`. Set `MaxDeliver` to `-1` for unlimited retries, as in JetStream. The handler needs the message body to decode JSON. The listener reports progress every third of the shortest acknowledgement wait, so `AckWait` or each entry in `BackOff` must be at least 3 ns.
+`Configure` runs last, so `MaxDeliver` overrides `Tries` and `BackOff` overrides `Backoff`. Set `MaxDeliver` to `-1` for unlimited retries, as in JetStream.
+
+**Prefer `Backoff` to the native `BackOff`.** `BackOff` also replaces `AckWait`. With a first wait of 1 second, a process that pauses for longer than that loses its message to another process, and both handle it. `Backoff` keeps the 30-second `AckWait`.
+
+To read several subjects through one consumer, subscribe to a subject that covers them and set `FilterSubjects`. The server delivers only those:
+
+```go
+laravelnats.Subscribe("orders.*", RecordOrder).
+	Durable("ledger").
+	Configure(func(c *jetstream.ConsumerConfig) {
+		c.FilterSubjects = []string{"orders.created", "orders.paid"}
+	})
+```
+
+The filters are native subjects, so use `*` and not a `{name}`. They can't overlap. The subject you pass to `Subscribe` still finds the stream and names the [subject tokens](#name-subject-tokens). If a filter delivers `users.42` to `orders.{account}`, the handler still runs and `MessageFrom` gives the actual subject. `Param(ctx, "account")` returns `""` and the typed pattern's `Params` returns an error.
+
+**Filters follow JetStream, and you control them.** When you deploy a different subject or filter list under the same durable name, `nats:listen` updates the consumer:
+
+- The consumer keeps its position. A subject that you add delivers the messages stored after that position, not earlier ones. To read those too, use a new durable name.
+- The change applies to every process that reads the consumer. During a rolling deploy, old processes also receive the added subjects, and an old process that restarts puts its own filters back.
+- Two applications that use the same durable name on one stream replace each other's filters, and one can stop receiving its messages. Give each application its own name, or use [`Bind`](#bind-to-an-existing-consumer) to read a consumer without changing it.
+
+The application refuses to start if you change `Durable` or `AckPolicy`, set `DeliverSubject` or enable `HeadersOnly`. The listener acknowledges each message when its handler finishes, so it needs explicit acknowledgements. The listener reports progress every third of the shortest acknowledgement wait, so `AckWait` or each entry in `BackOff` must be at least 3 ns.
 
 The package sets where a fanout consumer that it creates again starts, and a fanout consumer always has one replica. The server refuses to change some settings of a consumer that exists. When you change one, `nats:listen` fails to start, so give the subscription a new name.
 
@@ -649,7 +694,7 @@ Call `RequestMany` with `laravelnats.UntilEmpty()`. Each value arrives as a sepa
 
 ## Payloads and framework limits
 
-- **Messages are JSON.** The handler's type sets what decodes: unknown fields are ignored unless the subscription uses [`Strict`](#strict-decoding), missing fields are zero, and a message that doesn't decode is reported and dropped.
+- **Messages are JSON, except in `SubscribeRaw`.** The handler's type sets what decodes: unknown fields are ignored unless the subscription uses [`Strict`](#strict-decoding), missing fields are zero, and a message that doesn't decode is reported and dropped.
 - **A message holds at most the server's `max_payload`, 1 MB by default.** A larger publish fails. Put large data, such as images, somewhere else and send a reference.
 - **NATS can't be a broadcasting connection.** Laravel for Go v0.5.0 accepts only `reverb`, `log`, and `discard` for WebSockets.
 

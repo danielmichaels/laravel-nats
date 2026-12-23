@@ -10,7 +10,7 @@ import (
 )
 
 // Subscription handles the messages on a subject. Create one with
-// [Subscribe], [Event], [Reply] or [ReplyMany] and list it in
+// [Subscribe], [SubscribeRaw], [Event], [Reply] or [ReplyMany] and list it in
 // Config.Subscriptions or a [Service]. The nats:listen command runs every
 // subscription, or with --service only those of the named services.
 //
@@ -34,7 +34,7 @@ func specs(subs []Subscription) []subscription {
 }
 
 // LiveSubscription receives every matching Core NATS message while it is
-// connected. [Subscribe] and [Event] return one.
+// connected. [Subscribe], [SubscribeRaw] and [Event] return one.
 type LiveSubscription struct{ s subscription }
 
 func (l LiveSubscription) spec() subscription { return l.s }
@@ -76,7 +76,8 @@ func (l LiveSubscription) Queue(name string) QueueSubscription {
 // consumer, even across applications. Use distinct names for independent copies.
 //
 // When the handler returns an error or panics, the message is tried again
-// after 1s, 10s, 1m, and 5m. After the fifth try it is reported and not
+// after 1s, 10s, 1m, and 5m. Change this with [DurableSubscription.Tries] and
+// [DurableSubscription.Backoff]. After the last try it is reported and not
 // delivered again, and the stream's retention decides how long it stays.
 // A message that doesn't decode, or whose handler returns an error made
 // with [Reject], is reported and terminated at once.
@@ -145,6 +146,25 @@ func (d DurableSubscription) Concurrency(n int) DurableSubscription {
 	return d
 }
 
+// Tries sets how many times a message is handled before it is reported and not
+// delivered again, including the first time. It defaults to 5. For no limit,
+// set MaxDeliver to -1 in Configure.
+func (d DurableSubscription) Tries(n int) DurableSubscription {
+	d.s.tries = n
+
+	return d
+}
+
+// Backoff sets the wait before each retry of a message whose handler failed.
+// The last wait repeats. It defaults to 1s, 10s, 1m and 5m. It doesn't change
+// AckWait, so a message whose process stopped is still delivered again after
+// 30s by default.
+func (d DurableSubscription) Backoff(waits ...time.Duration) DurableSubscription {
+	d.s.backoff = waits
+
+	return d
+}
+
 // Stream names the stream to read. Without it, the listener finds the stream
 // by subject, and refuses to start when several streams store matching
 // messages.
@@ -170,9 +190,17 @@ func (d DurableSubscription) Fanout() DurableSubscription {
 
 // Configure calls configure once with the settings of the JetStream
 // consumer, after the package fills them in, such as to set MaxAckPending,
-// DeliverPolicy or a longer AckWait. The retries follow MaxDeliver, where -1
-// is unlimited, and BackOff replaces the waits between them. Keep Durable,
-// FilterSubject and AckPolicy unchanged, and leave HeadersOnly and
+// DeliverPolicy or a longer AckWait. It runs last, so MaxDeliver overrides
+// [DurableSubscription.Tries], where -1 is unlimited, and BackOff overrides
+// [DurableSubscription.Backoff]. BackOff also replaces AckWait, so the server
+// delivers a message again when a process pauses for longer than the wait.
+//
+// Set FilterSubject or FilterSubjects to choose what the consumer delivers.
+// The subscription's subject still finds the stream and names the [Param]
+// tokens. As in JetStream, new filters on a consumer that exists apply to
+// every process that reads it, and the consumer keeps its position.
+//
+// Keep Durable and AckPolicy unchanged, and leave HeadersOnly and
 // DeliverSubject unset. AckWait (or each BackOff entry) must be at least
 // 3 ns. Otherwise the application refuses to start.
 //
