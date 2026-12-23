@@ -186,8 +186,8 @@ type natsPackage struct {
 // Install returns the Laravel package that registers the nats queue
 // connection, cache, session and feature stores. Each configure function
 // runs after the package reads the environment. The application connects
-// on first use. You can use another default queue connection, but don't
-// replace the nats driver: Laravel closes the shared connection through it.
+// on first use, and closes the shared connection when it closes, even if it
+// uses another queue connection or replaces the one named nats.
 func Install(configure ...func(cfg *Config)) laravel.Package {
 	return &natsPackage{configure: configure}
 }
@@ -321,6 +321,10 @@ func (p *natsPackage) Register(app *laravel.Registrar) error {
 	d.embedded = shared || cfg.Embedded != nil
 	d.production = app.Config().App.Env == config.Production
 	app.QueueConnection("nats", queue.Connection{Driver: d, Queue: cfg.Queue})
+	// Laravel closes only the drivers of queue connections, each once, and an
+	// application can replace nats. This one keeps the driver registered, so
+	// the shared connection always closes.
+	app.QueueConnection("nats-shutdown", queue.Connection{Driver: d, Queue: cfg.Queue})
 	app.CacheStore("nats", newCacheStore(c, cfg.CacheBucket, lockBucket, app.Config().Cache.Prefix, cache, locks))
 	store := newSessionStore(c, cfg.SessionBucket, sessions, app.Config().Session.Lifetime)
 	app.SessionStore("nats", store)

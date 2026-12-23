@@ -14,6 +14,7 @@ import (
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
 	"go.laravel.com/laraveltest"
+	"go.laravel.com/queue"
 )
 
 func freePort(t *testing.T) int {
@@ -36,39 +37,47 @@ func TestTheWebServerAndWorkerShareOneEmbeddedServer(t *testing.T) {
 	assertWorkerRunsFrom(t, web, worker)
 }
 
-func TestAppCloseReleasesTheEmbeddedServerWithSyncAsTheDefaultQueue(t *testing.T) {
-	dir, port := t.TempDir(), strconv.Itoa(freePort(t))
-	cfg := laraveltest.Config()
-	cfg.Queue.Default = "sync"
-	app, err := laravel.New(laravel.Options{
-		Config:   cfg,
-		Env:      config.NewEnv(map[string]string{"NATS_EMBEDDED_DIR": dir, "NATS_EMBEDDED_PORT": port}),
-		Packages: []laravel.Package{Install()},
-	})
-	if err != nil {
-		t.Fatal(err)
+func TestAppCloseReleasesTheEmbeddedServerWithoutTheNATSQueue(t *testing.T) {
+	for name, connections := range map[string]map[string]queue.Connection{
+		"sync is the default":          nil,
+		"the app replaces nats itself": {"nats": {Driver: queue.SyncDriver}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir, port := t.TempDir(), strconv.Itoa(freePort(t))
+			cfg := laraveltest.Config()
+			cfg.Queue.Default = "sync"
+			app, err := laravel.New(laravel.Options{
+				Config:           cfg,
+				Env:              config.NewEnv(map[string]string{"NATS_EMBEDDED_DIR": dir, "NATS_EMBEDDED_PORT": port}),
+				Packages:         []laravel.Package{Install()},
+				QueueConnections: connections,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			nc, err := Connection(app.Context(t.Context()))
+			if err != nil {
+				_ = app.Close()
+				t.Fatal(err)
+			}
+			if err := app.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if !nc.IsClosed() {
+				t.Error("the NATS connection is still open after App.Close")
+			}
+			listener, err := net.Listen("tcp", "127.0.0.1:"+port)
+			if err != nil {
+				t.Fatalf("the embedded server didn't release its port: %v", err)
+			}
+			defer listener.Close()
+			lock, err := lockFile(filepath.Join(dir, "lock"))
+			if err != nil {
+				t.Fatalf("the embedded server didn't release its storage lock: %v", err)
+			}
+			_ = lock.Close()
+		})
 	}
-	nc, err := Connection(app.Context(t.Context()))
-	if err != nil {
-		_ = app.Close()
-		t.Fatal(err)
-	}
-	if err := app.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if !nc.IsClosed() {
-		t.Error("the NATS connection is still open after App.Close")
-	}
-	listener, err := net.Listen("tcp", "127.0.0.1:"+port)
-	if err != nil {
-		t.Fatalf("the embedded server didn't release its port: %v", err)
-	}
-	defer listener.Close()
-	lock, err := lockFile(filepath.Join(dir, "lock"))
-	if err != nil {
-		t.Fatalf("the embedded server didn't release its storage lock: %v", err)
-	}
-	_ = lock.Close()
 }
 
 // When the process that runs the server stops, as laravel dev's restarts
