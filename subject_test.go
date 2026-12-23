@@ -47,18 +47,10 @@ func TestSubjectContracts(t *testing.T) {
 		}
 	}
 	for _, bad := range []string{"7.8", "*", ">", "x*", "a b", "\x00", "{a}", ""} {
-		if _, e := Subject("x.{a}", "a", bad); e == nil {
-			t.Error(bad)
-		}
 		v := example
 		v.Kind = bad
 		if _, e := credit.Build(v); e == nil {
 			t.Error(bad)
-		}
-	}
-	for _, args := range [][]any{{}, {"a", true}, {"a", nil}, {"a"}, {"a", 1, "a", 2}, {Params{"a": 1, "b": 2}}, {Params{"b": 2}}} {
-		if _, e := Subject("x.{a}", args...); e == nil {
-			t.Error(args)
 		}
 	}
 	for _, sub := range []string{"x.{a}.{a}", "x.{bad", "x.{1}", "x.{}", "x.{actor}", "x.{account}.{kind}.{unknown}"} {
@@ -88,6 +80,65 @@ func TestSubjectContracts(t *testing.T) {
 		if _, e := newListen(nil, subs, nil); e == nil {
 			t.Error("registration accepted")
 		}
+	}
+}
+
+type weighed struct {
+	parcel
+	Grams int `json:"grams"`
+}
+
+var weighedOn = MustPattern[weighed]("parcels.{id}.weighed")
+
+func (weighed) PublishOn() string { return weighedOn.String() }
+
+func TestAPatternTakesTheTaggedFieldsOfAMessage(t *testing.T) {
+	event := weighed{parcel{ID: "7"}, 300}
+	if subject, err := weighedOn.Build(event); err != nil || subject != "parcels.7.weighed" {
+		t.Errorf("Build returned %q, %v, want parcels.7.weighed", subject, err)
+	}
+	if subject, err := expandSubject(event.PublishOn(), event); err != nil || subject != "parcels.7.weighed" {
+		t.Errorf("the event publishes to %q, %v, want parcels.7.weighed", subject, err)
+	}
+	ctx := subscriptionFor(weighedOn.String()).withMessage(t.Context(), Message{Subject: "parcels.7.weighed"})
+	if got, err := weighedOn.Params(ctx); err != nil || got != (weighed{parcel: parcel{ID: "7"}}) {
+		t.Errorf("Params returned %+v, %v, want only the ID", got, err)
+	}
+	if _, err := NewPattern[parcelLost]("parcels.{id}.lost"); err == nil || !strings.Contains(err.Error(), "parcelLost") {
+		t.Errorf("a message without the tag returned %v, want an error that names it", err)
+	}
+	if _, err := NewPattern[struct{ *parcel }]("parcels.{id}.lost"); err == nil {
+		t.Error("a field behind an embedded pointer is allowed, want an error because Params can't fill it")
+	}
+}
+
+func TestSubjectTagsAreIndependentOfGoFieldNames(t *testing.T) {
+	type shipment struct {
+		parcel
+		ID string `json:"shipment"`
+	}
+	type duplicate struct {
+		parcel
+		ID string `json:"shipment" nats:"id"`
+	}
+	const pattern = "parcels.{id}"
+	ctx := newApp(t, nil).Context()
+	if _, err := NewPattern[duplicate](pattern); err == nil {
+		t.Error("accepted duplicate id tags")
+	}
+	if err := Publish(ctx, pattern, duplicate{parcel{"7"}, "8"}); !errors.Is(err, nats.ErrBadSubject) {
+		t.Errorf("duplicate id tags returned %v, want nats.ErrBadSubject", err)
+	}
+	p, err := NewPattern[shipment](pattern)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := p.Build(shipment{parcel{"7"}, "8"}); err != nil || got != "parcels.7" {
+		t.Fatalf("Build returned %q, %v", got, err)
+	}
+	delivery := subscriptionFor(pattern).withMessage(ctx, Message{Subject: "parcels.7"})
+	if got, err := p.Params(delivery); err != nil || got != (shipment{parcel{"7"}, ""}) {
+		t.Fatalf("Params returned %+v, %v", got, err)
 	}
 }
 
@@ -195,11 +246,6 @@ var routes = []struct {
 		}
 		return fmt.Sprintf("billing.%d.credit.%s.%d", p.Account, p.Kind, p.Actor), nil
 	}, readManual},
-	{"Map", creditPattern, func(p creditFields) (string, error) {
-		return Subject(creditPattern, Params{"account": p.Account, "kind": p.Kind, "actor": p.Actor})
-	}, readDynamic},
-	{"Pairs", creditPattern, func(p creditFields) (string, error) {
-		return Subject(creditPattern, "account", p.Account, "kind", p.Kind, "actor", p.Actor)
-	}, readDynamic},
+	{"Named", creditPattern, credit.Build, readDynamic},
 	{"Typed", credit.String(), credit.Build, credit.Params},
 }

@@ -256,6 +256,40 @@ func TestAMessageBecomesAnEventUnlessItWouldLoop(t *testing.T) {
 	}
 }
 
+type regionMoved struct {
+	Region string `json:"region" nats:"region"`
+}
+
+func (regionMoved) PublishOn() string { return "regions.{region}.moved" }
+
+func TestAnEventWithANamedTokenCantTriggerItself(t *testing.T) {
+	for _, subject := range []string{"regions.>", "regions.*.moved", "regions.{area}.moved"} {
+		if _, err := newListen(nil, []Subscription{Event[regionMoved](subject)}, nil); err == nil {
+			t.Errorf("Event[regionMoved] on %s is allowed, want an error because it receives every regionMoved", subject)
+		}
+	}
+
+	s := runServer(t)
+	got := make(chan string, 4)
+	client := laraveltest.New(t, laravel.Options{
+		Packages: []laravel.Package{Install()},
+		Listeners: []laravel.Listener{laravel.Listen(func(_ context.Context, e regionMoved) error {
+			got <- e.Region
+			return nil
+		})},
+	}, laraveltest.Env(map[string]string{"NATS_URL": s.ClientURL()}))
+	listen(t, s, client, Event[regionMoved]("regions.eu.*"))
+	send(t, s, "regions.eu.planned", `{"region":"eu"}`, `{"region":"eu.west"}`, `{"region":"us"}`)
+	select {
+	case region := <-got:
+		if region != "us" {
+			t.Errorf("dispatched region %q, want only us, which publishes outside regions.eu.*", region)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no event dispatched")
+	}
+}
+
 func TestAnEventThatPublishesToItsOwnSubscriptionIsRefused(t *testing.T) {
 	if _, err := newListen(nil, []Subscription{Event[orderCreated]("orders.>")}, nil); err == nil {
 		t.Error("Event[orderCreated] on orders.> is allowed, want an error because orderCreated publishes to orders.created")
@@ -266,21 +300,21 @@ func TestAnEventThatPublishesToItsOwnSubscriptionIsRefused(t *testing.T) {
 	if _, err := newListen(nil, []Subscription{Event[orderCreated]("orders.processed")}, nil); err != nil {
 		t.Error(err)
 	}
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, eventSubjects("orders.>"))
 	sub := Event[orderCreated]("orders.paid").Durable("ledger")
 	for _, configure := range []func(*jetstream.ConsumerConfig){
 		func(c *jetstream.ConsumerConfig) { c.FilterSubject = "orders.*" },
 		func(c *jetstream.ConsumerConfig) { c.FilterSubjects = []string{"orders.paid", "orders.created"} },
 	} {
-		if _, err := newListen(nil, []Subscription{sub.Configure(configure)}, nil); err == nil {
-			t.Error("allowed a consumer that receives orders.created")
+		if err := listenerFailure(t, client, sub.Configure(configure)); !strings.Contains(err.Error(), "publishes to orders.created") {
+			t.Fatal(err)
 		}
 	}
 	safe := Event[orderCreated]("orders.*").Durable("ledger").Configure(func(c *jetstream.ConsumerConfig) {
 		c.FilterSubjects = []string{"orders.paid", "orders.shipped"}
 	})
-	if _, err := newListen(nil, []Subscription{safe}, nil); err != nil {
-		t.Error(err)
-	}
+	listen(t, s, client, safe)
 }
 
 func TestEventChecksFiltersResolvedAtListenerStartup(t *testing.T) {
@@ -304,6 +338,22 @@ func TestEventChecksFiltersResolvedAtListenerStartup(t *testing.T) {
 	listen(t, s, client, Event[orderCreated]("orders.*").Bind("LARAVEL_EVENTS", "paid"))
 }
 
+func TestEventOnlyLoopsOnSubjectsTheStreamStores(t *testing.T) {
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests, eventSubjects("regions.*.planned", "regions.ca.moved"))
+	listen(t, s, client, Event[regionMoved]("regions.>").Durable("moves"))
+	got := subscribe(t, s, "regions.*.moved")
+	send(t, s, "regions.eu.planned", `{"region":"ca"}`, `{"region":"eu"}`)
+	select {
+	case msg := <-got:
+		if msg.Subject != "regions.eu.moved" {
+			t.Fatalf("published to %s, want only the subject outside the stream", msg.Subject)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("no event outside the stream")
+	}
+}
+
 func TestEventChecksTheConsumerFiltersBeforeDispatch(t *testing.T) {
 	s := runServer(t)
 	got := make(chan string, 2)
@@ -325,6 +375,39 @@ func TestEventChecksTheConsumerFiltersBeforeDispatch(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("no event dispatched")
+	}
+}
+
+func TestEventFollowsLiveConsumerFilterChanges(t *testing.T) {
+	s := runServer(t)
+	client := newApp(t, map[string]string{"NATS_URL": s.ClientURL()}, publishInTests, eventSubjects("regions.>"))
+	listen(t, s, client, Event[*regionMoved]("regions.eu.*").Durable("moves"))
+	js, err := jetstream.New(connect(t, s))
+	if err != nil {
+		t.Fatal(err)
+	}
+	consumer, err := js.Consumer(t.Context(), "LARAVEL_EVENTS", "moves")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := consumer.CachedInfo().Config
+	cfg.FilterSubject = ""
+	cfg.FilterSubjects = []string{"regions.us.*", "regions.ca.*"}
+	if _, err := js.UpdateConsumer(t.Context(), "LARAVEL_EVENTS", cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	got := subscribe(t, s, "regions.*.moved")
+	send(t, s, "regions.us.planned", `{"region":"ca"}`, `{"region":"eu"}`, `{"region":"jp"}`)
+	for _, want := range []string{"regions.eu.moved", "regions.jp.moved"} {
+		select {
+		case msg := <-got:
+			if msg.Subject != want {
+				t.Fatalf("published to %s, want %s after the filter change", msg.Subject, want)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("no message on %s", want)
+		}
 	}
 }
 

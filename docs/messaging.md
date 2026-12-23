@@ -39,7 +39,9 @@ func (OrderCreated) PublishOn() string { return "orders.created" }
 err := event.Dispatch(ctx, OrderCreated{OrderID: 42})
 ```
 
-The message is the event's JSON, `{"order_id":42}`, with no Laravel envelope, so any NATS client can read it. An event dispatched in a database transaction publishes after the commit, and a rollback discards it. The publish doesn't need the queue, so it works with any `QUEUE_CONNECTION`.
+The message is the event's JSON, `{"order_id":42}`, with no Laravel envelope, so any NATS client can read it. The publish doesn't need the queue, so it works with any `QUEUE_CONNECTION`.
+
+The NATS listener builds the subject and encodes the message at dispatch. Changes that later listeners make to the event don't change the message. In a database transaction, the message waits for the commit and a rollback discards it. Without the outbox, an event whose `AtDispatch()` returns `true` publishes immediately, even if the transaction later rolls back.
 
 A core publish doesn't wait for anyone, so clients that aren't connected miss the message. A matching stream can still store the message.
 
@@ -58,7 +60,44 @@ func (e PaymentReceived) MessageID() string { return "payment-" + e.PaymentID }
 
 The dispatch waits for the stream that stores the subject to acknowledge the message, and fails when no stream stores it. It never falls back to a core publish. `MessageID() string` is optional, and the stream drops copies with the same ID within its duplicate window. For a [managed subject](#streams-and-retention), the package creates the events stream before the first publish. When the stream is gone, such as after someone deletes it while the app runs, the publish creates it again and tries once more. An event can't have both methods, and dispatching one that does fails.
 
-A failed publish fails the dispatch, and the event's later listeners don't run. To publish a message that isn't an event, call `laravelnats.Publish(ctx, "audit.login", v)` for a core publish, or `laravelnats.PublishDurable(ctx, "payments.refunded", v)` for a JetStream publish.
+### Put event fields in the subject
+
+Name a token in the subject, and add a `nats` tag to the field that fills it. Other fields need no `nats` tag:
+
+```go
+type Shipped struct {
+	ID    string `json:"id" nats:"id"`
+	Grams int    `json:"grams"`
+}
+
+var shipped = laravelnats.MustPattern[Shipped]("orders.{id}.shipped")
+
+func (Shipped) PublishOn() string { return shipped.String() }
+
+err := event.Dispatch(ctx, Shipped{ID: "7", Grams: 300}) // publishes to orders.7.shipped
+```
+
+**`MustPattern` checks the tags when the app starts**, and panics when `Shipped` has no field for a token. You can also return the string `"orders.{id}.shipped"` from `PublishOn`, but then a missing tag fails only when you dispatch the event. The values are always checked when you publish.
+
+Exactly one exported string or integer field must have the tag. An embedded struct can hold it, even if the outer struct has a field with the same Go name. A field with `json:"-"` fills the subject and stays out of the body. Publishing can read a field through an embedded pointer if it isn't nil. `NewPattern` and `MustPattern` require an embedded value instead, so `Params` can fill the field in a zero value.
+
+The publish fails with an error that wraps `nats.ErrBadSubject` for a nil event pointer, a missing or duplicate tag, or an invalid token such as `""`, `7.eu` or `7 8`. Joining strings instead would send the ID `7.eu` to `orders.7.eu.shipped`. Return `""` from `PublishOn` only to skip the publish on purpose.
+
+`PublishDurableOn`, `Publish` and `PublishDurable` fill tokens in the same way:
+
+```go
+var weighed = laravelnats.MustPattern[Weighed]("orders.{id}.weighed")
+
+err := laravelnats.Publish(ctx, weighed.String(), Weighed{ID: "7", Grams: 300})
+```
+
+When the value isn't in the message, [build the subject](#name-subject-tokens) from a struct that holds it. `Request` and `RequestMany` don't fill tokens.
+
+### Handle failures and publish without an event
+
+A subject or encoding error fails the dispatch before commit and stops later listeners. A send error also fails the dispatch if the message goes out immediately. If the send fails after commit, Laravel reports the error but cannot roll back the transaction. Use the [outbox](outbox.md) for retries.
+
+To publish a message that isn't an event, call `laravelnats.Publish(ctx, "audit.login", v)` for a core publish, or `laravelnats.PublishDurable(ctx, "payments.refunded", v)` for a JetStream publish.
 
 `Publish`, `PublishDurable`, `Request` and `RequestMany` accept `WithHeader` for one value or `WithHeaders` for a `nats.Header`. `WithHeaders` copies the values when you create the option, so you can reuse it even if the original map changes. Both publish functions also accept `WithMessageID`:
 
@@ -103,7 +142,7 @@ for _, change := range changes {
 
 Core `Publish` rejects all five expectations and `WithAck`. Inside an [outbox](outbox.md) transaction, `PublishDurable` accepts only `WithExpectStream`. It rejects sequence and last message ID checks before writing a row because the caller can't handle a conflict after commit. It rejects `WithAck` too, because nothing is published before the commit. These restrictions also apply to the equivalent NATS headers. Unsupported options return an error that wraps `nats.ErrInvalidArg`.
 
-In tests, which run with `APP_ENV=testing`, publishing does nothing, so tests need no NATS server. `LastSequence` returns an error instead, because it has no sequence to give. To publish and handle messages in a test, use [`natstest`](testing.md), which runs a real server inside the test.
+In tests, which run with `APP_ENV=testing`, publishing checks the subject and encodes the message, but sends nothing, so tests need no NATS server. An invalid subject, or a value that can't be encoded, fails as it does in production. `LastSequence` returns an error instead, because it has no sequence to give. To publish and handle messages in a test, use [`natstest`](testing.md), which runs a real server inside the test.
 
 [examples/events](../examples/events) runs core publishes, and [examples/stream](../examples/stream) runs durable ones.
 
@@ -169,7 +208,11 @@ func ForgetPrice(ctx context.Context, e PriceUpdated) error {
 }
 ```
 
-An event that `Event` dispatches must not publish to a subject the subscription receives, or it would receive itself forever. The listener checks the event's zero value at startup and each decoded event before dispatch. For JetStream it checks the consumer's filters, including any you set in `Configure`. For a consumer without filters it uses the stream's subjects when available. It also checks the incoming subject on every delivery.
+An event that `Event` dispatches must not publish to a subject the subscription receives, or it would receive itself forever. The listener checks the event's zero value at startup and each decoded event against the incoming subject before dispatch.
+
+Another reader can change a JetStream consumer's filters while the listener runs. Before dispatching an event that would publish to a different subject, the listener asks JetStream for the current filters. If a filter matches or the consumer has no filters, the listener also checks the stream's subjects when available. For example, a consumer filtered to `regions.>` can safely publish to `regions.eu.moved` if its stream stores only `regions.*.planned`. If either request fails, the listener follows the consumer's retry policy instead of dispatching the event.
+
+An event with a [named token](#put-event-fields-in-the-subject), such as `orders.{id}.shipped`, is refused at startup when the subscription receives every subject of the pattern. When it receives only some, such as `orders.7.*`, the listener rejects each message that would publish back to it. It also rejects a message whose fields can't fill the subject.
 
 The `nats:listen` command runs the subscriptions. `laravel dev` doesn't start it, so run it in another terminal, next to the web server and the queue worker, and restart it after you change its code:
 
@@ -218,18 +261,7 @@ reply, err := laravelnats.Request[laravelnats.Raw](ctx, "device.7.command", lara
 
 Read `laravelnats.Param(ctx, "account")` in middleware or the handler. It returns the raw token, or `""` if the parameter is absent. `MessageFrom(ctx)` still gives the concrete subject. Parameters identify parts of a subject. They do not authenticate a caller.
 
-Use `Subject` to build the concrete string for `Request` or `Publish`. Supply a `laravelnats.Params{"account": "7"}` map or name/value pairs:
-
-```go
-subject, err := laravelnats.Subject("billing.{account}.invoice", "account", "7")
-if err != nil {
-	return err
-}
-```
-
-Supply one string or integer per name. Builders reject empty tokens, dots, wildcards, braces, whitespace and control characters. They cannot build a pattern containing anonymous wildcards. `Request`, `Publish`, `PublishDurable` and event publishing do not expand parameters. They refuse a subject with braces, so a pattern can't reach a handler as if it were a value. The events stream takes native subjects, such as `billing.*.paid`, and the app refuses to start when one has braces.
-
-To share one typed definition between callers and listeners, tag a struct with one exported string or integer field per name:
+Publishing [fills named tokens from the message](#put-event-fields-in-the-subject). For `Request`, or to publish with values that aren't in the message, declare a pattern with a struct that has one exported string or integer field per name:
 
 ```go
 type InvoiceSubject struct {
@@ -237,9 +269,16 @@ type InvoiceSubject struct {
 }
 
 var invoices = laravelnats.MustPattern[InvoiceSubject]("billing.{account}.invoice")
+
+subject, err := invoices.Build(InvoiceSubject{Account: 7})
+if err != nil {
+	return err
+}
 ```
 
-Register `invoices.String()`, send to the result of `invoices.Build(InvoiceSubject{Account: 7})` and read `invoices.Params(ctx)` in the handler. `MustPattern` panics on an invalid declaration. `NewPattern` returns the error.
+`Build` rejects empty tokens, dots, wildcards, braces, whitespace and control characters. **It can't tell a missing integer from `0`**, so set every field. A pattern can't contain anonymous wildcards. `Request` and `RequestMany` do not fill tokens. They refuse a subject with braces, so a pattern can't reach a handler as if it were a value. The events stream takes native subjects, such as `billing.*.paid`, and the app refuses to start when one has braces.
+
+Share the pattern between callers and listeners: register `invoices.String()` and read `invoices.Params(ctx)` in the handler. `Params` fills only the tagged fields. `MustPattern` panics on an invalid declaration, such as a name without a field or a tag that the pattern doesn't name. `NewPattern` returns the error.
 
 Return an error from `Params` as it is. An invalid token, such as `07` or a number too large for the field, is already marked with `Reject`. A subscription to a different pattern is a mistake in the listener, so its error is not. Use string fields for identifiers that must retain their spelling. See a [typed credit contract](application.md#layout-2-let-a-native-client-call-billing) for a full example.
 
@@ -561,7 +600,7 @@ if err != nil {
 fmt.Println(reply.Value, reply.Header.Get("X-Carrier"))
 ```
 
-`Request` waits until `ctx` ends, or 5 seconds when `ctx` has no deadline. When nothing listens on the subject, it fails at once with an error that wraps `nats.ErrNoResponders`. A reply with `Nats-Service-Error` or `Nats-Service-Error-Code` returns a `*laravelnats.ServiceError` with the available code and description. In tests, `Request` returns an error unless `cfg.PublishInTests` is set.
+`Request` waits until `ctx` ends, or 5 seconds when `ctx` has no deadline. When nothing listens on the subject, it fails at once with an error that wraps `nats.ErrNoResponders`. A reply with `Nats-Service-Error` or `Nats-Service-Error-Code` returns a `*laravelnats.ServiceError` with the available code and description. In tests, `Request` returns an error unless the test uses [`natstest`](testing.md), which is recommended, or sets `cfg.PublishInTests`.
 
 To answer requests, add a `Reply` to the subscriptions:
 
@@ -677,7 +716,7 @@ The loop stops after three replies or 250 ms without another reply after the fir
 
 Use `laravelnats.UntilEmpty()` for an empty end marker. It passes service errors through to the loop even when the payload is empty. With several responders, a marker from the first one to finish would stop collection for all of them.
 
-The context deadline (5 seconds by default) ends collection normally unless you requested an end marker. If the deadline arrives before that marker, the loop yields `context.DeadlineExceeded` so you can detect an incomplete stream. `Stall` and `MaxReplies` still end collection normally if reached first. Only `RequestMany` accepts these stopping conditions. Explicit cancellation or `nats.ErrNoResponders` gives the loop a final error. Read the iterator once. Use `break` to release the inbox early. As with `Request`, set `Config.PublishInTests` to send requests in tests.
+The context deadline (5 seconds by default) ends collection normally unless you requested an end marker. If the deadline arrives before that marker, the loop yields `context.DeadlineExceeded` so you can detect an incomplete stream. `Stall` and `MaxReplies` still end collection normally if reached first. Only `RequestMany` accepts these stopping conditions. Explicit cancellation or `nats.ErrNoResponders` gives the loop a final error. Read the iterator once. Use `break` to release the inbox early. As with `Request`, use [`natstest`](testing.md) to send requests in tests.
 
 ### Stream results from one handler
 

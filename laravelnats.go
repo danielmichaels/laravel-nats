@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
@@ -140,8 +141,13 @@ type Config struct {
 	// ConfigureFeatures changes the stream of the feature bucket.
 	ConfigureFeatures func(*jetstream.StreamConfig)
 
-	// PublishInTests enables publishing and requests in application tests.
-	// Otherwise publishing does nothing and Request and RequestMany return errors.
+	// PublishInTests makes application tests publish and send requests to the
+	// server that URL or Embedded names, and the application refuses to start
+	// its tests without one. To test messaging, use the natstest package
+	// instead, which gives each test its own server. Use PublishInTests for what
+	// natstest can't test, such as the server's permissions. With neither,
+	// publishing checks each message and sends nothing, and Request and
+	// RequestMany return errors.
 	PublishInTests bool
 	// Outbox stores events and messages from Publish and PublishDurable in
 	// nats_outbox during a database transaction. Laravel publishes them in
@@ -237,6 +243,12 @@ func (p *Package) Register(app *laravel.Registrar) error {
 	url := cfg.URL
 	shared := cfg.URL == "" && cfg.Embedded == nil
 	var e *embedded
+	// The client skips blank entries, and a list with no other entry means port
+	// 4222 on this machine.
+	named := cfg.Embedded != nil || strings.ContainsFunc(cfg.URL, func(r rune) bool { return r != ',' && !unicode.IsSpace(r) })
+	if cfg.PublishInTests && !named && app.Config().App.Env == config.Testing {
+		return errors.New("laravelnats: Config.PublishInTests needs a server, or tests could publish to a development server: remove it and use natstest, or set NATS_URL or Config.Embedded")
+	}
 	if shared {
 		if cfg.authenticates() {
 			return errors.New("laravelnats: the embedded NATS server takes no credentials or TLS: set NATS_URL to use them")
@@ -325,13 +337,10 @@ func (p *Package) Register(app *laravel.Registrar) error {
 	}
 	app.FeatureStore("nats", newFeatureStore(c, cfg.FeatureBucket, features))
 	app.Services(c)
-	app.Listeners(laravel.ListenAtDispatch(checkEvent[Publishable]), laravel.ListenAtDispatch(checkEvent[DurablePublishable]))
+	app.Listeners(laravel.ListenAtDispatch(c.publishEvent), laravel.ListenAtDispatch(c.publishDurableEvent))
 	if cfg.Outbox {
-		app.Listeners(laravel.ListenAtDispatch(c.publishEvent), laravel.ListenAtDispatch(c.publishDurableEvent))
 		app.Migrations(outboxMigration, outboxHeadersMigration, outboxBase64Migration)
 		app.Ticks(c.outboxTick())
-	} else {
-		app.Listeners(laravel.Listen(c.publishEvent), laravel.Listen(c.publishDurableEvent))
 	}
 	listen, err := newListen(c, cfg.Subscriptions, cfg.Services)
 	if err != nil {

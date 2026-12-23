@@ -1,6 +1,6 @@
 # Test messaging
 
-In tests, `Publish` and `PublishDurable` do nothing and `Request` returns an error, so most tests need no NATS server. To test what your application sends and handles, use `natstest`. It runs a real NATS server with JetStream inside the test, so subjects, streams, replies and retries work as they do in production. It needs no Docker and opens no port.
+In tests, dispatching an event, `Publish` and `PublishDurable` check the subject and encode the message, but send nothing. `Request` returns an error. So most tests need no NATS server. To test what your application sends and handles, use `natstest`. It runs a real NATS server with JetStream inside the test, so subjects, streams, replies and retries work as they do in production. It needs no Docker and opens no port.
 
 ```go
 import "github.com/danielmichaels/laravel-nats/natstest"
@@ -50,7 +50,7 @@ Each test gets its own empty server, and the queue, cache and session stores use
 - **Retries take real time.** `client.Travel` doesn't move the server's clock, so the default first retry comes after 1 second and the second after 10. A `Reject` and the last try aren't retried.
 - `Listen` doesn't run ticks. An outbox message that failed to publish waits until you call `client.Tick("laravelnats:outbox")`.
 - Assertions see what the application sends through this package, not calls on `Connection` or `JetStream`. `AssertPublished` matches the exact subject.
-- The server has no authentication, so it doesn't test [permissions](production.md#permissions).
+- The server has no authentication, so it doesn't test [permissions](production.md#permissions). To test those, start a server with your permissions, and set `cfg.PublishInTests = true` with its address in `NATS_URL`. The application refuses to start its tests when `PublishInTests` is set without `NATS_URL`, `cfg.URL` or `cfg.Embedded`, so they can't publish to a development server on port 4222 by accident.
 
 To test a handler's logic alone, call its Go function with `client.Context()`.
 

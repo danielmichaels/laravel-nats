@@ -63,7 +63,7 @@ type handled struct {
 
 // New starts a NATS server for t and connects the application that client
 // tests to it, in place of the server in its settings. It also turns on
-// publishing and requests, which otherwise do nothing in tests. The server has
+// publishing and requests, which otherwise send nothing in tests. The server has
 // no authentication, keeps its data in a temporary directory, opens no port,
 // and stops when the test ends.
 //
