@@ -17,8 +17,12 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-          cache: false
       - run: .github/check-example-versions.sh
+      - name: Vet the agent skill against this checkout and the latest release
+        run: |
+          skill="$PWD/.agents/skills/using-laravel-nats"
+          go vet "$skill"/*.go
+          go -C examples/basic vet "$skill"/*.go
 
   changes:
     name: Find Go changes
