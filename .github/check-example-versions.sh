@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Fails when an example requires a version of laravel-nats other than the
 # latest release tag on origin, or replaces it with the code in this
-# repository. The examples show what users install, so an example of a new
-# feature waits for the release that has it.
+# repository, or when it fails go vet. The examples show what users install,
+# so an example of a new feature waits for the release that has it.
 set -euo pipefail
 
 cd "$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
@@ -29,6 +29,10 @@ for mod in examples/*/go.mod; do
 	if [[ $required != "$latest" ]]; then
 		failed=1
 		echo "::error file=$mod::$dir requires $module ${required:-at no version}, not $latest. Run .github/bump-examples.sh $latest."
+	fi
+	if ! (cd "$dir" && go vet ./...); then
+		failed=1
+		echo "::error file=$mod::go vet failed in $dir."
 	fi
 done
 exit "$failed"
