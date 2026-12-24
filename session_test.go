@@ -23,7 +23,7 @@ import (
 
 func sessionStoreOn(t *testing.T, url string, lifetime time.Duration) *sessionStore {
 	t.Helper()
-	nc := mustConnect(t, url)
+	nc := connect(t, url)
 
 	return newSessionStore(&conn{connect: func() (*nats.Conn, error) { return nc, nil }}, testStore("TEST_SESSIONS", 1), lifetime)
 }
@@ -155,7 +155,7 @@ func TestALogoutDuringARequestKeepsTheSessionDestroyed(t *testing.T) {
 
 func countSessionReads(t *testing.T, url string) func() int {
 	t.Helper()
-	counter := mustConnect(t, url)
+	counter := connect(t, url)
 	reads, err := counter.SubscribeSync("$JS.API.STREAM.MSG.GET.>")
 	if err != nil {
 		t.Fatal(err)

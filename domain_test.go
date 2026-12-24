@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/nats-io/nats-server/v2/server"
-	"github.com/nats-io/nats.go/jetstream"
 
 	laravel "go.laravel.com"
 	"go.laravel.com/queue"
@@ -55,7 +54,7 @@ func TestEveryFeatureUsesTheJetStreamDomain(t *testing.T) {
 			}
 
 			var got atomic.Int64
-			stop := listen(t, leaf, client, Subscribe("payments.received", func(_ context.Context, o order) error { got.Add(int64(o.N)); return nil }).Durable(name))
+			stop := listen(t, client, Subscribe("payments.received", func(_ context.Context, o order) error { got.Add(int64(o.N)); return nil }).Durable(name))
 			before := got.Load()
 			check("publish", PublishDurable(ctx, "payments.received", order{N: 1}))
 			waitFor(t, func() bool { return got.Load() > before })
@@ -87,10 +86,7 @@ func TestEveryFeatureUsesTheJetStreamDomain(t *testing.T) {
 	}
 
 	for s, want := range map[*server.Server]int{hub: 6, leaf: 0} {
-		js, err := jetstream.New(connect(t, s))
-		if err != nil {
-			t.Fatal(err)
-		}
+		js := openJetStream(t, connect(t, s.ClientURL()))
 		info, err := js.AccountInfo(t.Context())
 		if err != nil {
 			t.Fatal(err)

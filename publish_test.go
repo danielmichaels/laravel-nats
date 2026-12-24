@@ -75,11 +75,7 @@ func eventSubjects(subjects ...string) func(*Config) {
 // receives on subject.
 func subscribe(t *testing.T, s *server.Server, subject string) chan *nats.Msg {
 	t.Helper()
-	nc, err := nats.Connect(s.ClientURL())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(nc.Close)
+	nc := connect(t, s.ClientURL())
 	got := make(chan *nats.Msg, 8)
 	if _, err := nc.ChanSubscribe(subject, got); err != nil {
 		t.Fatal(err)
@@ -114,7 +110,7 @@ func TestSubscribersReceivePublishHeaders(t *testing.T) {
 		got <- m
 		return nil
 	}
-	listen(t, s, client, Subscribe("audit.login", read), Subscribe("payments.received", read).Durable("payments"))
+	listen(t, client, Subscribe("audit.login", read), Subscribe("payments.received", read).Durable("payments"))
 	opts := []PublishOption{WithHeader("X-Tag", "first"), WithHeader("X-Tag", "second"), WithHeader("X-Trace", "trace"), WithMessageID("msg-1")}
 	for subject, publish := range map[string]func() error{
 		"audit.login":       func() error { return Publish(client.Context(), "audit.login", 1, opts...) },
@@ -145,7 +141,7 @@ func TestDurablePublishExpectations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	js, _ := jetstream.New(nc)
+	js := openJetStream(t, nc)
 	if _, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "ORDERS", Subjects: []string{"orders.>"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -262,12 +258,8 @@ func TestAPublishFillsItsSubjectFromTheMessage(t *testing.T) {
 
 func TestAStreamKeepsOneCopyOfARepeatedEvent(t *testing.T) {
 	s := runServer(t)
-	nc, err := nats.Connect(s.ClientURL())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(nc.Close)
-	js, _ := jetstream.New(nc)
+	nc := connect(t, s.ClientURL())
+	js := openJetStream(t, nc)
 	stream, err := js.CreateStream(t.Context(), jetstream.StreamConfig{Name: "ORDERS", Subjects: []string{"orders.>"}})
 	if err != nil {
 		t.Fatal(err)
@@ -434,10 +426,7 @@ func TestEventsStreamUsesTheServerDefaultsUnlessMaxAgeIsSet(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			js, err := jetstream.New(nc)
-			if err != nil {
-				t.Fatal(err)
-			}
+			js := openJetStream(t, nc)
 			stream, err := js.Stream(t.Context(), "LARAVEL_EVENTS")
 			if err != nil {
 				t.Fatal(err)
@@ -461,10 +450,7 @@ func TestADurablePublishCreatesTheEventsStreamAgainAfterItIsDeleted(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	js, err := jetstream.New(nc)
-	if err != nil {
-		t.Fatal(err)
-	}
+	js := openJetStream(t, nc)
 	if err := js.DeleteStream(t.Context(), "LARAVEL_EVENTS"); err != nil {
 		t.Fatal(err)
 	}
@@ -514,10 +500,7 @@ func TestADurablePublishRefusesAStreamThatReplacedTheEventsStream(t *testing.T) 
 	if err := PublishDurable(ctx, "payments.received", order{N: 1}); err != nil {
 		t.Fatal(err)
 	}
-	js, err := jetstream.New(mustConnect(t, s.ClientURL()))
-	if err != nil {
-		t.Fatal(err)
-	}
+	js := openJetStream(t, connect(t, s.ClientURL()))
 	if err := js.DeleteStream(t.Context(), "LARAVEL_EVENTS"); err != nil {
 		t.Fatal(err)
 	}
@@ -540,10 +523,7 @@ func TestADurablePublishRefusesAStreamThatReplacedTheEventsStream(t *testing.T) 
 // The application may reorder and add the subjects of its events stream.
 func TestTheEventsStreamTakesNewSubjects(t *testing.T) {
 	s := runServer(t)
-	js, err := jetstream.New(mustConnect(t, s.ClientURL()))
-	if err != nil {
-		t.Fatal(err)
-	}
+	js := openJetStream(t, connect(t, s.ClientURL()))
 	if _, err := js.CreateStream(t.Context(), jetstream.StreamConfig{Name: "LARAVEL_EVENTS", Subjects: []string{"orders.>", "users.>"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -577,10 +557,7 @@ func TestTheEventsStreamKeepsSubjectsThatTheAppDoesntDeclare(t *testing.T) {
 	if err := PublishDurable(narrow.Context(), "orders.new", order{N: 1}); err != nil {
 		t.Fatal(err)
 	}
-	js, err := jetstream.New(mustConnect(t, s.ClientURL()))
-	if err != nil {
-		t.Fatal(err)
-	}
+	js := openJetStream(t, connect(t, s.ClientURL()))
 	for _, subject := range []string{"orders.old", "invoices.new"} {
 		if _, err := js.Publish(t.Context(), subject, []byte(`{"n":2}`)); err != nil {
 			t.Errorf("the stream stopped storing %s: %v", subject, err)

@@ -44,11 +44,7 @@ func clusterDriver(t *testing.T, lease time.Duration, nodes []*server.Server) (*
 	for _, s := range nodes {
 		urls = append(urls, s.ClientURL())
 	}
-	nc, err := nats.Connect(strings.Join(urls, ","), nats.ReconnectWait(100*time.Millisecond), nats.MaxReconnects(-1))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(nc.Close)
+	nc := connect(t, strings.Join(urls, ","), nats.ReconnectWait(100*time.Millisecond), nats.MaxReconnects(-1))
 	d := newDriver(&conn{nc: nc}, testConfig(t, func(cfg *Config) { cfg.Replicas = 3 }))
 	d.lease = lease
 	d.leases.cfg.MaxAge = 5 * lease
@@ -124,10 +120,7 @@ func TestAReservedJobSurvivesLosingTheConnectedNode(t *testing.T) {
 // a start with replicas applies them, also to lower them.
 func TestOnlyAnExplicitReplicaCountChangesTheReplicas(t *testing.T) {
 	_, nc := clusterDriver(t, queue.Lease, runCluster(t))
-	js, err := jetstream.New(nc)
-	if err != nil {
-		t.Fatal(err)
-	}
+	js := openJetStream(t, nc)
 	for _, c := range []struct {
 		name           string
 		configure      func(*Config)

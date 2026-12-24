@@ -235,11 +235,7 @@ func testRelaysAtOnce(t *testing.T, databaseURL string) {
 	if err := db.Table(outboxTable).Insert(ctx, rows...); err != nil {
 		t.Fatal(err)
 	}
-	nc, err := nats.Connect(s.ClientURL())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer nc.Close()
+	nc := connect(t, s.ClientURL())
 	got := make(chan *nats.Msg, 2*total)
 	if _, err := nc.ChanSubscribe("orders.created", got); err != nil {
 		t.Fatal(err)
@@ -312,7 +308,7 @@ func TestOutboxPreservesHeadersThroughCommitAndRetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	js, _ := jetstream.New(nc)
+	js := openJetStream(t, nc)
 	stream, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "ORDERS", Subjects: []string{"orders.paid"}})
 	if err != nil {
 		t.Fatal(err)
@@ -375,11 +371,7 @@ func testRelayAfterCommit(t *testing.T, databaseURL string) {
 	if _, err := db.Table(outboxTable).Delete(ctx); err != nil {
 		t.Fatal(err)
 	}
-	nc, err := nats.Connect(s.ClientURL())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer nc.Close()
+	nc := connect(t, s.ClientURL())
 	got := make(chan *nats.Msg, 8)
 	if _, err := nc.ChanSubscribe("orders.created", got); err != nil {
 		t.Fatal(err)
@@ -388,7 +380,7 @@ func testRelayAfterCommit(t *testing.T, databaseURL string) {
 		t.Fatal(err)
 	}
 
-	err = db.Transaction(ctx, func(ctx context.Context) error {
+	err := db.Transaction(ctx, func(ctx context.Context) error {
 		if err := db.AfterCommit(ctx, func(context.Context) error { return relay.Tick("laravelnats:outbox") }); err != nil {
 			return err
 		}
@@ -556,15 +548,8 @@ func testRowsThatFail(t *testing.T, databaseURL string) {
 	s := runServer(t)
 	client := outboxApp(t, s.ClientURL(), databaseURL, laraveltest.RefreshDatabase)
 	ctx := client.Context()
-	nc, err := nats.Connect(s.ClientURL())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer nc.Close()
-	js, err := jetstream.New(nc)
-	if err != nil {
-		t.Fatal(err)
-	}
+	nc := connect(t, s.ClientURL())
+	js := openJetStream(t, nc)
 	if _, err := js.CreateStream(t.Context(), jetstream.StreamConfig{Name: "ORDERS", Subjects: []string{"orders.>"}, MaxMsgSize: 100}); err != nil {
 		t.Fatal(err)
 	}

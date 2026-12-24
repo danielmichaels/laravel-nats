@@ -46,7 +46,7 @@ func TestDiscoveryCountsFinishedRequestsAndTheirErrors(t *testing.T) {
 		Name: "pricing", Version: "1.0.0", Middleware: []Middleware{cleanup},
 		Subscriptions: []Subscription{Reply("pricing.quote", quote).Concurrency(4)},
 	}})
-	nc := connect(t, s)
+	nc := connect(t, s.ClientURL())
 
 	replies := make([]*nats.Msg, 4)
 	var wg sync.WaitGroup
@@ -115,11 +115,7 @@ func TestDiscoverySharesTheResponseAllowanceAcrossServices(t *testing.T) {
 		{Name: "billing", Version: "1.0.0", Subscriptions: []Subscription{Reply("billing.quote", echo)}},
 		{Name: "pricing", Version: "1.0.0", Subscriptions: []Subscription{Reply("pricing.quote", echo)}},
 	})
-	nc, err := nats.Connect(s.ClientURL(), nats.UserInfo("operator", "secret"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer nc.Close()
+	nc := connect(t, s.ClientURL(), nats.UserInfo("operator", "secret"))
 	for _, verb := range []string{"PING", "INFO", "STATS"} {
 		answers := discover[micro.ServiceIdentity](t, nc, "$SRV."+verb)
 		if len(answers) != 2 || answers[0].Name == answers[1].Name {
@@ -153,7 +149,7 @@ func TestDiscoveryAdvertisesEachProcessThatRunsAService(t *testing.T) {
 	env := map[string]string{"NATS_URL": s.ClientURL(), "APP_NAME": "pizza"}
 	listenWith(t, newApp(t, env), standalone, services)
 	listenWith(t, newApp(t, env), standalone, services, "--service=billing")
-	nc := connect(t, s)
+	nc := connect(t, s.ClientURL())
 
 	instances := map[string]int{}
 	for _, ping := range discover[micro.Ping](t, nc, "$SRV.PING") {
@@ -226,7 +222,7 @@ func TestDiscoveryEndsBeforeTheListenerDrains(t *testing.T) {
 			return o, nil
 		})},
 	}})
-	nc := connect(t, s)
+	nc := connect(t, s.ClientURL())
 	if _, err := nc.Request("$SRV.PING.slow", nil, time.Second); err != nil {
 		t.Fatal(err)
 	}
@@ -255,17 +251,6 @@ func TestDiscoveryEndsBeforeTheListenerDrains(t *testing.T) {
 	if err := <-stopped; err != nil {
 		t.Error(err)
 	}
-}
-
-func connect(t *testing.T, s interface{ ClientURL() string }) *nats.Conn {
-	t.Helper()
-	nc, err := nats.Connect(s.ClientURL())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(nc.Close)
-
-	return nc
 }
 
 // discover sends a discovery request and decodes every answer that

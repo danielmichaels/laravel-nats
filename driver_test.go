@@ -63,7 +63,7 @@ func TestTheDriverUsesTheConfiguredStreamAndBucket(t *testing.T) {
 		cfg.QueueStream.Name, cfg.QueueStream.MaxBytes = "RENAMED", 1<<20
 		cfg.QueueLeases.MaxBytes = 2 << 20
 	})
-	nc := mustConnect(t, runServer(t).ClientURL())
+	nc := connect(t, runServer(t).ClientURL())
 	d := newDriver(&conn{nc: nc}, cfg)
 	queuetest.TestDriver(t, d)
 

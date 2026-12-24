@@ -63,7 +63,7 @@ func TestRequestsRejectInvalidSubjectsAndOptionsBeforeConnecting(t *testing.T) {
 func TestRequestManyDeadlineOnlyFailsAnUnfinishedStream(t *testing.T) {
 	s := runServer(t)
 	client := newApp(t, sending(s))
-	listen(t, s, client, Reply("prices", func(context.Context, int) (int, error) { return 42, nil }))
+	listen(t, client, Reply("prices", func(context.Context, int) (int, error) { return 42, nil }))
 	for _, stream := range []bool{false, true} {
 		ctx, cancel := context.WithTimeout(client.Context(), 250*time.Millisecond)
 		t.Cleanup(cancel)
@@ -121,7 +121,7 @@ func TestCodeOnlyServiceErrorIsNotAnEndMarker(t *testing.T) {
 func TestReplyManyEndsEmptySuccessfulAndFailedStreams(t *testing.T) {
 	s := runServer(t)
 	client := newApp(t, sending(s))
-	listen(t, s, client, ReplyMany("prices", func(ctx context.Context, n int) iter.Seq2[int, error] {
+	listen(t, client, ReplyMany("prices", func(ctx context.Context, n int) iter.Seq2[int, error] {
 		if n == -1 {
 			t.Error("ReplyMany invoked for a publish without a reply inbox")
 		}
@@ -165,11 +165,7 @@ func TestReplyManyEndsEmptySuccessfulAndFailedStreams(t *testing.T) {
 		}
 	}
 
-	nc, err := nats.Connect(s.ClientURL())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer nc.Close()
+	nc := connect(t, s.ClientURL())
 	inbox := nc.NewInbox()
 	sub, err := nc.SubscribeSync(inbox)
 	if err != nil {
@@ -200,7 +196,7 @@ func TestReplyManyEndsEmptySuccessfulAndFailedStreams(t *testing.T) {
 func TestRequestHeadersRoundTrip(t *testing.T) {
 	s := runServer(t)
 	client := newApp(t, sending(s))
-	listen(t, s, client, Reply("echo", func(ctx context.Context, fail bool) (string, error) {
+	listen(t, client, Reply("echo", func(ctx context.Context, fail bool) (string, error) {
 		m, _ := MessageFrom(ctx)
 		got := m.Header.Get("X-Request") + " " + m.Subject
 		ReplyHeaders(ctx).Set("X-Reply", got)
@@ -234,7 +230,7 @@ func TestRequestHeadersRoundTrip(t *testing.T) {
 func TestRequestManyCollectsFanoutReplies(t *testing.T) {
 	s := runServer(t)
 	client := newApp(t, sending(s))
-	listen(t, s, client,
+	listen(t, client,
 		Reply("pricing.quote", func(_ context.Context, req quoteRequest) (quote, error) {
 			return quote{Cents: req.Items * 125}, nil
 		}).Fanout(),
@@ -267,7 +263,7 @@ func TestRequestManyCollectsFanoutReplies(t *testing.T) {
 func TestRequestManyDistinguishesCancellationFromNoResponders(t *testing.T) {
 	s := runServer(t)
 	client := newApp(t, sending(s))
-	listen(t, s, client, Reply("prices", func(context.Context, int) (int, error) { return 125, nil }))
+	listen(t, client, Reply("prices", func(context.Context, int) (int, error) { return 125, nil }))
 	for subject, want := range map[string]error{"prices": context.Canceled, "missing": nats.ErrNoResponders} {
 		ctx, cancel := context.WithCancel(client.Context())
 		t.Cleanup(cancel)
@@ -352,7 +348,7 @@ func TestARequestGetsTheReplyOrTheServiceError(t *testing.T) {
 		}
 		return quote{Cents: req.Items * 125}, nil
 	}
-	listen(t, s, client, Reply("pricing.quote", price), Reply("pricing.strict", price).Strict())
+	listen(t, client, Reply("pricing.quote", price), Reply("pricing.strict", price).Strict())
 	ctx := client.Context()
 	extra := map[string]any{"items": 3, "currency": "AUD"}
 
@@ -457,15 +453,12 @@ func traceApps(t *testing.T, s *server.Server, env map[string]string) (caller *l
 	}
 	caller, callerSpans = app()
 	responder, responderSpans := app()
-	nc, err := nats.Connect(s.ClientURL())
+	nc := connect(t, s.ClientURL())
+	observed, err := nc.SubscribeSync("prices")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(nc.Close)
-	if observed, err = nc.SubscribeSync("prices"); err != nil {
-		t.Fatal(err)
-	}
-	stop = listen(t, s, responder, Reply("prices", func(context.Context, int) (int, error) { return 1, nil }))
+	stop = listen(t, responder, Reply("prices", func(context.Context, int) (int, error) { return 1, nil }))
 	return caller, callerSpans, responderSpans, observed, stop
 }
 
@@ -494,11 +487,7 @@ func TestTraceContextStaysInTheApplicationByDefault(t *testing.T) {
 	if msg, err := observed.NextMsg(time.Second); err != nil || len(msg.Header) != 0 {
 		t.Fatalf("the request carries headers %v, %v", msg.Header, err)
 	}
-	nc, err := nats.Connect(s.ClientURL())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer nc.Close()
+	nc := connect(t, s.ClientURL())
 	remote := "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00"
 	if _, err := nc.RequestMsg(&nats.Msg{Subject: "prices", Data: []byte("1"), Header: nats.Header{"traceparent": {remote}}}, time.Second); err != nil {
 		t.Fatal(err)
@@ -530,7 +519,7 @@ func TestNamedReplyTracesMiddlewareAndNestedRequests(t *testing.T) {
 		}, laraveltest.Env(map[string]string{"APP_ENV": "local", "NATS_URL": s.ClientURL(), "NATS_PROPAGATE_TRACES": "true"}))
 	}
 	webApp, billing, tax := app(), app(), app()
-	stopTax := listen(t, s, tax, Reply("tax.quote", func(ctx context.Context, n int) (int, error) { return n / 10, nil }))
+	stopTax := listen(t, tax, Reply("tax.quote", func(ctx context.Context, n int) (int, error) { return n / 10, nil }))
 	check := func(ctx context.Context, next func(context.Context) error) error {
 		if Param(ctx, "account") != "7123" || Param(ctx, "actor") != "5342" {
 			return errors.New("missing parameters")
@@ -630,11 +619,7 @@ func TestPropagateTracesJoinsARequestToItsReply(t *testing.T) {
 		t.Fatalf("got headers %v, %v, want the caller's traceparent unchanged", msg.Header, err)
 	}
 
-	nc, err := nats.Connect(s.ClientURL())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer nc.Close()
+	nc := connect(t, s.ClientURL())
 	parent := func(id byte, flags string) string {
 		return fmt.Sprintf("00-%032x-%016x-%s", id, id, flags)
 	}
@@ -692,7 +677,7 @@ func TestReplyReportsTheCauseWithoutForwardingPrivateDetails(t *testing.T) {
 	}, laraveltest.Env(map[string]string{"APP_ENV": "local", "NATS_URL": s.ClientURL()}))
 	cause := errors.New("private database address")
 	public := &ReplyError{Code: "pricing_unavailable", Description: "Try again later.", Cause: cause}
-	stop := listen(t, s, client, Reply("prices", func(ctx context.Context, _ int) (int, error) {
+	stop := listen(t, client, Reply("prices", func(ctx context.Context, _ int) (int, error) {
 		ReplyHeaders(ctx).Set("Nats-Service-Error", "private override")
 		ReplyHeaders(ctx).Set("Nats-Service-Error-Code", "wrong")
 		return 0, fmt.Errorf("private wrapper: %w", public)
@@ -717,7 +702,7 @@ func TestReplyEncodingFailureStaysPrivate(t *testing.T) {
 	s := runServer(t)
 	client := newApp(t, sending(s))
 	cause := &ReplyError{Code: "encoder_error", Description: "private encoder detail"}
-	listen(t, s, client, Reply("encode", func(context.Context, int) (unencodableReply, error) {
+	listen(t, client, Reply("encode", func(context.Context, int) (unencodableReply, error) {
 		return unencodableReply{cause}, nil
 	}))
 	_, err := Request[int](client.Context(), "encode", 1)
@@ -732,7 +717,7 @@ func TestOnlyAnExplicitReplyErrorPublishesItsDescription(t *testing.T) {
 	client := newApp(t, sending(s))
 	private := &ReplyError{Code: "private", Description: "private detail"}
 	cause := errors.New("private database address")
-	listen(t, s, client,
+	listen(t, client,
 		Reply("upstream", func(context.Context, int) (int, error) { return 0, private }),
 		Reply("gateway", func(ctx context.Context, which string) (int, error) {
 			switch which {
@@ -774,7 +759,7 @@ func TestOnlyAnExplicitReplyErrorPublishesItsDescription(t *testing.T) {
 func TestReplyManyDoesNotEndAStreamWhoseErrorWasNotSent(t *testing.T) {
 	s := runServer(t, func(o *server.Options) { o.MaxPayload = 4096 })
 	client := newApp(t, sending(s))
-	listen(t, s, client, ReplyMany("prices", func(ctx context.Context, n int) iter.Seq2[int, error] {
+	listen(t, client, ReplyMany("prices", func(ctx context.Context, n int) iter.Seq2[int, error] {
 		return func(yield func(int, error) bool) {
 			if yield(n, nil) {
 				yield(0, &ReplyError{Code: "400", Description: strings.Repeat("x", 5000)})
@@ -858,11 +843,7 @@ func TestServiceMiddlewareHoldsAReplyUntilItFinishes(t *testing.T) {
 		if err != nil || got.Value != 42 || got.Header.Get("X-Carrier") != "express" || got.Header.Get("X-Request-Id") != "r1" {
 			t.Fatalf("%v: got %+v, %v, want 42 with both headers", args, got, err)
 		}
-		nc, err := nats.Connect(s.ClientURL())
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer nc.Close()
+		nc := connect(t, s.ClientURL())
 		inbox := nats.NewInbox()
 		replies, err := nc.SubscribeSync(inbox)
 		if err != nil {
@@ -938,11 +919,7 @@ func TestServiceMiddlewareEndsAStreamWithOneError(t *testing.T) {
 		}
 	})
 	stop := listenWith(t, client, nil, []Service{{Name: "pricing", Middleware: []Middleware{flush}, Subscriptions: []Subscription{prices}}})
-	nc, err := nats.Connect(s.ClientURL())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer nc.Close()
+	nc := connect(t, s.ClientURL())
 	inbox := nats.NewInbox()
 	replies, err := nc.SubscribeSync(inbox)
 	if err != nil {
@@ -1097,7 +1074,7 @@ func TestRawBodiesCrossTheWireUnchanged(t *testing.T) {
 	client := newApp(t, sending(s))
 	ctx := client.Context()
 	var empty Raw
-	listen(t, s, client,
+	listen(t, client,
 		Reply("echo", func(_ context.Context, body Raw) (Raw, error) { return body, nil }),
 		Reply("nothing", func(context.Context, Raw) (Raw, error) { return empty, nil }),
 		ReplyMany("lines", func(_ context.Context, body Raw) iter.Seq2[Raw, error] {
@@ -1118,7 +1095,7 @@ func TestRawBodiesCrossTheWireUnchanged(t *testing.T) {
 		t.Errorf("published %q", msg.Data)
 	}
 
-	msg, err := connect(t, s).Request("echo", []byte("not json"), time.Second)
+	msg, err := connect(t, s.ClientURL()).Request("echo", []byte("not json"), time.Second)
 	if err != nil || string(msg.Data) != "not json" {
 		t.Errorf("a native client got %v, %v", msg, err)
 	}

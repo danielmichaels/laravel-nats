@@ -234,10 +234,7 @@ func TestAnAccountThatRequiresMaxBytesTakesTheConfiguredLimits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	js, err := jetstream.New(nc)
-	if err != nil {
-		t.Fatal(err)
-	}
+	js := openJetStream(t, nc)
 	for name, want := range limits {
 		stream, err := js.Stream(t.Context(), name)
 		if err != nil {
@@ -266,7 +263,7 @@ func TestTheListenerRecoversAfterTheServerRejectsItsCredentials(t *testing.T) {
 		}))
 	})
 	var got atomic.Int64
-	listen(t, s, client, Subscribe("prices.changed", func(context.Context, order) error { got.Add(1); return nil }))
+	listen(t, client, Subscribe("prices.changed", func(context.Context, order) error { got.Add(1); return nil }))
 	s.Shutdown()
 	s.WaitForShutdown()
 
@@ -488,7 +485,7 @@ func TestRequestAndReplyWorkWithOnlyTheDocumentedPermissions(t *testing.T) {
 			as := func(user string) *laraveltest.Client {
 				return newApp(t, map[string]string{"NATS_URL": s.ClientURL(), "NATS_USER": user, "NATS_PASSWORD": "s3cret", "APP_ENV": "local"})
 			}
-			listen(t, s, as("service"), Reply("pricing.quote", func(_ context.Context, req quoteRequest) (quote, error) {
+			listen(t, as("service"), Reply("pricing.quote", func(_ context.Context, req quoteRequest) (quote, error) {
 				return quote{Cents: req.Items * 125}, nil
 			}))
 			caller := as("caller")
@@ -516,7 +513,7 @@ func TestEventsWorkWithOnlyTheDocumentedPermissions(t *testing.T) {
 		"APP_ENV": "local",
 	}, eventSubjects("payments.>"))
 	var shared, fanout atomic.Int64
-	stop := listen(t, s, client,
+	stop := listen(t, client,
 		Subscribe("payments.received", func(context.Context, order) error { shared.Add(1); return nil }).Durable("payments"),
 		Subscribe("payments.received", func(context.Context, order) error { fanout.Add(1); return nil }).Durable("audit").Fanout())
 
@@ -531,10 +528,7 @@ func TestEventsWorkWithOnlyTheDocumentedPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	js, err := jetstream.New(nc)
-	if err != nil {
-		t.Fatal(err)
-	}
+	js := openJetStream(t, nc)
 	stream, err := js.Stream(t.Context(), "LARAVEL_EVENTS")
 	if err != nil {
 		t.Fatal(err)
