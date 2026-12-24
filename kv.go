@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -16,6 +15,8 @@ import (
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+
+	"go.laravel.com/queue"
 )
 
 // Headers of the stores' messages. expiresHeader holds when a key expires
@@ -64,6 +65,16 @@ func storeStream(name string) jetstream.StreamConfig {
 	}
 }
 
+// leaseStream returns the default configuration of the stream behind the
+// lease bucket. It allows direct reads, as jetstream.CreateKeyValue does,
+// because a lease update checks the revision that it read.
+func leaseStream() jetstream.StreamConfig {
+	cfg := storeStream("")
+	cfg.MaxAge, cfg.AllowMsgTTL, cfg.AllowDirect = 5*queue.Lease, false, true
+
+	return cfg
+}
+
 // newBucket returns the bucket of the kind of store, such as cache, kept in
 // the stream of cfg.
 func newBucket(c *conn, kind string, cfg jetstream.StreamConfig) *bucket {
@@ -81,11 +92,7 @@ func (b *bucket) ready(ctx context.Context) (jetstream.JetStream, jetstream.Stre
 		return b.js, b.stream, nil
 	}
 
-	nc, err := b.conn.get()
-	if err != nil {
-		return nil, nil, err
-	}
-	js, err := b.conn.jetStream(nc)
+	js, err := b.conn.jetStream()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -93,7 +100,7 @@ func (b *bucket) ready(ctx context.Context) (jetstream.JetStream, jetstream.Stre
 	if err != nil {
 		return nil, nil, fmt.Errorf("laravelnats: set up the %s bucket %s in the stream %s: %w", b.kind, b.name, b.cfg.Name, err)
 	}
-	if age := stream.CachedInfo().Config.MaxAge; age > 0 {
+	if age := stream.CachedInfo().Config.MaxAge; age > 0 && b.kind != "lease" {
 		slog.WarnContext(ctx, "the bucket has a max age, which removes keys before they expire",
 			"store", b.kind, "bucket", b.name, "max_age", age)
 	}
@@ -115,11 +122,12 @@ func (b *bucket) gone(err error) error {
 }
 
 // streamGone reports whether err says that a stream no longer exists, or
-// that another stream took its subjects.
+// that another stream took its subjects. A direct read of a deleted stream
+// gets no responders.
 func streamGone(err error) bool {
 	apiErr, ok := errors.AsType[*jetstream.APIError](err)
 
-	return errors.Is(err, jetstream.ErrStreamNotFound) || errors.Is(err, jetstream.ErrNoStreamResponse) ||
+	return errors.Is(err, nats.ErrNoResponders) || errors.Is(err, jetstream.ErrStreamNotFound) || errors.Is(err, jetstream.ErrNoStreamResponse) ||
 		ok && apiErr.ErrorCode == jetstream.ErrorCode(server.JSStreamNotMatchErr)
 }
 
@@ -165,18 +173,28 @@ func (b *bucket) read(ctx context.Context, subject string) (entry, error) {
 // publish writes msg, which only succeeds if seq is still the last
 // sequence of msg's key when seq isn't nil.
 func (b *bucket) publish(ctx context.Context, msg *nats.Msg, seq *uint64) error {
+	_, err := b.write(ctx, msg, seq)
+
+	return err
+}
+
+// write is publish, and returns the message's sequence.
+func (b *bucket) write(ctx context.Context, msg *nats.Msg, seq *uint64) (uint64, error) {
 	js, _, err := b.ready(ctx)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	opts := []jetstream.PublishOpt{jetstream.WithExpectStream(b.cfg.Name)}
 	if seq != nil {
 		opts = append(opts, jetstream.WithExpectLastSequencePerSubject(*seq))
 	}
 	msg.Subject = b.conn.kvSubject(msg.Subject)
-	_, err = js.PublishMsg(ctx, msg, opts...)
+	ack, err := js.PublishMsg(ctx, msg, opts...)
+	if err != nil {
+		return 0, b.gone(err)
+	}
 
-	return b.gone(err)
+	return ack.Sequence, nil
 }
 
 // swap reads subject and writes the message that next returns for what it
@@ -214,42 +232,15 @@ func (b *bucket) purge(ctx context.Context, subject string) error {
 	return b.gone(stream.Purge(ctx, jetstream.WithPurgeSubject(subject)))
 }
 
-// Stream.Purge discards the count. With history one, a nonzero count means
-// this call removed the revision it read. The sequence bound is exclusive.
+// purgeRevision removes the message of a key with sequence seq, and reports
+// whether it was still there. The sequence bound of a purge is exclusive.
 func (b *bucket) purgeRevision(ctx context.Context, subject string, seq uint64) (bool, error) {
-	js, _, err := b.ready(ctx)
-	if err != nil {
+	if _, _, err := b.ready(ctx); err != nil {
 		return false, err
 	}
-	if _, ok := ctx.Deadline(); !ok {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, js.Options().DefaultTimeout)
-		defer cancel()
-	}
-	data, err := json.Marshal(jetstream.StreamPurgeRequest{Subject: subject, Sequence: seq + 1})
-	if err != nil {
-		return false, err
-	}
-	msg, err := js.Conn().RequestWithContext(ctx, b.conn.api("STREAM.PURGE."+b.cfg.Name), data)
-	if err != nil {
-		return false, b.gone(err)
-	}
-	var res struct {
-		Error   *jetstream.APIError `json:"error"`
-		Success bool                `json:"success"`
-		Purged  uint64              `json:"purged"`
-	}
-	if err := json.Unmarshal(msg.Data, &res); err != nil {
-		return false, err
-	}
-	if res.Error != nil {
-		return false, b.gone(res.Error)
-	}
-	if !res.Success {
-		return false, fmt.Errorf("laravelnats: purge failed on stream %s", b.cfg.Name)
-	}
+	purged, err := b.conn.purge(ctx, b.cfg.Name, jetstream.StreamPurgeRequest{Subject: subject, Sequence: seq + 1})
 
-	return res.Purged > 0, nil
+	return purged > 0, b.gone(err)
 }
 
 // conflicts reports whether err is a write that another write came before.

@@ -77,22 +77,22 @@ func TestALapsedReservationLosesTheJobToTheNextWorker(t *testing.T) {
 
 // lostReply writes the update but reports an error, as when the server is
 // lost before it answers.
-type lostReply struct{ jetstream.KeyValue }
+type lostReply struct{ jetstream.JetStream }
 
-func (l lostReply) Update(ctx context.Context, key string, value []byte, rev uint64) (uint64, error) {
-	if _, err := l.KeyValue.Update(ctx, key, value, rev); err != nil {
-		return 0, err
+func (l lostReply) PublishMsg(ctx context.Context, msg *nats.Msg, opts ...jetstream.PublishOpt) (*jetstream.PubAck, error) {
+	if _, err := l.JetStream.PublishMsg(ctx, msg, opts...); err != nil {
+		return nil, err
 	}
 
-	return 0, nats.ErrTimeout
+	return nil, nats.ErrTimeout
 }
 
 func TestRetryingADeleteThatLostItsReplyDeletesTheJob(t *testing.T) {
 	for name, lose := range map[string]func(j *job) (restore func()){
 		"update": func(j *job) func() {
-			leases := j.b.leases
-			j.b.leases = lostReply{leases}
-			return func() { j.b.leases = leases }
+			js := j.b.leases.js
+			j.b.leases.js = lostReply{js}
+			return func() { j.b.leases.js = js }
 		},
 		"ack": func(j *job) func() {
 			reply := j.reply

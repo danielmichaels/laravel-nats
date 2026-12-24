@@ -439,13 +439,13 @@ func (l *listenCommand) Run(ctx context.Context, c *console.Console) error {
 		return err
 	}
 
-	if err := l.conn.eventStream(ctx, nc); err != nil {
+	if err := l.conn.eventStream(ctx); err != nil {
 		return err
 	}
 	closed := nc.StatusChanged(nats.CLOSED)
 	defer nc.RemoveStatusListener(closed)
 	failed := make(chan error, 1)
-	prepared, err := l.conn.prepareReaders(ctx, nc, subscriptions, failed)
+	prepared, err := l.conn.prepareReaders(ctx, subscriptions, failed)
 	if err != nil {
 		return err
 	}
@@ -626,7 +626,7 @@ type progress struct {
 }
 
 // Resolve stream-scoped names before any handler can receive a message.
-func (c *conn) prepareReaders(ctx context.Context, nc *nats.Conn, subs []subscription, fatal chan<- error) (map[int]*reader, error) {
+func (c *conn) prepareReaders(ctx context.Context, subs []subscription, fatal chan<- error) (map[int]*reader, error) {
 	readers := make(map[int]*reader)
 	seen := map[[2]string]bool{}
 	var js jetstream.JetStream
@@ -636,7 +636,7 @@ func (c *conn) prepareReaders(ctx context.Context, nc *nats.Conn, subs []subscri
 		}
 		if js == nil {
 			var err error
-			js, err = c.jetStream(nc)
+			js, err = c.jetStream()
 			if err != nil {
 				return nil, err
 			}

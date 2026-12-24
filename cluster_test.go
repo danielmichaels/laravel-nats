@@ -51,7 +51,7 @@ func clusterDriver(t *testing.T, lease time.Duration, nodes []*server.Server) (*
 	t.Cleanup(nc.Close)
 	d := newDriver(&conn{nc: nc}, testConfig(t, func(cfg *Config) { cfg.Replicas = 3 }))
 	d.lease = lease
-	d.leases.TTL = 5 * lease
+	d.leases.cfg.MaxAge = 5 * lease
 	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(250 * time.Millisecond) {
 		_, err := d.ready(t.Context())
 		if err == nil {
@@ -162,7 +162,7 @@ func TestOnlyAnExplicitReplicaCountChangesTheReplicas(t *testing.T) {
 	for _, replicas := range []struct{ start, want int }{{3, 3}, {0, 3}, {1, 1}} {
 		events := jetstream.StreamConfig{Name: "LARAVEL_EVENTS", Subjects: []string{"events.>"}, Replicas: replicas.start}
 		started := &conn{connect: c.connect, events: events}
-		if err := started.eventStream(t.Context(), nc); err != nil {
+		if err := started.eventStream(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		for _, name := range []string{"LARAVEL_CACHE", "LARAVEL_SESSIONS", "LARAVEL_FEATURES"} {

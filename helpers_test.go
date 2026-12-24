@@ -73,7 +73,7 @@ func testDriver(t testing.TB, lease time.Duration, configure ...func(*Config)) *
 	t.Cleanup(nc.Close)
 	d := newDriver(&conn{nc: nc}, testConfig(t, configure...))
 	d.lease = lease
-	d.leases.TTL = 5 * lease
+	d.leases.cfg.MaxAge = 5 * lease
 
 	return d
 }
