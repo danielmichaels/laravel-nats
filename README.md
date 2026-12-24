@@ -25,7 +25,7 @@ Packages: []laravel.Package{laravelnats.Install()},
 
 The app starts an embedded NATS server and shares it with local workers. To use your own servers, set `NATS_URL` and use **nats-server 2.14 or later**.
 
-**Upgrading from v0.9.0?** Settings moved to native stream configurations, and old and new processes can't run together. [Read the upgrade notes](docs/configuration.md#upgrade-from-v090) first. From an earlier release, also [check your groups and consumer names](docs/messaging.md#upgrade-from-v080).
+**Upgrading from v0.9.0?** Settings moved to native stream configurations, and old and new processes can't run together. [Read the upgrade notes](docs/configuration.md#upgrade-from-v090) first. From an earlier release, also read the [v0.9.0 upgrade notes](https://github.com/danielmichaels/laravel-nats/blob/v0.9.0/docs/messaging.md#upgrade-from-v080).
 
 ## Laravel drivers
 

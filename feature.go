@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/nats-io/nats-server/v2/server"
@@ -13,6 +12,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 
 	"go.laravel.com/feature"
+	"go.laravel.com/task"
 )
 
 // featureStore is a [feature.Store] that keeps each stored feature value in
@@ -37,6 +37,13 @@ func featureToken(name string) (string, error) {
 	return token, nil
 }
 
+// pair returns the subject of the value of a feature for a scope.
+func (s *featureStore) pair(name, scope string) (string, error) {
+	token, err := featureToken(name)
+
+	return s.key(token, featureScope(scope)), err
+}
+
 func featureScope(scope string) string {
 	kind, id, ok := strings.Cut(scope, "|")
 	if !ok {
@@ -47,47 +54,28 @@ func featureScope(scope string) string {
 
 // Get returns the stored values of every pair of features and scopes.
 func (s *featureStore) Get(ctx context.Context, features, scopes []string) (map[feature.Pair][]byte, error) {
-	found := map[feature.Pair][]byte{}
-	tokens := make([]string, len(features))
-	for i, name := range features {
-		token, err := featureToken(name)
+	pairs := make([]feature.Pair, 0, len(features)*len(scopes))
+	for _, name := range features {
+		for _, scope := range scopes {
+			pairs = append(pairs, feature.Pair{Feature: name, Scope: scope})
+		}
+	}
+	entries, err := task.Map(ctx, pairs, 16, func(ctx context.Context, p feature.Pair) (entry, error) {
+		subject, err := s.pair(p.Feature, p.Scope)
 		if err != nil {
-			return nil, err
+			return entry{}, err
 		}
-		tokens[i] = token
-	}
-	pairs := len(features) * len(scopes)
-	if pairs == 0 {
-		return found, nil
-	}
 
-	ctx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
-	workers := min(16, pairs)
-	var mu sync.Mutex
-	read := func(start int) {
-		for p := start; p < pairs && ctx.Err() == nil; p += workers {
-			i, scope := p/len(scopes), scopes[p%len(scopes)]
-			e, err := s.read(ctx, s.key(tokens[i], featureScope(scope)))
-			if err != nil {
-				cancel(err)
-				return
-			}
-			if e.live {
-				mu.Lock()
-				found[feature.Pair{Feature: features[i], Scope: scope}] = e.value
-				mu.Unlock()
-			}
-		}
-	}
-	var wg sync.WaitGroup
-	for i := 1; i < workers; i++ {
-		wg.Go(func() { read(i) })
-	}
-	read(0)
-	wg.Wait()
-	if err := context.Cause(ctx); err != nil {
+		return s.read(ctx, subject)
+	})
+	if err != nil {
 		return nil, err
+	}
+	found := map[feature.Pair][]byte{}
+	for i, e := range entries {
+		if e.live {
+			found[pairs[i]] = e.value
+		}
 	}
 
 	return found, nil
@@ -96,11 +84,10 @@ func (s *featureStore) Get(ctx context.Context, features, scopes []string) (map[
 // Add stores value if the pair has no value, and returns nil, or else
 // returns the value stored first.
 func (s *featureStore) Add(ctx context.Context, name, scope string, value []byte) ([]byte, error) {
-	token, err := featureToken(name)
+	subject, err := s.pair(name, scope)
 	if err != nil {
 		return nil, err
 	}
-	subject := s.key(token, featureScope(scope))
 	var earlier []byte
 	_, err = s.swap(ctx, subject, func(current entry) (*nats.Msg, error) {
 		if current.live {
@@ -117,12 +104,12 @@ func (s *featureStore) Add(ctx context.Context, name, scope string, value []byte
 
 // Set stores value for the pair.
 func (s *featureStore) Set(ctx context.Context, name, scope string, value []byte) error {
-	token, err := featureToken(name)
+	subject, err := s.pair(name, scope)
 	if err != nil {
 		return err
 	}
 
-	return s.publish(ctx, message(s.key(token, featureScope(scope)), value, time.Time{}), nil)
+	return s.publish(ctx, message(subject, value, time.Time{}), nil)
 }
 
 // UpdateAll stores value for each scope that has a value of the feature.
@@ -153,12 +140,12 @@ func (s *featureStore) UpdateAll(ctx context.Context, name string, value []byte)
 
 // Forget removes the value of the pair.
 func (s *featureStore) Forget(ctx context.Context, name, scope string) error {
-	token, err := featureToken(name)
+	subject, err := s.pair(name, scope)
 	if err != nil {
 		return err
 	}
 
-	return s.purge(ctx, s.key(token, featureScope(scope)))
+	return s.purge(ctx, subject)
 }
 
 // Purge removes every value of the features.

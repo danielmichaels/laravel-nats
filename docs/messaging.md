@@ -178,45 +178,6 @@ In tests, which run with `APP_ENV=testing`, publishing checks the subject and en
 
 To recover from a crash between commit and publish, enable the [transactional outbox](outbox.md).
 
-## Upgrade from v0.8.0
-
-`APP_NAME` no longer selects a queue group or prefixes a JetStream consumer name. In both, v0.8.0 replaced every character outside `[A-Za-z0-9_-]` with `_`, so `APP_NAME=pizza.shop` used `pizza_shop`. Check the names on the server, including any queue or consumer permissions, before deploying.
-
-| Subscription | v0.9.0 default | Keep v0.8.0 delivery for `APP_NAME=shop` |
-| --- | --- | --- |
-| Live `Subscribe` or `Event` | Every matching subscriber gets a copy | Add `.Queue("shop")` to share work across replicas |
-| `Reply` or `ReplyMany` | One responder in `q` | Add `.Queue("shop")` to keep the old group |
-| `.Durable("payments")` | Consumer `payments` | Use `.Durable("shop_payments")` to resume the existing consumer |
-
-Keep the same group during a rolling upgrade. A plain subscription receives its own copy alongside a queue group, and two different groups both handle the same request. To switch groups, pause publishers and drain the old listeners before starting replacements.
-
-Check `nats consumer info <stream> <name>` before deploying. Use the full existing name to resume. An unused name starts a separate consumer that handles every message the stream still keeps again. For durable fanout, check permissions for the new `name_<id>` prefix.
-
-**A new durable consumer now starts with the first stored message.** v0.8.0 started with new messages. An existing consumer keeps its position, but if someone deletes it, the listener creates it again from the first stored message. Durable fanout creates a consumer each time a process starts, so it now replays the stream on every restart. To keep the old behavior, set [`DeliverNewPolicy`](#start-position).
-
-**A message that fails its last try stays in the stream.** v0.8.0 terminated it. If you collect dead letters, read the `MAX_DELIVERIES` advisory as well as `MSG_TERMINATED`.
-
-**The events stream has no age limit, and deduplicates for 2 minutes.** v0.8.0 deleted events after 7 days and dropped repeated message IDs for 5 minutes. An existing stream loses the old values when v0.9.0 first sets it up. To keep them, set both:
-
-```go
-cfg.EventsStream.MaxAge = 7 * 24 * time.Hour
-cfg.EventsStream.Duplicates = 5 * time.Minute
-```
-
-**If the events stream has `Sources`, set `Duplicates`.** NATS gives such a stream no default window, so without it the stream stores every repeated message ID.
-
-During a rolling upgrade, a v0.8.0 process that sets up the stream restores its 7-day limit and deletes older events.
-
-**The events stream keeps subjects that you no longer declare.** v0.8.0 removed them, which stopped other applications and older versions from storing their events. To stop storing a subject, delete it from your configuration, then remove it from the stream with `nats stream edit`. If a new subject partly overlaps a stored one, such as `*.paid` with `orders.*`, the server refuses both together and the listener does not start. Edit the subjects of the stream first.
-
-**Each kind of subscription has its own type, so invalid combinations no longer compile.** Most registrations stay the same. Change these:
-
-- Remove `Fanout()` from a live `Subscribe` or `Event`, which already fans out. Durable subscriptions and replies keep it.
-- Remove `ReplayAll()`, which is now the default. Replace `ReplayFrom(t)` with a [start position](#start-position).
-- Declare a variable as `laravelnats.Subscription` if it can hold different kinds, such as `Subscribe(...)` in one branch and `Subscribe(...).Queue("shop")` in another.
-
-**`Durable` manages settings for every reader.** If the new name already exists, check its filter, retry policy, limits and metadata. `Durable` can overwrite those settings, including the filter, or remove metadata. Use [Bind](#bind-to-an-existing-consumer) to share work without changing the configuration, or choose an unused name for independent delivery.
-
 ## Handle messages
 
 Register `Subscribe` in `Install` to call a handler with a context and the decoded message. For example, the dashboard can store a driver's [latest location](#publish-a-message) in Laravel's cache. Use a [shared cache](cache.md) so the web process can read what the listener writes:
@@ -277,8 +238,6 @@ reply, err := laravelnats.Request[laravelnats.Raw](ctx, "device.7.command", lara
 ### Name subject tokens
 
 `Subscribe`, `Event`, `Reply` and `ReplyMany` accept a name in braces for a single token. For example, `billing.{account}.invoice` registers `billing.*.invoice` with NATS. A durable consumer uses that filter unless you override it in `Configure`. Keep native `*` and `>` when you don't need a name. Use a unique name starting with a letter or underscore, followed by letters, digits or underscores (ASCII).
-
-**Before upgrading to v0.8**, check subscriptions for literal braces. A literal `orders.{id}` now receives every subject matching `orders.*`. Other uses of braces, such as `orders.prefix{id}`, fail registration. Rename literal tokens in producers and consumers before upgrading. Update permissions, stream filters and stored-message handling to match. There is no escape syntax.
 
 Read `laravelnats.Param(ctx, "account")` in middleware or the handler. It returns the raw token, or `""` if the parameter is absent. `MessageFrom(ctx)` still gives the concrete subject. Parameters identify parts of a subject. They do not authenticate a caller.
 
@@ -361,7 +320,7 @@ When a middleware fails or panics after the handler succeeds, the listener repor
 
 | Subscription | What the caller or stream gets |
 | --- | --- |
-| `Reply` | One error reply instead of the value. The listener holds the value until the middleware returns. The reply drops headers that the handler set, and keeps the headers that a middleware set. |
+| `Reply` | One error reply instead of the value. The listener holds the value until the middleware returns. The reply keeps only the headers that a middleware set before `next`. |
 | `ReplyMany` | The values already sent, then one error and the end marker. Values are sent at once, not held. |
 | Core `Subscribe` or `Event` | Nothing more. The message isn't delivered again. |
 | Durable `Subscribe` or `Event` | The message is acknowledged and isn't tried again. A failure before the handler succeeds keeps the usual retry rules. |
@@ -588,6 +547,8 @@ Stream age, size and count limits still apply to all three policies. `Queue("ima
 
 Set `EventsStream.Subjects` to manage `LARAVEL_EVENTS`. Set `EventsStream.Name` for another name. The application can add subjects to an existing stream with that name and replace its limits if the retention policy and subject transform match. It keeps subjects that you did not declare, so a rolling deploy or another application does not lose events. Two processes that change the subjects at the same moment can still overwrite each other, so start one process first when you add a subject. Applications that share a stream also overwrite its limits, so use a separate name for each application. A durable publish to a managed subject fails if another stream receives it.
 
+To stop storing a subject, delete it from your configuration, then remove it from the stream with `nats stream edit`. If a new subject partly overlaps a stored one, such as `*.paid` with `orders.*`, the server refuses both together and the listener does not start. Edit the subjects of the stream first.
+
 Each process applies the configuration when `nats:listen` starts or on the first durable publish to the managed stream. Lowering `MaxAge` deletes older messages then.
 
 **The events stream has no age, size or count limit by default, as in JetStream.** It grows until the server or account runs out of JetStream storage, and then durable publishes fail. In production, set a limit. For example, to keep a week of events:
@@ -635,7 +596,7 @@ laravelnats.Reply("pricing.quote", func(ctx context.Context, req PriceRequest) (
 
 `Reply` and `ReplyMany` join `q` by default, the same queue group as `nats.go/micro`. One responder in that group handles each request, even across apps with different `APP_NAME` values. This applies with or without service discovery. Use different subjects for unrelated operations. A reply can use `Queue`, `Fanout`, `Concurrency`, and `Strict`, but not `Durable`.
 
-If separate apps each need to reply, give each a distinct explicit group. [Check the group before a rolling upgrade](#upgrade-from-v080).
+If separate apps each need to reply, give each a distinct explicit group. Keep the group the same during a rolling deploy, because two different groups both handle each request.
 
 `Request` has no strict option, because the caller decodes the reply. To reject unknown fields in a reply, request a `jsontext.Value` and decode it with `json.RejectUnknownMembers(true)`:
 
@@ -686,8 +647,6 @@ if err != nil {
 Both fields must be nonempty, single-line strings without control characters or surrounding whitespace. Codes are case-sensitive. A single `%w` wrapper preserves the public error without publishing the wrapper text. The outermost `*ReplyError` wins. `Reject` keeps the code and description of a `*ReplyError` that it wraps. Explicitly map joined errors and upstream `*ServiceError` values or the caller gets a generic `500`.
 
 With `Cause`, the listener reports the typed error once through `laravel.Report`. Its text contains only the public code and description. The application's `Errors.Report` hook can inspect the cause with `errors.Is` or `errors.As`. Don't also report it manually. Laravel logs before calling the hook, so keep secrets out of public fields, headers and ordinary error messages.
-
-**Upgrading from v0.7:** `Reject(err)` now sends `400` with `request rejected`, unless `err` is or wraps a `*ReplyError`. A decoding failure sends `400` with `invalid request`. Neither is reported. The listener logs the reason as a warning with the subject. To keep a deliberate public rejection message, return a `*ReplyError` with code `"400"` and that description, on its own or inside `Reject`. Durable subscription retry rules are unchanged.
 
 Ordinary errors, panics, invalid public errors, encoding failures and replies larger than the server's `max_payload` send `500` with `internal service error`. Laravel reports the failure locally. Even if a custom JSON marshaler returns a `*ReplyError`, only the local report can unwrap the encoding failure. The marshaler cannot choose the public code or description.
 

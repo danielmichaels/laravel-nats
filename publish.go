@@ -197,42 +197,33 @@ func PublishDurable(ctx context.Context, subject string, v any, opts ...PublishO
 
 // publishEvent publishes e to the subject it names with a core publish.
 func (c *conn) publishEvent(ctx context.Context, e Publishable) error {
-	return c.publishEventOn(ctx, e, false)
+	return c.publishEventOn(ctx, e, e.PublishOn, false)
 }
 
 // publishDurableEvent publishes e to the stream that stores the subject it
 // names.
 func (c *conn) publishDurableEvent(ctx context.Context, e DurablePublishable) error {
-	return c.publishEventOn(ctx, e, true)
+	return c.publishEventOn(ctx, e, e.PublishDurableOn, true)
 }
 
 type receivedKey struct{}
 
-func eventSubject(e any) (string, error) {
-	if v := reflect.ValueOf(e); v.Kind() == reflect.Pointer && v.IsNil() {
-		return "", fmt.Errorf("laravelnats: nil event %T: %w", e, nats.ErrBadSubject)
-	}
-	switch p := e.(type) {
-	case interface {
-		Publishable
-		DurablePublishable
-	}:
-		return "", fmt.Errorf("laravelnats: the event %T has both PublishOn and PublishDurableOn, so it isn't published: keep one", e)
-	case Publishable:
-		return p.PublishOn(), nil
-	case DurablePublishable:
-		return p.PublishDurableOn(), nil
-	}
-	return "", nil
-}
-
-func (c *conn) publishEventOn(ctx context.Context, e any, durable bool) error {
+func (c *conn) publishEventOn(ctx context.Context, e any, on func() string, durable bool) error {
 	if ctx.Value(receivedKey{}) == reflect.TypeOf(e) {
 		return nil
 	}
-	subject, err := eventSubject(e)
-	if err != nil || subject == "" {
-		return err
+	if v := reflect.ValueOf(e); v.Kind() == reflect.Pointer && v.IsNil() {
+		return fmt.Errorf("laravelnats: nil event %T: %w", e, nats.ErrBadSubject)
+	}
+	if _, ok := e.(interface {
+		Publishable
+		DurablePublishable
+	}); ok {
+		return fmt.Errorf("laravelnats: the event %T has both PublishOn and PublishDurableOn, so it isn't published: keep one", e)
+	}
+	subject := on()
+	if subject == "" {
+		return nil
 	}
 	var opts []PublishOption
 	if identified, ok := e.(interface{ MessageID() string }); ok {
