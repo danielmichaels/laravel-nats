@@ -27,6 +27,18 @@ The app starts an embedded NATS server and shares it with local workers. To use 
 
 **Upgrading from v0.9.0?** Settings moved to native stream configurations, and old and new processes can't run together. [Read the upgrade notes](docs/configuration.md#upgrade-from-v090) first. From an earlier release, also read the [v0.9.0 upgrade notes](https://github.com/danielmichaels/laravel-nats/blob/v0.9.0/docs/messaging.md#upgrade-from-v080).
 
+### Optional agent skill
+
+`go get` doesn't install [the skill](.agents/skills/using-laravel-nats/SKILL.md) in your app. From the app root, copy it from the installed module. Releases through v0.11.0 don't include it.
+
+```sh
+module=$(go list -m -f '{{.Dir}}' github.com/danielmichaels/laravel-nats)
+skill=.agents/skills/using-laravel-nats
+mkdir -p "$skill" && install -m 644 "$module/$skill/SKILL.md" "$module/$skill/patterns.go" "$skill/"
+```
+
+List `using-laravel-nats` under Skills in `AGENTS.md` for NATS drivers and messaging. Commit both files with your app. Repeat the copy after upgrading laravel-nats and review the diff. Keep app-specific instructions in `AGENTS.md` so the copy won't overwrite them.
+
 ## Laravel drivers
 
 Select each driver independently in `.env`. Laravel decides when to run a job or expire a session. The drivers use JetStream to store the work and data.
