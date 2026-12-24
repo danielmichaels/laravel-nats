@@ -39,6 +39,28 @@ func runServer(t testing.TB, configure ...func(*server.Options)) *server.Server 
 	return s
 }
 
+// connect returns a client connection to url that closes with the test.
+func connect(t testing.TB, url string, options ...nats.Option) *nats.Conn {
+	t.Helper()
+	nc, err := nats.Connect(url, options...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(nc.Close)
+
+	return nc
+}
+
+func openJetStream(t testing.TB, nc *nats.Conn) jetstream.JetStream {
+	t.Helper()
+	js, err := jetstream.New(nc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return js
+}
+
 // testConfig returns the settings of an application without an environment,
 // after configure changes them.
 func testConfig(t testing.TB, configure ...func(*Config)) Config {
@@ -66,11 +88,7 @@ func testStore(name string, replicas int) jetstream.StreamConfig {
 // lease.
 func testDriver(t testing.TB, lease time.Duration, configure ...func(*Config)) *driver {
 	t.Helper()
-	nc, err := nats.Connect(runServer(t).ClientURL())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(nc.Close)
+	nc := connect(t, runServer(t).ClientURL())
 	d := newDriver(&conn{nc: nc}, testConfig(t, configure...))
 	d.lease = lease
 	d.leases.cfg.MaxAge = 5 * lease

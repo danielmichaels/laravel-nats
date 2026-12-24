@@ -42,7 +42,7 @@ func cacheStoreOn(t *testing.T, url string, replicas int) *cacheStore {
 
 func cacheStoreWith(t *testing.T, url string, cfg, locks jetstream.StreamConfig) *cacheStore {
 	t.Helper()
-	nc := mustConnect(t, url)
+	nc := connect(t, url)
 
 	return newCacheStore(&conn{connect: func() (*nats.Conn, error) { return nc, nil }}, "", cfg, locks)
 }
@@ -353,10 +353,7 @@ func TestFrameworkKeysStayApartFromApplicationKeys(t *testing.T) {
 			t.Fatalf("Lock(%q).Acquire returned %v, %v", name, ok, err)
 		}
 	}
-	js, err := jetstream.New(mustConnect(t, s.ClientURL()))
-	if err != nil {
-		t.Fatal(err)
-	}
+	js := openJetStream(t, connect(t, s.ClientURL()))
 	locks, err := js.KeyValue(ctx, "LARAVEL_LOCKS")
 	if err != nil {
 		t.Fatal(err)
@@ -473,24 +470,10 @@ func TestTheCacheStoreWorksWithoutTheNATSQueue(t *testing.T) {
 		t.Errorf("the worker couldn't take the released lock: %v", err)
 	}
 
-	js, err := jetstream.New(mustConnect(t, s.ClientURL()))
-	if err != nil {
-		t.Fatal(err)
-	}
+	js := openJetStream(t, connect(t, s.ClientURL()))
 	if _, err := js.Stream(t.Context(), "LARAVEL_QUEUES"); !errors.Is(err, jetstream.ErrStreamNotFound) {
 		t.Errorf("the cache created the queue's stream: %v", err)
 	}
-}
-
-func mustConnect(t *testing.T, url string) *nats.Conn {
-	t.Helper()
-	nc, err := nats.Connect(url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(nc.Close)
-
-	return nc
 }
 
 // cachePermissions are the permissions that docs/production.md lists for the cache.
@@ -540,10 +523,7 @@ func TestTheCacheNeedsOnlyTheDocumentedPermissions(t *testing.T) {
 // it removes the limit from the bucket.
 func TestTheStoreAppliesItsConfigurationToAnExistingBucket(t *testing.T) {
 	srv := runServer(t)
-	js, err := jetstream.New(mustConnect(t, srv.ClientURL()))
-	if err != nil {
-		t.Fatal(err)
-	}
+	js := openJetStream(t, connect(t, srv.ClientURL()))
 	if _, err := js.CreateKeyValue(t.Context(), jetstream.KeyValueConfig{
 		Bucket: "TEST_CACHE", History: 5, MaxBytes: 1 << 30, MaxValueSize: 4096,
 	}); err != nil {
@@ -661,10 +641,7 @@ func TestFullBucketsKeepLocksAndAllowRelease(t *testing.T) {
 // On a bucket that kept history, an older revision could reappear after expiry.
 func TestRemovedKeysStayGoneOnABucketWithHistory(t *testing.T) {
 	srv := runServer(t)
-	js, err := jetstream.New(mustConnect(t, srv.ClientURL()))
-	if err != nil {
-		t.Fatal(err)
-	}
+	js := openJetStream(t, connect(t, srv.ClientURL()))
 	if _, err := js.CreateKeyValue(t.Context(), jetstream.KeyValueConfig{Bucket: "TEST_CACHE", History: 5}); err != nil {
 		t.Fatal(err)
 	}

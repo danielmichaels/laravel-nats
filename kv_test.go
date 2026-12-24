@@ -93,10 +93,7 @@ func TestSessionsAndFeaturesNeedOnlyTheDocumentedPermissions(t *testing.T) {
 func TestBucketRejectsStreamsThatDropOrRedirectKeys(t *testing.T) {
 	ctx := t.Context()
 	url := runServer(t).ClientURL()
-	js, err := jetstream.New(mustConnect(t, url))
-	if err != nil {
-		t.Fatal(err)
-	}
+	js := openJetStream(t, connect(t, url))
 	for _, cfg := range []jetstream.StreamConfig{
 		{Retention: jetstream.InterestPolicy},
 		{SubjectTransform: &jetstream.SubjectTransformConfig{Source: "$KV.TEST_CACHE.>", Destination: "other.>"}},
@@ -147,10 +144,7 @@ func TestBucketRefusesWritesToAReplacementStream(t *testing.T) {
 func TestBucketSetupLeavesUnrelatedStreamsAlone(t *testing.T) {
 	ctx := t.Context()
 	url := runServer(t).ClientURL()
-	js, err := jetstream.New(mustConnect(t, url))
-	if err != nil {
-		t.Fatal(err)
-	}
+	js := openJetStream(t, connect(t, url))
 	stream, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "KV_TEST_CACHE", Subjects: []string{"events.>"}})
 	if err != nil {
 		t.Fatal(err)
@@ -276,10 +270,7 @@ func (js *racingJetStream) Stream(ctx context.Context, name string) (jetstream.S
 // create is checked again, and left as it was.
 func TestSetupLeavesAStreamCreatedDuringTheCheckAlone(t *testing.T) {
 	ctx := t.Context()
-	js, err := jetstream.New(mustConnect(t, runServer(t).ClientURL()))
-	if err != nil {
-		t.Fatal(err)
-	}
+	js := openJetStream(t, connect(t, runServer(t).ClientURL()))
 	if _, err := provision(ctx, &racingJetStream{JetStream: js}, newBucket(nil, "cache", testStore("TEST_CACHE", 0)).cfg, true); err == nil {
 		t.Error("setup took over the stream that another application created")
 	}

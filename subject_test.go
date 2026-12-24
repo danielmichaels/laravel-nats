@@ -167,11 +167,7 @@ func TestSubjectNative(t *testing.T) {
 			return func(yield func(string, error) bool) { yield(Param(ctx, "id"), nil) }
 		}),
 	}}}, "--service=billing")
-	nc, e := nats.Connect(s.ClientURL())
-	if e != nil {
-		t.Fatal(e)
-	}
-	defer nc.Close()
+	nc := connect(t, s.ClientURL())
 	m, e := nc.Request(wire, []byte(`{"n":42}`), 2*time.Second)
 	if e != nil {
 		t.Fatal(e)
