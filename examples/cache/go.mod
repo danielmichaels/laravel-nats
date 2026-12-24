@@ -3,7 +3,7 @@ module github.com/danielmichaels/laravel-nats/examples/cache
 go 1.27.5
 
 require (
-	github.com/danielmichaels/laravel-nats v0.10.0
+	github.com/danielmichaels/laravel-nats v0.11.0
 	go.laravel.com v0.5.0
 )
 
