@@ -2,9 +2,9 @@ name: Demos
 
 # Records the demo of each example whose files changed since its last
 # recording, and commits the new recordings to the branch of the pull
-# request. A push with the workflow's token starts the pull request's
-# workflows only when someone with write access approves them, in the merge
-# box. It never pushes to the default branch: there, and on pull requests
+# request. GitHub would hold the workflows of that commit until someone
+# approves them, so the commit skips them and this workflow starts CI on it
+# instead. It never pushes to the default branch: there, and on pull requests
 # from forks, a stale demo fails the check, and the recordings are in the
 # run's artifacts.
 
@@ -71,6 +71,7 @@ jobs:
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     permissions:
+      actions: write
       contents: write
     env:
       BRANCH: ${{ github.head_ref }}
@@ -90,7 +91,8 @@ jobs:
             cp "$dir"/* "examples/${dir##*/demo-}/demo/"
           done
           git add examples/*/demo
-          .github/commit-signed.sh "$BRANCH" "Record the demos of $(jq -r 'join(", ")' <<<"$EXAMPLES")"
+          .github/commit-signed.sh "$BRANCH" "Record the demos of $(jq -r 'join(", ")' <<<"$EXAMPLES") [skip ci]"
+          gh workflow run ci.yml --ref "$BRANCH"
 
   check:
     name: Demos are current

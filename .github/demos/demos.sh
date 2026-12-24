@@ -7,8 +7,9 @@
 #
 # A demo is stale when the hash of its inputs is not the one that
 # demo/inputs.hash keeps from its last recording. The inputs are the files
-# of the example, except its README and its recording, and the files in
-# this directory.
+# of the example, except its README, its recording, go.mod, and go.sum. When
+# a new version of a dependency, or a change in this directory, should show
+# in a demo, name the example to record it.
 #
 # To record, demos.sh sources demo/setup.sh, which lays out the processes of
 # the example in a tmux session, one pane each, and starts them. Then vhs
@@ -23,8 +24,8 @@ unset TMUX
 
 inputs_hash() {
 	local files
-	files=$(git ls-files --cached --others --exclude-standard -- "examples/$1" .github/demos |
-		grep -vxE "examples/$1/(README\.md|demo/demo\.gif|demo/inputs\.hash)" | LC_ALL=C sort)
+	files=$(git ls-files --cached --others --exclude-standard -- "examples/$1" |
+		grep -vxE "examples/$1/(README\.md|go\.mod|go\.sum|demo/demo\.gif|demo/inputs\.hash)" | LC_ALL=C sort)
 	paste -d ' ' <(git hash-object --stdin-paths <<<"$files") <(echo "$files") | git hash-object --stdin
 }
 

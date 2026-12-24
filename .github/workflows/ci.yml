@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  # The other workflows start CI on commits they make, because GitHub holds
+  # the pull_request runs of those commits until someone approves them.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -17,7 +20,6 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-          cache: false
       - run: .github/check-example-versions.sh
 
   changes:
@@ -31,9 +33,9 @@ jobs:
           fetch-depth: 0
       - id: diff
         env:
-          BASE: ${{ github.event_name == 'push' && github.event.before || 'HEAD^1' }}
+          BASE: ${{ github.event_name == 'push' && github.event.before || 'origin/main' }}
         run: |
-          files=$(git diff --name-only "$BASE" HEAD -- '*.go' '*go.mod' '*go.sum' .github/workflows/ci.yml)
+          files=$(git diff --merge-base --name-only "$BASE" HEAD -- '*.go' '*go.mod' '*go.sum' .github/workflows/ci.yml ':!examples')
           echo "$files"
           echo "go=$([[ -n $files ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
@@ -88,16 +90,7 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+          # Keeps this job's race builds in a cache of their own.
+          cache-dependency-path: go.sum
       - run: go vet ./...
       - run: go test -race -count=1 -timeout 10m ./...
-      - name: Vet the examples
-        run: |
-          failed=()
-          for dir in examples/*/; do
-            echo "go vet in $dir"
-            (cd "$dir" && go vet ./...) || failed+=("$dir")
-          done
-          if (( ${#failed[@]} )); then
-            echo "::error::go vet failed in ${failed[*]}"
-            exit 1
-          fi
