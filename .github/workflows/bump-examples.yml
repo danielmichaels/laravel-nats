@@ -1,12 +1,13 @@
 name: Bump examples
 
 # When a release tag is pushed, opens a pull request that moves the examples
-# and the README to the release, runs CI on it, and merges it. When CI fails,
-# this workflow fails and the pull request stays open for a fix.
+# and the README to the release, runs CI on it, records the demos, and merges
+# it. When CI or a recording fails, this workflow fails and the pull request
+# stays open for a fix.
 #
 # GitHub holds the workflows of a pull request that a workflow opens until
 # someone approves them. A run that a workflow dispatches isn't held, so the
-# commit skips the first kind and this workflow dispatches CI.
+# commits skip the first kind and this workflow dispatches CI and Demos.
 
 on:
   push:
@@ -46,7 +47,7 @@ jobs:
       - if: steps.latest.outputs.skip != 'true'
         run: .github/bump-examples.sh "$TAG"
       - if: steps.latest.outputs.skip != 'true'
-        name: Open, check, and merge the pull request
+        name: Open, check, record, and merge the pull request
         run: |
           if git diff --quiet; then
             echo "::notice::The examples already use $TAG."
@@ -57,8 +58,20 @@ jobs:
           .github/commit-signed.sh "$BRANCH" "Use $TAG in the examples and the README [skip ci]"
           gh pr create --base "$BASE" --head "$BRANCH" \
             --title "Use $TAG in the examples and the README" \
-            --body "$TAG is released, so the examples now require it from the module proxy, without a \`replace\` directive, and the README installs it. The Bump examples workflow runs CI on this pull request and merges it. If CI fails, the pull request stays open: push the fix to this branch, and merge it once its checks pass. The Demos workflow records the examples that you change."
-          run=$(gh api -H 'X-GitHub-Api-Version: 2026-03-10' "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/dispatches" \
-            -f ref="$BRANCH" --jq .workflow_run_id)
-          gh run watch "$run" --exit-status
-          gh pr merge "$BRANCH" --merge --match-head-commit "$(gh run view "$run" --json headSha --jq .headSha)"
+            --body "$TAG is released, so the examples now require it from the module proxy, without a \`replace\` directive, and the README installs it. The Bump examples workflow runs CI on this pull request, records the demos, and merges it. If either fails, the pull request stays open: push the fix to this branch, and merge it once the demos are recorded and CI passes."
+
+          run_workflow() {
+            run=$(gh api -H 'X-GitHub-Api-Version: 2026-03-10' "repos/$GITHUB_REPOSITORY/actions/workflows/$1/dispatches" \
+              -f ref="$BRANCH" --jq .workflow_run_id)
+            gh run watch "$run" --exit-status --interval 10
+          }
+          run_workflow ci.yml
+          checked=$(gh run view "$run" --json headSha --jq .headSha)
+          run_workflow demos.yml
+
+          git fetch origin "$BRANCH"
+          if ! git diff --quiet "$checked" FETCH_HEAD -- . ':!examples/*/demo/demo.gif' ':!examples/*/demo/inputs.hash'; then
+            echo "::error::$BRANCH has changes that CI didn't check, so merge it by hand."
+            exit 1
+          fi
+          gh pr merge "$BRANCH" --merge --match-head-commit "$(git rev-parse FETCH_HEAD)"
