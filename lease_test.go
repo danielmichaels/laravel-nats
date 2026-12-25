@@ -235,10 +235,11 @@ func TestDeleteAfterARenewalThatLostItsReplyDeletesTheJob(t *testing.T) {
 // While a cluster elects a leader, its servers can leave a request for a
 // stream's info or update unanswered, and answer the next one.
 func TestReserveAsksAgainWhenLeaseSetupGetsNoAnswer(t *testing.T) {
-	d := testDriver(t, 10*time.Second)
+	d := testDriver(t, queue.Lease)
 	nc := d.conn.nc
 	var mu sync.Mutex
 	unanswered := map[string]bool{}
+	lookup := make(chan struct{})
 	if _, err := nc.Subscribe("ELECTING.>", func(msg *nats.Msg) {
 		subject := strings.TrimPrefix(msg.Subject, "ELECTING.")
 		mu.Lock()
@@ -246,6 +247,9 @@ func TestReserveAsksAgainWhenLeaseSetupGetsNoAnswer(t *testing.T) {
 		delete(unanswered, subject)
 		mu.Unlock()
 		if drop {
+			if subject == "STREAM.INFO.KV_LARAVEL_LEASES" {
+				close(lookup)
+			}
 			return
 		}
 		if !strings.HasPrefix(subject, "$KV.") {
@@ -258,6 +262,8 @@ func TestReserveAsksAgainWhenLeaseSetupGetsNoAnswer(t *testing.T) {
 		t.Fatal(err)
 	}
 	d.leases.conn = &conn{nc: nc, apiPrefix: "ELECTING"}
+	push(t, d, "other", "running", 0)
+	running := reserve(t, d, "other")
 	push(t, d, "q", "job", 0)
 	if ok, err := reserve(t, d, "q").Release(t.Context(), 0); !ok || err != nil {
 		t.Fatalf("Release returned %t, %v", ok, err)
@@ -268,10 +274,26 @@ func TestReserveAsksAgainWhenLeaseSetupGetsNoAnswer(t *testing.T) {
 	unanswered["STREAM.INFO.KV_LARAVEL_LEASES"] = true
 	unanswered["STREAM.UPDATE.KV_LARAVEL_LEASES"] = true
 	mu.Unlock()
-	j := reserve(t, d, "q")
-	if j == nil || j.Attempts() != 2 {
-		t.Fatalf("Reserve returned %v, want delivery 2", j)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		j, err := d.Reserve(t.Context(), []string{"q"})
+		if err != nil || j == nil || j.Attempts() != 2 {
+			t.Errorf("Reserve returned %v, %v, want delivery 2", j, err)
+		}
+	}()
+	select {
+	case <-lookup:
+	case <-done:
+		t.Fatal("Reserve did not look up the lease bucket")
 	}
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if ok, err := running.Renew(ctx); ok || !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > time.Second {
+		t.Errorf("Renew returned %t, %v after %v, want its own deadline", ok, err, time.Since(start))
+	}
+	<-done
 	mu.Lock()
 	defer mu.Unlock()
 	if len(unanswered) != 0 {

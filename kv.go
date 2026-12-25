@@ -40,6 +40,7 @@ type bucket struct {
 	cfg jetstream.StreamConfig
 
 	mu     sync.Mutex
+	setup  chan struct{}
 	js     jetstream.JetStream
 	stream jetstream.Stream
 }
@@ -93,10 +94,28 @@ func (b *bucket) ready(ctx context.Context) (jetstream.JetStream, jetstream.Stre
 // setUp is ready with provision, or a function like it.
 func (b *bucket) setUp(ctx context.Context, provision func(context.Context, jetstream.JetStream, jetstream.StreamConfig, bool) (jetstream.Stream, error)) (jetstream.JetStream, jetstream.Stream, error) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
+	for b.setup != nil {
+		done := b.setup
+		b.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		case <-done:
+		}
+		b.mu.Lock()
+	}
 	if b.stream != nil {
+		defer b.mu.Unlock()
 		return b.js, b.stream, nil
 	}
+	b.setup = make(chan struct{})
+	b.mu.Unlock()
+	defer func() {
+		b.mu.Lock()
+		close(b.setup)
+		b.setup = nil
+		b.mu.Unlock()
+	}()
 
 	js, err := b.conn.jetStream()
 	if err != nil {
@@ -110,7 +129,9 @@ func (b *bucket) setUp(ctx context.Context, provision func(context.Context, jets
 		slog.WarnContext(ctx, "the bucket has a max age, which removes keys before they expire",
 			"store", b.kind, "bucket", b.name, "max_age", age)
 	}
+	b.mu.Lock()
 	b.js, b.stream = js, stream
+	b.mu.Unlock()
 
 	return js, stream, nil
 }
