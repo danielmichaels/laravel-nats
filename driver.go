@@ -25,15 +25,23 @@ import (
 // acknowledgements.
 const bulkJobs = 1000
 
-// electionWait is how long Reserve retries a consumer that has no leader,
-// as a replicated consumer has while it is created or loses a node.
+// electionWait is how long Reserve retries a consumer that has no leader, as
+// a replicated one has while it is created or loses a node.
 const electionWait = 5 * time.Second
+
+// claimWait is how long Reserve tries to record the reservation of a job that
+// it fetched. It is longer than electionWait, because the cluster first has to
+// notice that a frozen leader is gone, and leaves most of the job's lease.
+const claimWait = 15 * time.Second
+
+// electionPause is how long Reserve waits between tries.
+const electionPause = 50 * time.Millisecond
 
 // duplicateWindow is how long the stream remembers a job's deduplication ID.
 // It matches the five minutes of SQS that queue.DeduplicationID promises.
 const duplicateWindow = 5 * time.Minute
 
-// requestTimeout bounds a request to the server when ctx has no deadline.
+// requestTimeout bounds a request to the server unless ctx ends sooner.
 const requestTimeout = 5 * time.Second
 
 // driver is a NATS JetStream [queue.Driver], [queue.BulkPusher], and
@@ -133,9 +141,13 @@ func (d *driver) ready(ctx context.Context) (*backend, error) {
 // check makes the next call set up the stream and the bucket again when err
 // says that one no longer exists, such as after someone deleted it.
 func (d *driver) check(b *backend, err error) {
-	if !streamGone(err) {
-		return
+	if streamGone(err) {
+		d.forget(b)
 	}
+}
+
+// forget makes the next call set up the stream and the bucket again.
+func (d *driver) forget(b *backend) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.backend == b {
@@ -164,6 +176,28 @@ func provision(ctx context.Context, js jetstream.JetStream, want jetstream.Strea
 	}
 
 	return stream, err
+}
+
+// During an election, a stream lookup or update may never get a reply.
+// Leave time for persist to try again. Creation gets the full deadline.
+func reprovision(ctx context.Context, js jetstream.JetStream, want jetstream.StreamConfig, subjects bool) (jetstream.Stream, error) {
+	return provision(ctx, impatient{js}, want, subjects)
+}
+
+type impatient struct{ jetstream.JetStream }
+
+func (js impatient) Stream(ctx context.Context, name string) (jetstream.Stream, error) {
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
+
+	return js.JetStream.Stream(ctx, name)
+}
+
+func (js impatient) UpdateStream(ctx context.Context, cfg jetstream.StreamConfig) (jetstream.Stream, error) {
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
+
+	return js.JetStream.UpdateStream(ctx, cfg)
 }
 
 // owned returns an error when a stream named want.Name exists with other
@@ -398,8 +432,7 @@ func (d *driver) Reserve(ctx context.Context, queues []string) (_ queue.Reserved
 // take claims a job from the first queue that has one, without waiting.
 func (d *driver) take(ctx context.Context, b *backend, queues []string) (queue.Reserved, error) {
 	for _, name := range queues {
-		c, err := d.consumer(ctx, b, token(name), d.jobs(name))
-		if err != nil {
+		if _, err := d.consumer(ctx, b, token(name), d.jobs(name)); err != nil {
 			return nil, err
 		}
 		for {
@@ -410,7 +443,7 @@ func (d *driver) take(ctx context.Context, b *backend, queues []string) (queue.R
 				return nil, err
 			}
 			start := time.Now()
-			msg, err := next(ctx, c)
+			msg, err := d.next(ctx, b, name)
 			if err != nil {
 				b.consumers.Delete(token(name))
 				return nil, fmt.Errorf("laravelnats: reserve from the queue %s: %w", name, err)
@@ -418,9 +451,28 @@ func (d *driver) take(ctx context.Context, b *backend, queues []string) (queue.R
 			if msg == nil {
 				break
 			}
-			job, err := d.claim(context.WithoutCancel(ctx), b, name, msg, start)
-			if job != nil || err != nil {
-				return job, err
+			deadline := start.Add(b.lease)
+			if wait := time.Now().Add(claimWait); wait.Before(deadline) {
+				deadline = wait
+			}
+			claimCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
+			var reserved *job
+			err = persist(claimCtx, func() (err error) {
+				reserved, err = d.claim(claimCtx, b, name, msg, start)
+				return err
+			})
+			cancel()
+			if err != nil {
+				// The next fetch costs another job an attempt, so check the
+				// bucket before it.
+				d.forget(b)
+				return nil, err
+			}
+			if reserved != nil && !time.Now().Before(reserved.until) {
+				return nil, fmt.Errorf("laravelnats: the lease expired while claiming a job of the queue %s: %w", name, context.DeadlineExceeded)
+			}
+			if reserved != nil {
+				return reserved, nil
 			}
 		}
 	}
@@ -428,37 +480,84 @@ func (d *driver) take(ctx context.Context, b *backend, queues []string) (queue.R
 	return nil, nil
 }
 
-// next fetches the next message of c without waiting, or nil when there
-// is none. It retries for up to electionWait while c has no leader.
-func next(ctx context.Context, c jetstream.Consumer) (jetstream.Msg, error) {
+// persist calls try again while the cluster has no leader or doesn't answer,
+// until ctx, which has a deadline, is about to end. It stops early enough to
+// return an error that says what is wrong, before the deadline replaces it.
+func persist(ctx context.Context, try func() error) error {
+	deadline, _ := ctx.Deadline()
+	for {
+		err := try()
+		retry := unavailable(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errOldLease)
+		if !retry || ctx.Err() != nil || time.Until(deadline) <= electionPause {
+			return err
+		}
+		time.Sleep(electionPause)
+	}
+}
+
+// next fetches the next job of the queue name without waiting for one to be
+// pushed, or nil when there is none. It retries for up to electionWait while
+// the queue's consumer has no leader.
+func (d *driver) next(ctx context.Context, b *backend, name string) (*nats.Msg, error) {
 	electing := time.Now().Add(electionWait)
 	for {
-		batch, err := c.FetchNoWait(1)
-		if err != nil {
-			return nil, err
-		}
-		if msg, ok := <-batch.Messages(); ok {
-			return msg, nil
-		}
-		err = batch.Error()
+		msg, err := d.fetch(b, name)
 		if !errors.Is(err, nats.ErrNoResponders) || !time.Now().Before(electing) {
-			if errors.Is(err, jetstream.ErrNoMessages) {
-				return nil, nil
-			}
-			return nil, err
+			return msg, err
 		}
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case <-time.After(50 * time.Millisecond):
+		case <-time.After(electionPause):
 		}
 	}
+}
+
+// fetch asks the server for one job. The server answers at once, also when
+// there is none, so only a slow or lost answer takes long. Consumer.FetchNoWait
+// gives up on the answer after a second and reports no job, but the server
+// counts an attempt when it sends one. The answer has its own subscription,
+// because the server doesn't send a job once that is gone.
+func (d *driver) fetch(b *backend, name string) (*nats.Msg, error) {
+	sub, err := b.nc.SubscribeSync(b.nc.NewInbox())
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = sub.Unsubscribe() }()
+	subject := d.conn.api("CONSUMER.MSG.NEXT." + d.stream.Name + "." + token(name))
+	if err := b.nc.PublishRequest(subject, sub.Subject, []byte(`{"batch":1,"no_wait":true}`)); err != nil {
+		return nil, err
+	}
+	msg, err := sub.NextMsg(requestTimeout)
+	if err != nil {
+		return nil, err
+	}
+	status := msg.Header.Get("Status")
+	switch {
+	case len(msg.Data) > 0 || status == "":
+		return msg, nil
+	case status == "404" || status == "408":
+		// There is no job, or other workers' requests take the ones there are.
+		return nil, nil
+	default:
+		return nil, fmt.Errorf("the server answered %s %s", status, msg.Header.Get("Description"))
+	}
+}
+
+// unavailable reports whether err says that a stream has no leader, or that
+// the server can't answer yet. A full stream has the same status code, but
+// waiting doesn't empty it.
+func unavailable(err error) bool {
+	apiErr, ok := errors.AsType[*jetstream.APIError](err)
+
+	return errors.Is(err, nats.ErrNoResponders) || errors.Is(err, jetstream.ErrNoStreamResponse) ||
+		ok && apiErr.Code == 503 && apiErr.ErrorCode != jetstream.ErrorCode(server.JSStreamStoreFailedF)
 }
 
 // claim records that this delivery of msg holds the job's reservation. It
 // returns nil when the delivery is stale: a later delivery holds the job,
 // or an earlier one deleted it before its lease ran out.
-func (d *driver) claim(ctx context.Context, b *backend, name string, msg jetstream.Msg, fetched time.Time) (*job, error) {
+func (d *driver) claim(ctx context.Context, b *backend, name string, msg *nats.Msg, fetched time.Time) (*job, error) {
 	meta, err := msg.Metadata()
 	if err != nil {
 		return nil, err
@@ -470,24 +569,38 @@ func (d *driver) claim(ctx context.Context, b *backend, name string, msg jetstre
 		b:        b,
 		queue:    name,
 		key:      b.leases.key(escapeDotted(name), fmt.Sprintf("%d-%d", meta.Sequence.Stream, meta.Timestamp.UnixNano())),
-		reply:    msg.Reply(),
+		fetch:    msg.Sub.Subject,
+		reply:    msg.Reply,
 		attempts: meta.NumDelivered,
-		payload:  msg.Data(),
+		payload:  msg.Data,
 		until:    fetched.Add(b.lease),
+	}
+	if _, _, err := b.leases.setUp(ctx, reprovision); err != nil {
+		return nil, fmt.Errorf("laravelnats: claim a job of the queue %s: %w", name, err)
 	}
 	// A first delivery has no record yet, so it writes without a read. A
 	// replica may answer a read with an older value, which makes the write
 	// conflict and the loop read again. It can't show a newer one.
+	//
+	// A write without an answer may still be stored. The record names the
+	// fetch that wrote it, because a consumer that someone deleted and created
+	// again repeats the attempts of other workers' deliveries.
 	var current entry
 	for read := j.attempts > 1; ; read = true {
 		if read {
-			if current, err = b.leases.read(ctx, j.key); err != nil {
+			readCtx, cancel := context.WithTimeout(ctx, requestTimeout)
+			current, err = b.leases.read(readCtx, j.key)
+			cancel()
+			if err != nil {
 				return nil, fmt.Errorf("laravelnats: claim a job of the queue %s: %w", name, err)
 			}
 		}
 		if current.live {
 			l := decode(current.value)
 			switch {
+			case current.fetch == j.fetch:
+				j.rev = current.seq
+				return j, nil
 			case l.attempts >= j.attempts:
 				return nil, nil
 			case l.state == deleted:
@@ -621,9 +734,12 @@ func decode(b []byte) lease {
 }
 
 type job struct {
-	b        *backend
-	queue    string
-	key      string
+	b     *backend
+	queue string
+	key   string
+	// fetch is the inbox of the fetch that got this delivery, which marks
+	// the lease records that this delivery wrote.
+	fetch    string
 	reply    string
 	attempts uint64
 	payload  []byte
@@ -632,8 +748,8 @@ type job struct {
 	rev uint64
 	// deleting is true when a Delete failed after it may have written the
 	// lease record, such as when the server was lost before it answered the
-	// update or the ack. The record then conflicts with this delivery's own
-	// write, so a retried Delete reads it to tell the two apart.
+	// update or the ack. Another try then finds the record deleted by this
+	// delivery, and still has to send the ack.
 	deleting bool
 	// until is when the server's lease runs out at the earliest, measured
 	// from before the request that started it.
@@ -662,8 +778,25 @@ func (j *job) Renew(ctx context.Context) (bool, error) {
 	return true, nil
 }
 
-func (j *job) Delete(ctx context.Context) (bool, error) {
-	return j.settle(ctx, deleted, "+ACK")
+// Delete tries until the lease runs out, because the worker calls it once,
+// and a finished job that stays on the queue runs again, or fails for having
+// no tries left. It gets at least requestTimeout.
+func (j *job) Delete(ctx context.Context) (ok bool, err error) {
+	deadline := time.Now().Add(requestTimeout)
+	if j.until.After(deadline) {
+		deadline = j.until
+	}
+	ctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	err = persist(ctx, func() (err error) {
+		if _, _, err = j.b.leases.setUp(ctx, reprovision); err != nil {
+			return err
+		}
+		ok, err = j.settle(ctx, deleted, "+ACK")
+		return err
+	})
+
+	return ok, err
 }
 
 // Release returns false once the lease may have run out, because by then
@@ -680,30 +813,43 @@ func (j *job) Release(ctx context.Context, delay time.Duration) (bool, error) {
 	return j.settle(ctx, released, fmt.Sprintf(`-NAK {"delay":%d}`, delay.Nanoseconds()))
 }
 
+// errOldLease is a replica that hasn't caught up with this delivery's writes.
+var errOldLease = errors.New("a replica answered with an older lease")
+
 // settle moves the job's lease to next, if this delivery still holds it,
-// and then sends ack to the server. It compares against the revision this
-// delivery last wrote rather than reading the record, since a replica may
-// answer a read with an older value. Any later write, such as another
-// delivery's claim or Clear, makes the update conflict.
+// and then sends ack to the server.
+// It compares against the revision this delivery last wrote rather than
+// reading the record, since a replica may answer a read with an older value.
+// Any later write, such as another delivery's claim or Clear, makes the
+// update conflict. So does an earlier write of this delivery that lost its
+// reply, such as a renewal that the worker canceled when the job finished.
 func (j *job) settle(ctx context.Context, next state, ack string) (bool, error) {
-	rev, err := j.write(ctx, next, j.rev)
-	switch {
-	case conflicts(err) && next == deleted && j.deleting:
-		if ok, err := j.deletedHere(ctx); !ok || err != nil {
+	for {
+		rev, err := j.write(ctx, next, j.rev)
+		if err == nil {
+			// Only a renewal keeps the job, so a Delete or Release ends
+			// this handle's hold on it.
+			if next == held {
+				j.rev = rev
+			}
+			break
+		}
+		if !conflicts(err) {
+			if next == deleted {
+				j.deleting = true
+			}
 			return false, err
 		}
-	case conflicts(err):
-		return false, nil
-	case err != nil:
-		if next == deleted {
-			j.deleting = true
+		mine, err := j.written(ctx)
+		if err != nil {
+			return false, err
 		}
-		return false, err
-	}
-	// Only a renewal keeps the job, so a Delete or Release ends this
-	// handle's hold on it.
-	if next == held {
-		j.rev = rev
+		if mine == deleted && next == deleted && j.deleting {
+			break
+		}
+		if mine != held {
+			return false, nil
+		}
 	}
 	ok, err := j.request(ctx, ack)
 	if next == deleted {
@@ -716,25 +862,40 @@ func (j *job) settle(ctx context.Context, next state, ack string) (bool, error) 
 // write records state as this delivery's, if seq is still the record's last
 // revision.
 func (j *job) write(ctx context.Context, state state, seq uint64) (uint64, error) {
-	return j.b.leases.write(ctx, message(j.key, lease{state, j.attempts}.encode(), time.Time{}), &seq)
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
+	record := message(j.key, lease{state, j.attempts}.encode(), time.Time{})
+	record.Header.Set(fetchHeader, j.fetch)
+
+	return j.b.leases.write(ctx, record, &seq)
 }
 
-// deletedHere reports whether the lease record is the deleted record that
-// this delivery wrote. No other delivery writes this delivery's attempts,
-// and a later delivery that finds the record deleted acks the job without
-// a write, so the ack can't take a job that another worker holds. A replica
-// that answers with the revision this delivery last held, or an older one,
-// is behind the update that conflicted.
-func (j *job) deletedHere(ctx context.Context) (bool, error) {
-	entry, err := j.b.leases.read(ctx, j.key)
+// written returns the state of the lease record that conflicted with a write
+// if this delivery wrote it, and 0 if it didn't. While this delivery holds the
+// job, the next write replaces that record.
+func (j *job) written(ctx context.Context) (state, error) {
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
+	current, err := j.b.leases.read(ctx, j.key)
 	switch {
-	case err != nil || !entry.live:
-		return false, err
-	case entry.seq <= j.rev:
-		return false, fmt.Errorf("laravelnats: a replica answered with an older lease of %s", j.key)
+	case err != nil:
+		return 0, err
+	case !current.live && j.deleting:
+		// Someone deleted the bucket while Delete tried, or cleared the queue.
+		return 0, fmt.Errorf("laravelnats: the lease %s is gone, so its job may run again", j.key)
+	case !current.live:
+		return 0, nil
+	case current.seq <= j.rev:
+		return 0, fmt.Errorf("laravelnats: read %s: %w", j.key, errOldLease)
+	case current.fetch != j.fetch:
+		return 0, nil
+	}
+	l := decode(current.value)
+	if l.state == held {
+		j.rev = current.seq
 	}
 
-	return decode(entry.value) == lease{state: deleted, attempts: j.attempts}, nil
+	return l.state, nil
 }
 
 // request sends ack on the delivery's reply subject and waits for the
