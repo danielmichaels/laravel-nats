@@ -22,10 +22,11 @@ import (
 // Headers of the stores' messages. expiresHeader holds when a key expires
 // in Unix milliseconds, because the server counts its TTL in whole
 // seconds. operationHeader marks a removed key, as the nats CLI's KV
-// commands do.
+// commands do. fetchHeader holds the inbox of the fetch that claimed a job.
 const (
 	expiresHeader   = "Laravel-Expires"
 	operationHeader = "KV-Operation"
+	fetchHeader     = "Laravel-Fetch"
 )
 
 // bucket is the JetStream key-value bucket of a store. It connects and
@@ -86,6 +87,11 @@ func newBucket(c *conn, kind string, cfg jetstream.StreamConfig) *bucket {
 
 // ready connects and sets up the bucket the first time it is called.
 func (b *bucket) ready(ctx context.Context) (jetstream.JetStream, jetstream.Stream, error) {
+	return b.setUp(ctx, provision)
+}
+
+// setUp is ready with provision, or a function like it.
+func (b *bucket) setUp(ctx context.Context, provision func(context.Context, jetstream.JetStream, jetstream.StreamConfig, bool) (jetstream.Stream, error)) (jetstream.JetStream, jetstream.Stream, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.stream != nil {
@@ -143,6 +149,8 @@ type entry struct {
 	expires time.Time
 	seq     uint64
 	live    bool
+	// fetch is the message's fetchHeader.
+	fetch string
 }
 
 func (b *bucket) read(ctx context.Context, subject string) (entry, error) {
@@ -160,7 +168,7 @@ func (b *bucket) read(ctx context.Context, subject string) (entry, error) {
 	// The server leaves a marker for an expired key when the application's
 	// callback sets SubjectDeleteMarkerTTL.
 	removed := msg.Header.Get(operationHeader) != "" || msg.Header.Get(jetstream.MarkerReasonHeader) != ""
-	e := entry{value: msg.Data, seq: msg.Sequence, live: !removed}
+	e := entry{value: msg.Data, seq: msg.Sequence, live: !removed, fetch: msg.Header.Get(fetchHeader)}
 	if expires := msg.Header.Get(expiresHeader); expires != "" {
 		ms, err := strconv.ParseInt(expires, 10, 64)
 		e.expires = time.UnixMilli(ms)
