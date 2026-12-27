@@ -44,4 +44,4 @@ run 01a27cc7-0f1a-7156-9d0d-15717140a090: waiting
 
 The sleep is a delayed job on NATS, so no worker waits for it. Stop the worker while the run sleeps, and start it again after 15 seconds. The run continues, the worker logs `expense paid`, and the `EmailEmployee` job logs the email `Expense 1 is paid`.
 
-The scheduler dispatches `SendDigest` to the `nats` connection every 30 seconds, and the worker logs `digest sent` with the number of expenses that wait for a decision. The scheduler also runs `workflow:recover` every 5 minutes, which queues a run again if its wake-up job was lost. The example keeps its database in `database.sqlite` and NATS in `storage/nats`.
+The scheduler dispatches `SendDigest` to the `nats` connection every 30 seconds, and the worker logs `digest sent` with the number of expenses that wait for a decision. The scheduler also runs `workflow:recover` every 5 minutes, which queues a run again if its wake-up job was lost. It waits until the wake-up is 15 minutes overdue, because the job may still be in the queue. The example keeps its database in `database.sqlite` and NATS in `storage/nats`.
