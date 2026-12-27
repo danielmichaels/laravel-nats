@@ -337,35 +337,148 @@ func TestReserveWaitsForASlowDelivery(t *testing.T) {
 	}
 }
 
-// Each fetch costs a job an attempt, so while the lease bucket can't be set
-// up, only the Reserve that finds out may fetch one.
-func TestReserveFetchesNoJobWhileTheLeaseBucketIsUnusable(t *testing.T) {
-	d := testDriver(t, queue.Lease)
-	for range 3 {
-		push(t, d, "q", "job", 0)
-	}
-	if ok, err := reserve(t, d, "q").Delete(t.Context()); !ok || err != nil {
-		t.Fatalf("Delete returned %t, %v", ok, err)
-	}
-	js, queues := d.backend.js, d.backend.stream
-	if err := js.DeleteStream(t.Context(), d.leases.cfg.Name); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := js.CreateStream(t.Context(), jetstream.StreamConfig{Name: d.leases.cfg.Name, Subjects: []string{"other"}}); err != nil {
-		t.Fatal(err)
-	}
+// staleLeaseReader returns stale for lags calls, or ErrMsgNotFound for lagFor
+// starting at the first read, before reading the stream, as a direct-read
+// replica that hasn't caught up with the leader.
+type staleLeaseReader struct {
+	jetstream.Stream
+	stale  *jetstream.RawStreamMsg
+	lags   int
+	lagFor time.Duration
+	until  time.Time
+	reads  atomic.Int64
+}
 
-	for range 2 {
-		if job, err := d.Reserve(t.Context(), []string{"q"}); job != nil || err == nil {
-			t.Fatalf("Reserve returned %v, %v, want an error", job, err)
+func (l *staleLeaseReader) GetLastMsgForSubject(ctx context.Context, subject string) (*jetstream.RawStreamMsg, error) {
+	l.reads.Add(1)
+	if l.lags > 0 {
+		l.lags--
+		if l.stale == nil {
+			return nil, jetstream.ErrMsgNotFound
+		}
+		return l.stale, nil
+	}
+	if l.lagFor > 0 {
+		if l.until.IsZero() {
+			l.until = time.Now().Add(l.lagFor)
+		}
+		if time.Now().Before(l.until) {
+			return nil, jetstream.ErrMsgNotFound
 		}
 	}
-	c, err := queues.Consumer(t.Context(), token("q"))
+	return l.Stream.GetLastMsgForSubject(ctx, subject)
+}
+
+func TestReleaseAfterARenewalThatLostItsReplyWaitsForAReplica(t *testing.T) {
+	d := testDriver(t, queue.Lease)
+	push(t, d, "q", "job", 0)
+	j := reserve(t, d, "q").(*job)
+	stale, err := d.leases.stream.GetLastMsgForSubject(t.Context(), j.key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := c.CachedInfo().NumAckPending; n != 1 {
-		t.Errorf("two failed calls to Reserve fetched %d jobs, want 1", n)
+	d.leases.js = &silentLease{JetStream: d.leases.js, stored: true}
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	if ok, err := j.Renew(ctx); ok || err == nil {
+		t.Fatalf("Renew without an answer returned %t, %v, want an error", ok, err)
+	}
+	d.leases.stream = &staleLeaseReader{Stream: d.leases.stream, stale: stale, lags: 2}
+
+	if ok, err := j.Release(t.Context(), 0); !ok || err != nil {
+		t.Fatalf("Release returned %t, %v, want true", ok, err)
+	}
+	next := eventually(t, d, "q")
+	if next.Attempts() != 2 {
+		t.Errorf("Reserve returned attempt %d, want 2", next.Attempts())
+	}
+}
+
+type lostReply503 struct {
+	jetstream.JetStream
+	lost bool
+}
+
+func (l *lostReply503) PublishMsg(ctx context.Context, msg *nats.Msg, opts ...jetstream.PublishOpt) (*jetstream.PubAck, error) {
+	if l.lost {
+		l.lost = false
+		if _, err := l.JetStream.PublishMsg(ctx, msg, opts...); err != nil {
+			return nil, err
+		}
+		return nil, &jetstream.APIError{Code: 503, ErrorCode: 10008, Description: "temporarily unavailable"}
+	}
+	return l.JetStream.PublishMsg(ctx, msg, opts...)
+}
+
+func TestClaimPausesWhenAReplicaLagsAfterAConflict(t *testing.T) {
+	d := testDriver(t, shortLease)
+	push(t, d, "q", "job", 0)
+	if _, err := d.ready(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	d.leases.js = &lostReply503{JetStream: d.leases.js, lost: true}
+	reader := &staleLeaseReader{Stream: d.leases.stream, lagFor: 200 * time.Millisecond}
+	d.leases.stream = reader
+
+	j := reserve(t, d, "q")
+	if j == nil || j.Attempts() != 1 {
+		t.Fatalf("Reserve returned %v, want attempt 1", j)
+	}
+	if n := reader.reads.Load(); n < 2 || n > 10 {
+		t.Errorf("claim read %d times while waiting for a lagging replica, want between 2 and 10", n)
+	}
+	if ok, err := j.Delete(t.Context()); !ok || err != nil {
+		t.Errorf("Delete returned %t, %v, want true", ok, err)
+	}
+}
+
+type hangingLease struct{ jetstream.JetStream }
+
+func (l hangingLease) PublishMsg(ctx context.Context, msg *nats.Msg, opts ...jetstream.PublishOpt) (*jetstream.PubAck, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// Each fetch costs a job an attempt, so while the lease bucket can't be set
+// up, only the Reserve that finds out may fetch one.
+func TestReserveFetchesNoJobWhileTheLeaseBucketIsUnusable(t *testing.T) {
+	for _, mode := range []string{"replaced", "timeout"} {
+		t.Run(mode, func(t *testing.T) {
+			lease := queue.Lease
+			if mode == "timeout" {
+				lease = shortLease
+			}
+			d := testDriver(t, lease)
+			for range 3 {
+				push(t, d, "q", "job", 0)
+			}
+			if ok, err := reserve(t, d, "q").Delete(t.Context()); !ok || err != nil {
+				t.Fatalf("Delete returned %t, %v", ok, err)
+			}
+			js, queues := d.backend.js, d.backend.stream
+			if err := js.DeleteStream(t.Context(), d.leases.cfg.Name); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := js.CreateStream(t.Context(), jetstream.StreamConfig{Name: d.leases.cfg.Name, Subjects: []string{"other"}}); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "timeout" {
+				d.leases.js = hangingLease{d.leases.js}
+			}
+
+			for range 2 {
+				if job, err := d.Reserve(t.Context(), []string{"q"}); job != nil || err == nil {
+					t.Fatalf("Reserve returned %v, %v, want an error", job, err)
+				}
+			}
+			c, err := queues.Consumer(t.Context(), token("q"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n := c.CachedInfo().NumAckPending; n != 1 {
+				t.Errorf("two failed calls to Reserve fetched %d jobs, want 1", n)
+			}
+		})
 	}
 }
 

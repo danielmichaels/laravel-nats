@@ -140,12 +140,16 @@ func (b *bucket) setUp(ctx context.Context, provision func(context.Context, jets
 // says the bucket no longer exists, such as after someone deleted it.
 func (b *bucket) gone(err error) error {
 	if streamGone(err) {
-		b.mu.Lock()
-		b.js, b.stream = nil, nil
-		b.mu.Unlock()
+		b.forget()
 	}
 
 	return err
+}
+
+func (b *bucket) forget() {
+	b.mu.Lock()
+	b.js, b.stream = nil, nil
+	b.mu.Unlock()
 }
 
 // streamGone reports whether err says that a stream no longer exists, or

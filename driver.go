@@ -465,6 +465,7 @@ func (d *driver) take(ctx context.Context, b *backend, queues []string) (queue.R
 			if err != nil {
 				// The next fetch costs another job an attempt, so check the
 				// bucket before it.
+				b.leases.forget()
 				d.forget(b)
 				return nil, err
 			}
@@ -484,14 +485,29 @@ func (d *driver) take(ctx context.Context, b *backend, queues []string) (queue.R
 // until ctx, which has a deadline, is about to end. It stops early enough to
 // return an error that says what is wrong, before the deadline replaces it.
 func persist(ctx context.Context, try func() error) error {
-	deadline, _ := ctx.Deadline()
 	for {
 		err := try()
 		retry := unavailable(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errOldLease)
-		if !retry || ctx.Err() != nil || time.Until(deadline) <= electionPause {
+		if !retry || !pause(ctx) {
 			return err
 		}
-		time.Sleep(electionPause)
+	}
+}
+
+func pause(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= electionPause {
+		return false
+	}
+	t := time.NewTimer(electionPause)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
 	}
 }
 
@@ -586,6 +602,8 @@ func (d *driver) claim(ctx context.Context, b *backend, name string, msg *nats.M
 	// fetch that wrote it, because a consumer that someone deleted and created
 	// again repeats the attempts of other workers' deliveries.
 	var current entry
+	var conflicted bool
+	var tried uint64
 	for read := j.attempts > 1; ; read = true {
 		if read {
 			readCtx, cancel := context.WithTimeout(ctx, requestTimeout)
@@ -593,6 +611,12 @@ func (d *driver) claim(ctx context.Context, b *backend, name string, msg *nats.M
 			cancel()
 			if err != nil {
 				return nil, fmt.Errorf("laravelnats: claim a job of the queue %s: %w", name, err)
+			}
+			if conflicted && (current.seq == tried || current.live && current.seq < tried) {
+				if !pause(ctx) {
+					return nil, fmt.Errorf("laravelnats: claim a job of the queue %s: %w", name, errOldLease)
+				}
+				continue
 			}
 		}
 		if current.live {
@@ -611,6 +635,7 @@ func (d *driver) claim(ctx context.Context, b *backend, name string, msg *nats.M
 		j.rev, err = j.write(ctx, held, current.seq)
 		switch {
 		case conflicts(err):
+			conflicted, tried = true, current.seq
 			continue
 		case err != nil:
 			return nil, fmt.Errorf("laravelnats: claim a job of the queue %s: %w", name, err)
@@ -876,26 +901,31 @@ func (j *job) write(ctx context.Context, state state, seq uint64) (uint64, error
 func (j *job) written(ctx context.Context) (state, error) {
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
-	current, err := j.b.leases.read(ctx, j.key)
-	switch {
-	case err != nil:
-		return 0, err
-	case !current.live && j.deleting:
-		// Someone deleted the bucket while Delete tried, or cleared the queue.
-		return 0, fmt.Errorf("laravelnats: the lease %s is gone, so its job may run again", j.key)
-	case !current.live:
-		return 0, nil
-	case current.seq <= j.rev:
-		return 0, fmt.Errorf("laravelnats: read %s: %w", j.key, errOldLease)
-	case current.fetch != j.fetch:
-		return 0, nil
-	}
-	l := decode(current.value)
-	if l.state == held {
-		j.rev = current.seq
-	}
+	for {
+		current, err := j.b.leases.read(ctx, j.key)
+		switch {
+		case err != nil:
+			return 0, err
+		case !current.live && j.deleting:
+			// Someone deleted the bucket while Delete tried, or cleared the queue.
+			return 0, fmt.Errorf("laravelnats: the lease %s is gone, so its job may run again", j.key)
+		case !current.live:
+			return 0, nil
+		case current.seq <= j.rev:
+			if !pause(ctx) {
+				return 0, fmt.Errorf("laravelnats: read %s: %w", j.key, errOldLease)
+			}
+			continue
+		case current.fetch != j.fetch:
+			return 0, nil
+		}
+		l := decode(current.value)
+		if l.state == held {
+			j.rev = current.seq
+		}
 
-	return l.state, nil
+		return l.state, nil
+	}
 }
 
 // request sends ack on the delivery's reply subject and waits for the
