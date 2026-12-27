@@ -1310,6 +1310,9 @@ func TestASubscriptionThatFallsBehindLogsAWarning(t *testing.T) {
 	if err := sub.SetPendingLimits(1, -1); err != nil {
 		t.Fatal(err)
 	}
+	if err := nc.Flush(); err != nil {
+		t.Fatal(err)
+	}
 
 	send(t, s, "orders.created", `{"n":1}`, `{"n":2}`, `{"n":3}`, `{"n":4}`)
 	waitFor(t, func() bool { return strings.Contains(written.String(), "fell behind") })
