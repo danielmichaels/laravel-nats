@@ -18,6 +18,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/nats-io/nuid"
 
+	"go.laravel.com/cache"
 	"go.laravel.com/queue"
 )
 
@@ -301,46 +302,73 @@ func (d *driver) consumerInfo(ctx context.Context, b *backend, durable, filter s
 // Push stores payload on queue so it becomes available after delay. A
 // delayed job is a message schedule that the server publishes to the queue
 // when it comes due, so it is never delivered early.
+//
+// When the stream drops a job for its repeated deduplication ID, Push releases
+// the job's unique lock, because no worker will. It returns no error, because
+// Laravel would then skip the other work that waits for the same commit.
 func (d *driver) Push(ctx context.Context, name string, payload []byte, delay time.Duration) (err error) {
 	b, err := d.ready(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() { d.check(b, err) }()
-	if delay <= 0 {
-		_, err = b.js.PublishMsg(ctx, d.jobMessage(name, d.jobs(name), payload), jetstream.WithExpectStream(d.stream.Name))
+	subject := d.jobs(name)
+	if delay > 0 {
+		subject = d.delayed(name) + "." + nuid.Next()
+	}
+	msg, lock := d.jobMessage(name, subject, payload)
+	if delay > 0 {
+		msg.Header.Set("Nats-Schedule", "@at "+time.Now().Add(delay).UTC().Format(time.RFC3339Nano))
+		msg.Header.Set("Nats-Schedule-Target", d.jobs(name))
+	}
+	ack, err := b.js.PublishMsg(ctx, msg, jetstream.WithExpectStream(d.stream.Name))
+	if err != nil {
 		return err
 	}
+	if ack.Duplicate && lock != nil {
+		// Release panics when ctx doesn't carry the application.
+		err := recovered("lock release", func() error { _, err := lock.Release(ctx); return err })
+		if err != nil {
+			slog.WarnContext(ctx, "couldn't release the unique lock of a job that the stream dropped", "queue", name, "error", err)
+		}
+	}
 
-	msg := d.jobMessage(name, d.delayed(name)+"."+nuid.Next(), payload)
-	msg.Header.Set("Nats-Schedule", "@at "+time.Now().Add(delay).UTC().Format(time.RFC3339Nano))
-	msg.Header.Set("Nats-Schedule-Target", d.jobs(name))
-	_, err = b.js.PublishMsg(ctx, msg, jetstream.WithExpectStream(d.stream.Name))
-
-	return err
+	return nil
 }
 
 // jobMessage returns the message that publishes payload, a job on queue, to
 // subject. It gives the job's deduplication ID to the stream, scoped to the
 // queue because one stream holds every queue. The server removes the ID
-// from a delayed job when the job comes due.
-func (d *driver) jobMessage(queue, subject string, payload []byte) *nats.Msg {
-	msg := nats.NewMsg(subject)
+// from a delayed job when the job comes due. It also returns the
+// job's unique lock, or nil when the job isn't unique. Laravel doesn't export
+// the lock's name, so this repeats the format of its queue package.
+func (d *driver) jobMessage(queue, subject string, payload []byte) (msg *nats.Msg, lock *cache.AtomicLock) {
+	msg = nats.NewMsg(subject)
 	msg.Data = payload
 	var p struct {
 		DeduplicationID string `json:"deduplication_id"`
+		Job             string `json:"job"`
+		Unique          *struct {
+			ID    string `json:"id"`
+			Owner string `json:"owner"`
+		} `json:"unique"`
 	}
-	if json.Unmarshal(payload, &p) == nil && p.DeduplicationID != "" {
-		msg.Header.Set(jetstream.MsgIDHeader, d.jobs(queue)+" "+p.DeduplicationID)
+	if json.Unmarshal(payload, &p) != nil || p.DeduplicationID == "" {
+		return msg, nil
+	}
+	msg.Header.Set(jetstream.MsgIDHeader, d.jobs(queue)+" "+p.DeduplicationID)
+	if p.Unique != nil {
+		lock = cache.RestoreLock(fmt.Sprintf("laravel:unique:%d:%s:%s", len(p.Job), p.Job, p.Unique.ID), p.Unique.Owner)
 	}
 
-	return msg
+	return msg, lock
 }
 
 // PushBulk publishes payloads to queue in order so they are immediately
 // available to workers. If ctx has no deadline, PushBulk fails when the
 // server stops acknowledging jobs for 5 seconds. The server may have stored
-// some of the jobs when PushBulk returns an error.
+// some of the jobs when PushBulk returns an error. Laravel sends unique jobs
+// to Push instead.
 func (d *driver) PushBulk(ctx context.Context, name string, payloads [][]byte) (err error) {
 	b, err := d.ready(ctx)
 	if err != nil {
@@ -350,7 +378,8 @@ func (d *driver) PushBulk(ctx context.Context, name string, payloads [][]byte) (
 	for chunk := range slices.Chunk(payloads, bulkJobs) {
 		acks := make([]jetstream.PubAckFuture, 0, len(chunk))
 		for _, payload := range chunk {
-			ack, err := b.js.PublishMsgAsync(d.jobMessage(name, d.jobs(name), payload), jetstream.WithExpectStream(d.stream.Name))
+			msg, _ := d.jobMessage(name, d.jobs(name), payload)
+			ack, err := b.js.PublishMsgAsync(msg, jetstream.WithExpectStream(d.stream.Name))
 			if err != nil {
 				return err
 			}
