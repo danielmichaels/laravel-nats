@@ -3,7 +3,7 @@ module github.com/danielmichaels/laravel-nats/examples/sessions
 go 1.27.5
 
 require (
-	github.com/danielmichaels/laravel-nats v0.11.0
+	github.com/danielmichaels/laravel-nats v0.11.1
 	go.laravel.com v0.7.0
 )
 
