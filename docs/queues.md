@@ -36,17 +36,21 @@ With three replicas, `Cluster Information` must show a leader and two replicas t
 
 ### Failure cases
 
-- If `Push` times out waiting for the server, the job may still be stored, so dispatching it again can queue it twice. The `database` driver has the same ambiguity when a commit's connection drops.
-- A job can lose an attempt without running if the lease bucket fails just after the job is fetched. With the default of one try, the worker then moves the job to `failed_jobs`, where `queue:retry` can run it again. A worker that stops during `Reserve` doesn't lose an attempt.
-- If someone deletes the queue stream or the lease bucket while the app runs, the jobs or reservations in it are gone. The next call in each process fails, and the call after it creates the stream or bucket again.
+During an outage, a worker can spend up to 15 seconds claiming a fetched job or up to a minute deleting a finished job. Allow time for these operations when stopping workers.
+
+- If `Push` times out, NATS may still have stored the job. Dispatching it again can queue it twice.
+- If a fetch takes more than 5 seconds, `Reserve` returns an error. NATS counts a try when it sends the job, even if the worker misses the reply or can't record the lease. A full lease bucket costs each fetched job a try. With the default of one try, the job can reach `failed_jobs` without running.
+- If `Release` fails, the job can return when its lease ends instead of after the requested delay. A 90-second retry can run after about a minute.
+- If `Delete` fails, a finished job can run again or go to `failed_jobs` if it has no tries left. Make handlers safe to repeat.
+- If someone deletes the queue stream or lease bucket, the driver can recreate it but can't recover the jobs or reservations it contained.
 - If storage fills when a delayed job comes due, the server keeps the job but doesn't try to queue it again until its stream changes leader or the server restarts.
-- If a job's `Delete` fails after the worker ran it, and no worker reserves the queue for the next 5 minutes, the job runs again.
 
 ## Limits
 
 - Delays use the NATS server's clock, so `client.Travel` in tests doesn't bring a delayed job forward.
 - `Sizes` reports approximate counts. JetStream keeps released jobs and jobs with expired leases in `Reserved` while they await redelivery, even after an immediate release or once a retry delay ends. `OldestPending` excludes these jobs. If you autoscale workers, don't rely on `Pending` alone to scale to zero. A worker may still be able to take a job.
 - A schedule fires at the earliest 250 ms after it comes due.
+- Release and retry delays are minimum waits when `Release` succeeds. A cluster restart can add election and redelivery time, including a lease interval.
 
 ## How it maps to JetStream
 
