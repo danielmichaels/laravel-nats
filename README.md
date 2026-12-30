@@ -7,11 +7,46 @@ Use either part on its own or both on the same connection in [Laravel for Go](ht
 - [Laravel drivers](#laravel-drivers) let you queue a job, take a lock or share a session using Laravel's usual APIs. You don't need to choose a NATS subject or run a message listener.
 - [NATS messaging](#nats-messaging) lets you publish, subscribe and request replies from services in any language. You don't need to switch your Laravel queue or cache to NATS.
 
-Already have Laravel listeners? The optional [event bridge](#events-and-messaging) connects them to NATS.
+Already have Laravel listeners? The optional [event bridge](#events-and-messaging) connects them to NATS. [Try the examples](#five-minute-quick-start) or [install the package](#installation) in your app.
+
+## Five-minute quick start
+
+With Go 1.27.5 or later, clone the repository and choose one example. Both start NATS automatically. Leave ports 8000 and 4222 free.
+
+```sh
+git clone --depth 1 https://github.com/danielmichaels/laravel-nats.git
+cd laravel-nats
+```
+
+Open three terminals in `laravel-nats`. Run one line per terminal. Wait for `Server running` before running `curl`. Stop both processes with Ctrl+C before switching examples.
+
+### Run a Laravel job
+
+The [basic app](examples/basic/main.go) selects the `nats` queue and registers `Greet` in `laravel.Options.Jobs`. Start the web server and worker, then dispatch a job:
+
+```sh
+go -C examples/basic run . serve
+go -C examples/basic run . queue:work
+curl 'localhost:8000/dispatch?message=hello'
+```
+
+The worker logs `greet ran` with `message=hello`. You don't need `nats:listen` for a Laravel job.
+
+### Exchange a live message
+
+The [events app](examples/events/main.go) registers `Subscribe("prices.changed", forgetPrice)`. Start the listener and web server. Wait for the listener to print `Listening to 4 NATS subscriptions` before changing the price:
+
+```sh
+go -C examples/events run . nats:listen
+go -C examples/events run . serve
+curl 'localhost:8000/price?sku=mug&cents=1200'
+```
+
+The listener logs `forgot the cached price` with `sku=mug`. This part of the demo needs neither Python nor a queue worker. [Troubleshoot missing jobs or messages](docs/troubleshooting.md).
 
 ## Installation
 
-laravel-nats v0.11.2 works with Laravel for Go v0.7.0 and includes both drivers and messaging.
+laravel-nats v0.11.2 works with Laravel for Go v0.7.0 and includes both drivers and messaging. Use Go 1.27.5 or later.
 
 ```sh
 go get github.com/danielmichaels/laravel-nats@v0.11.2
@@ -23,9 +58,16 @@ Import `laravelnats "github.com/danielmichaels/laravel-nats"` in `bootstrap/app.
 Packages: []laravel.Package{laravelnats.Install()},
 ```
 
-The app starts an embedded NATS server and shares it with local workers. To use your own servers, set `NATS_URL` and use **nats-server 2.14 or later**.
+Register `Install()` once. Add subscriptions and settings to that call. For an external server, use **nats-server 2.14 or later**. Enable JetStream for Laravel drivers and durable messaging. Live messaging alone works without it.
 
-**Upgrading from v0.9.0?** Settings moved to native stream configurations, and old and new processes can't run together. [Read the upgrade notes](docs/configuration.md#upgrade-from-v090) first. From an earlier release, also read the [v0.9.0 upgrade notes](https://github.com/danielmichaels/laravel-nats/blob/v0.9.0/docs/messaging.md#upgrade-from-v080).
+| Where you run the app | What to set |
+| --- | --- |
+| One app and its local workers | Leave `NATS_URL` unset. They share an [embedded server](docs/configuration.md#embedded-server). |
+| Two apps exchanging messages | Start one shared server, for example `nats-server -js -a 127.0.0.1` locally. Set `NATS_URL=nats://127.0.0.1:4222` in both local apps. |
+| Unrelated apps on one machine | Give each embedded server a distinct `NATS_EMBEDDED_PORT`. Different ports keep the apps separate. |
+| Multiple hosts | Point every process at the [same cluster](#production). |
+
+**Upgrading?** From [v0.10.0](docs/upgrading.md#upgrade-from-v0100), check `QueueLeases`. From [v0.9.0](docs/upgrading.md#upgrade-from-v090), migrate the outbox and stop old processes before starting new ones. From earlier releases, also read the [v0.9.0 upgrade notes](https://github.com/danielmichaels/laravel-nats/blob/v0.9.0/docs/messaging.md#upgrade-from-v080).
 
 ### Optional agent skill
 
@@ -34,10 +76,12 @@ The app starts an embedded NATS server and shares it with local workers. To use 
 ```sh
 module=$(go list -m -f '{{.Dir}}' github.com/danielmichaels/laravel-nats)
 skill=.agents/skills/using-laravel-nats
-mkdir -p "$skill" && install -m 644 "$module/$skill/SKILL.md" "$module/$skill/patterns.go" "$skill/"
+mkdir -p "$skill" && install -m 644 "$module/$skill/SKILL.md" "$module/$skill/"*.go "$skill/"
 ```
 
-List `using-laravel-nats` under Skills in `AGENTS.md` for NATS drivers and messaging. Commit both files with your app. Repeat the copy after upgrading laravel-nats and review the diff. Keep app-specific instructions in `AGENTS.md` so the copy won't overwrite them.
+List `using-laravel-nats` under Skills in `AGENTS.md` for NATS drivers and messaging. Commit the copied files with your app. Repeat the copy after upgrading laravel-nats and review the diff. Keep app-specific instructions in `AGENTS.md` so the copy won't overwrite them.
+
+If you copied the v0.11.2 skill, change `OrderCreated` in `patterns.go` to use `OrderID int64` with the JSON name `order_id` before pairing it with the [publisher below](#publish-and-subscribe). The old `id` field silently receives zero.
 
 ## Laravel drivers
 
@@ -101,7 +145,7 @@ laravelnats.Install(func(cfg *laravelnats.Config) {
 })
 ```
 
-Point both apps at the same NATS server. Start `go run . nats:listen` in the dashboard app **before** publishing. `laravel dev` doesn't start the listener. Every live subscriber receives each order. Add `.Queue("dashboard")` to share orders across replicas. This is a NATS subscription group, separate from Laravel's job queue.
+Set the [same `NATS_URL`](#installation) in both apps. Start `go run . nats:listen` in the dashboard app **before** publishing. `laravel dev` doesn't start the listener. Every live subscriber receives each order. Add `.Queue("dashboard")` to share orders across replicas. This is a NATS subscription group, separate from Laravel's job queue.
 
 To scale a group of subscriptions on its own, [put it in a service](docs/messaging.md#run-services-separately) and run `nats:listen --service=billing`. Give the service a `Version` to see each instance in `nats micro ls` and `nats micro stats`.
 
@@ -139,7 +183,7 @@ Use the [transactional outbox](docs/outbox.md) to save a message with the databa
 
 ## Examples
 
-Each example has a recording and commands to run it. All need Go. The Python service also needs [uv](https://docs.astral.sh/uv/).
+Each example has a recording and commands to run it. All need Go. The Python service also needs [uv](https://docs.astral.sh/uv/). Go excludes these separate modules from the installed package. For matching examples, run `go list -m github.com/danielmichaels/laravel-nats` in your app and select that tag in the [repository](https://github.com/danielmichaels/laravel-nats).
 
 | Example | What you'll see |
 | --- | --- |
@@ -172,7 +216,9 @@ Review [permissions](docs/production.md#permissions) before granting access. Any
 | --- | --- |
 | Laravel drivers | [Queues and workflows](docs/queues.md), [cache and locks](docs/cache.md), [sessions](docs/sessions.md), [feature flags](docs/feature-flags.md) |
 | NATS messaging | [Choose a pattern](docs/messaging.md), [durable subscriptions](docs/messaging.md#durable-subscriptions), [request and reply](docs/messaging.md#request-and-reply), [native NATS and JetStream clients](docs/configuration.md#access-the-connection) |
-| Connect the two | [Laravel events](docs/events.md), [transactional outbox](docs/outbox.md), [testing](docs/testing.md), [call the same operation from HTTP and NATS](docs/application.md) |
+| Connect the two | [Laravel events](docs/events.md), [transactional outbox](docs/outbox.md), [testing](docs/testing.md) |
+| Advanced HTTP and NATS architecture | [Look up an invoice](docs/application.md), [issue a credit safely](docs/application-writes.md) |
+| Get help | [Troubleshooting](docs/troubleshooting.md), [upgrading](docs/upgrading.md) |
 | Operations | [Configuration](docs/configuration.md), [clusters and credentials](docs/production.md#clusters), [permissions](docs/production.md#permissions), [tracing](docs/production.md#trace-listener-work), [deploy the listener](docs/production.md#deploy-the-listener) |
 
 ## License

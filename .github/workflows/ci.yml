@@ -21,11 +21,18 @@ jobs:
         with:
           go-version-file: go.mod
       - run: .github/check-example-versions.sh
-      - name: Vet the agent skill against this checkout and the latest release
+      - name: Check local documentation links and headings
+        uses: lycheeverse/lychee-action@v2.9.0
+        with:
+          lycheeVersion: v0.25.0
+          args: --offline --include-fragments README.md docs/*.md examples/*/README.md .agents/skills/*/SKILL.md
+      - name: Vet and test the agent skill against this checkout and the latest release
         run: |
           skill="$PWD/.agents/skills/using-laravel-nats"
           go vet "$skill"/*.go
+          go test -race -count=1 "$skill"/*.go
           go -C examples/basic vet "$skill"/*.go
+          go -C examples/basic test -race -count=1 "$skill"/*.go
 
   changes:
     name: Find Go changes

@@ -4,7 +4,10 @@ Use `Publish` and `Subscribe` to share a message, or `Request` and `Reply` when 
 
 Use Core NATS for live updates that can be missed. Use JetStream when subscribers need to catch up after downtime. A durable publish confirms storage. A durable subscription tracks which messages the handler has acknowledged.
 
-[Publish a message](#publish-a-message) · [Handle messages](#handle-messages) · [Durable subscriptions](#durable-subscriptions) · [Request and reply](#request-and-reply) · [Laravel events](events.md) · [Native client](configuration.md#access-the-connection)
+- Send and receive: [Publish](#publish-a-message) · [Subscribe](#handle-messages) · [Laravel events](events.md) · [Native client](configuration.md#access-the-connection)
+- Run listeners: [Services](#run-services-separately) · [Middleware](#run-middleware-around-a-service) · [Discovery](#discover-services) · [Concurrency](#delivery-and-concurrency)
+- Recover missed work: [Durable subscriptions](#durable-subscriptions) · [Retries](#retries) · [Dead letters](#dead-letters) · [Retention](#streams-and-retention)
+- Get answers: [Request and reply](#request-and-reply) · [Collect replies](#collect-several-replies) · [Stream results](#stream-results-from-one-handler)
 
 ## Choose a pattern
 
@@ -59,17 +62,17 @@ The NATS listener builds the subject and encodes the message at dispatch. Change
 
 A core publish doesn't wait for anyone, so clients that aren't connected miss the message. A matching stream can still store the message.
 
-To wait for a storage acknowledgement, use `PublishDurableOn`:
+To wait for a storage acknowledgement, use `PublishDurableOn`. This example assumes one payment per order. If you accept several payments per order, use a unique payment ID for each one instead:
 
 ```go
 type PaymentReceived struct {
-	PaymentID string `json:"payment_id"`
-	Cents     int64  `json:"cents"`
+	OrderID int64 `json:"order_id"`
+	Cents   int64 `json:"cents"`
 }
 
 func (PaymentReceived) PublishDurableOn() string { return "payments.received" }
 
-func (e PaymentReceived) MessageID() string { return "payment-" + e.PaymentID }
+func (e PaymentReceived) MessageID() string { return "payment-" + strconv.FormatInt(e.OrderID, 10) }
 ```
 
 The dispatch waits for the stream that stores the subject to acknowledge the message, and fails when no stream stores it. It never falls back to a core publish. `MessageID() string` is optional, and the stream drops copies with the same ID within its duplicate window. For a [managed subject](#streams-and-retention), the package creates the events stream before the first publish. When the stream is gone, such as after someone deletes it while the app runs, the publish creates it again and tries once more. An event can't have both methods, and dispatching one that does fails.
@@ -138,7 +141,12 @@ if errors.Is(err, laravelnats.ErrConflict) {
 return err
 ```
 
-Use the stream sequence of the last message on that subject, not a message count. Zero requires that the subject has no messages. In a durable handler, `MessageFrom(ctx).Metadata.Sequence.Stream` holds the sequence of the message. If JetStream rejects an expectation, `errors.As` can still recover the `*jetstream.APIError`.
+Use the stream sequence of the last message on that subject, not a message count. Zero requires that the subject has no messages. If JetStream rejects an expectation, `errors.As` can still recover the `*jetstream.APIError`. In a durable handler, read the sequence of the delivered message like this:
+
+```go
+msg, _ := laravelnats.MessageFrom(ctx)
+seq := msg.Metadata.Sequence.Stream
+```
 
 To read the last sequence, or to get the acknowledgement of a publish, use the [native client](configuration.md#access-the-connection). It takes encoded bytes, skips the outbox, and also publishes in tests. It doesn't create the events stream:
 
@@ -260,7 +268,7 @@ if err != nil {
 
 Share the pattern between callers and listeners: register `invoices.String()` and read `invoices.Params(ctx)` in the handler. `Params` fills only the tagged fields. `MustPattern` panics on an invalid declaration, such as a name without a field or a tag that the pattern doesn't name.
 
-Return an error from `Params` as it is. An invalid token, such as `07` or a number too large for the field, is already marked with `Reject`. A subscription to a different pattern is a mistake in the listener, so its error is not. Use string fields for identifiers that must retain their spelling. See a [typed credit contract](application.md#layout-2-let-a-native-client-call-billing) for a full example.
+Return an error from `Params` as it is. An invalid token, such as `07` or a number too large for the field, is already marked with `Reject`. A subscription to a different pattern is a mistake in the listener, so its error is not. Use string fields for identifiers that must retain their spelling. See a [typed credit contract](application-writes.md#layout-2-let-a-native-client-call-billing) for a full example.
 
 ### Run services separately
 
@@ -581,16 +589,16 @@ fmt.Println(reply.Value, reply.Header.Get("X-Carrier"))
 
 `Request` waits until `ctx` ends, or 5 seconds when `ctx` has no deadline. When nothing listens on the subject, it fails at once with an error that wraps `nats.ErrNoResponders`. A reply with `Nats-Service-Error` or `Nats-Service-Error-Code` returns a `*laravelnats.ServiceError` with the available code and description. In tests, `Request` returns an error unless the test uses [`natstest`](testing.md).
 
-To answer requests, add a `Reply` to the subscriptions:
+To answer the Python service's `pricing.quote` requests, add a `Reply` to the subscriptions. Use the [example's request and response types](../examples/events/main.go):
 
 ```go
 laravelnats.Reply("pricing.quote", func(ctx context.Context, req PriceRequest) (PriceQuote, error) {
-	product, err := model.Find[models.Product](ctx, req.ProductID)
+	product, err := db.Table("products").WhereEq("sku", req.SKU).First[models.Product](ctx)
 	if err != nil {
 		return PriceQuote{}, err
 	}
 
-	return PriceQuote{ProductID: product.ID, Cents: product.Price}, nil
+	return PriceQuote{SKU: req.SKU, Cents: product.Price}, nil
 }),
 ```
 

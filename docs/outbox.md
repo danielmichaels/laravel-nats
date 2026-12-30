@@ -49,11 +49,11 @@ Handlers should tolerate duplicates and out-of-order delivery. A crash after pub
 
 ## When the commit reply is lost
 
-The connection can drop after the database commits but before your app hears back. `db.Transaction` then returns an error, although the order and its message are saved. The relay still sends the message.
+The connection can drop after the database commits but before your app hears back. `db.Transaction` then returns an error, although the order and its outbox row are saved. The relay can still pick up that row.
 
-The outbox makes sure the message of a saved order is sent. It does not stop your app from saving the order twice:
+The outbox saves the order and its message together. Monitor [relay failures](#delivery-and-retries): the relay can discard a row without delivering it. Retrying the transaction can also save the same order twice:
 
-| After the error, your app | Orders | Messages |
+| After the error, your app | Orders | Outbox rows created |
 | --- | --- | --- |
 | Does not retry | 1 | 1 |
 | Retries without a unique reference | **2** | **2** |
