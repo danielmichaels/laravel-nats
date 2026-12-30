@@ -56,8 +56,9 @@ These rules also apply to application keys with the same prefixes. The leading `
 - `Add`, `CompareAndSwap`, `Increment`, and `AcquireLock` read the key, then write with `Nats-Expected-Last-Subject-Sequence` set to the sequence they read. If another process wrote the key in between, the server refuses the write, and the store reads again and retries.
 - `Increment` writes the new total with the key's old expiry.
 - A lock's value is its owner's token. `AcquireLock` writes it when the lock is free, expired, or already the owner's, which also extends the lock. `ReleaseLock` removes it only when the owner matches, or always for `ForceReleaseLock`.
+- If `AcquireLock` fails after it sent the write, it tries to release the lock, because the server can store a lock whose reply is lost. `ReleaseLock` tries up to three times when requests fail. `ForceReleaseLock` returns an error if its first read fails. Once it reads a lock, it can only remove that revision.
 - `Forget` purges all revisions of one value, even when the bucket is full. A lock with the same name stays in place.
-- `ReleaseLock` purges only up to the revision it read, so it works even when the bucket is full. If JetStream removed nothing, the store checks ownership again. Only the caller that removed the lock reports success.
+- `ReleaseLock` purges only up to the revision it read, so it works even when the bucket is full. If JetStream removed nothing, the store checks ownership again. Only the caller that removed the lock reports success. If the reply to a purge is lost and the lock is gone on the next try, that caller reports success too.
 - `Flush` and `cache:clear` purge only the value bucket.
 - Reads go to each stream's leader by default. Each bucket keeps its existing replica count unless `cfg.Replicas` or its own configuration sets one.
 - Both buckets keep one revision per key. This prevents expired values from exposing older revisions and stops a stale release from counting an older lock revision as a success. Do not recreate the lock bucket while clients use it. A new stream can reuse old sequence numbers.
@@ -67,6 +68,7 @@ These rules also apply to application keys with the same prefixes. The leading `
 
 ## Limits of the cache
 
+- **A crash or a long outage can leave a lock behind until it expires.** Laravel's `WithoutOverlapping()` holds its lock for up to 24 hours. For a task that runs often, use `WithoutOverlappingFor` with a duration just longer than the task can take.
 - **Expiry depends on each host's clock.** A host whose clock is 5 seconds ahead sees values and locks expire 5 seconds early, as with the `database` store. Keep your servers' clocks in sync.
 - **`client.Travel` doesn't move NATS expiry.** The store reads the real clock, as the `redis` store does. Laravel's tests use the `memory` store, so this affects only a test that selects `nats`.
 - **Writes to one key queue up.** Processes that increment the same counter or race for the same lock retry each time another write comes first, with a read and a write each time. Rate limits and debouncing are well within this, but a counter that hundreds of processes update every second would be slow.
