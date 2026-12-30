@@ -3,7 +3,7 @@ module github.com/danielmichaels/laravel-nats/examples/workflow
 go 1.27.5
 
 require (
-	github.com/danielmichaels/laravel-nats v0.11.1
+	github.com/danielmichaels/laravel-nats v0.11.2
 	go.laravel.com v0.7.0
 )
 

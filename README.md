@@ -11,10 +11,10 @@ Already have Laravel listeners? The optional [event bridge](#events-and-messagin
 
 ## Installation
 
-laravel-nats v0.11.1 works with Laravel for Go v0.7.0 and includes both drivers and messaging.
+laravel-nats v0.11.2 works with Laravel for Go v0.7.0 and includes both drivers and messaging.
 
 ```sh
-go get github.com/danielmichaels/laravel-nats@v0.11.1
+go get github.com/danielmichaels/laravel-nats@v0.11.2
 ```
 
 Import `laravelnats "github.com/danielmichaels/laravel-nats"` in `bootstrap/app.go` and register the package in `laravel.Options`.
