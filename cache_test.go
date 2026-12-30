@@ -290,7 +290,7 @@ func TestOnlyOneProcessTakesALock(t *testing.T) {
 // loseMessage returns the URL of a proxy to the server at target. After arm,
 // the proxy loses the next client message that contains match, or lets it
 // through and loses the replies of the next 200 milliseconds.
-func loseMessage(t *testing.T, target string) (url string, arm func(match string, reply bool)) {
+func loseMessage(t *testing.T, target string) (url string, arm func(match string, reply bool) <-chan struct{}) {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -298,8 +298,9 @@ func loseMessage(t *testing.T, target string) (url string, arm func(match string
 	}
 	t.Cleanup(func() { l.Close() })
 	type loss struct {
-		match []byte
-		reply bool
+		match   []byte
+		reply   bool
+		matched chan struct{}
 	}
 	var next atomic.Pointer[loss]
 	var deafUntil atomic.Int64
@@ -318,6 +319,7 @@ func loseMessage(t *testing.T, target string) (url string, arm func(match string
 			_, _ = io.Copy(writerFunc(func(p []byte) (int, error) {
 				if lose := next.Load(); lose != nil && bytes.Contains(p, lose.match) {
 					next.Store(nil)
+					close(lose.matched)
 					if !lose.reply {
 						return len(p), nil
 					}
@@ -334,7 +336,46 @@ func loseMessage(t *testing.T, target string) (url string, arm func(match string
 		}), server)
 	}()
 
-	return "nats://" + l.Addr().String(), func(match string, reply bool) { next.Store(&loss{[]byte(match), reply}) }
+	return "nats://" + l.Addr().String(), func(match string, reply bool) <-chan struct{} {
+		matched := make(chan struct{})
+		next.Store(&loss{[]byte(match), reply, matched})
+		return matched
+	}
+}
+
+func TestForceReleaseKeepsTheNextOwnersLockAfterALostRead(t *testing.T) {
+	t.Parallel()
+	server := runServer(t)
+	url, arm := loseMessage(t, server.Addr().String())
+	s := cacheStoreOn(t, url, 1)
+	other := cacheStoreOn(t, server.ClientURL(), 1)
+	ctx := t.Context()
+	if ok, err := s.AcquireLock(ctx, "report", "a", time.Hour); !ok || err != nil {
+		t.Fatalf("first acquisition: %v, %v", ok, err)
+	}
+	lost := arm("STREAM.MSG.GET.KV_LOCKS_TEST_CACHE", false)
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.ReleaseLock(ctx, "report", "")
+		done <- err
+	}()
+	select {
+	case <-lost:
+	case err := <-done:
+		t.Fatalf("force release finished before the proxy dropped the read: %v", err)
+	}
+	if ok, err := other.ReleaseLock(ctx, "report", "a"); !ok || err != nil {
+		t.Fatalf("first release: %v, %v", ok, err)
+	}
+	if ok, err := other.AcquireLock(ctx, "report", "b", time.Hour); !ok || err != nil {
+		t.Fatalf("second acquisition: %v, %v", ok, err)
+	}
+	if err := <-done; err == nil {
+		t.Error("force release did not report the lost read")
+	}
+	if owner, err := other.LockOwner(ctx, "report"); owner != "b" || err != nil {
+		t.Errorf("after force release the lock belongs to %q, %v, want b", owner, err)
+	}
 }
 
 func TestALostMessageLeavesNoLockBehind(t *testing.T) {

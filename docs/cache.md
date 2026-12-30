@@ -56,7 +56,7 @@ These rules also apply to application keys with the same prefixes. The leading `
 - `Add`, `CompareAndSwap`, `Increment`, and `AcquireLock` read the key, then write with `Nats-Expected-Last-Subject-Sequence` set to the sequence they read. If another process wrote the key in between, the server refuses the write, and the store reads again and retries.
 - `Increment` writes the new total with the key's old expiry.
 - A lock's value is its owner's token. `AcquireLock` writes it when the lock is free, expired, or already the owner's, which also extends the lock. `ReleaseLock` removes it only when the owner matches, or always for `ForceReleaseLock`.
-- If `AcquireLock` fails after it sent the write, it tries to release the lock, because the server can store a lock whose reply is lost. `ReleaseLock` tries up to three times when requests fail.
+- If `AcquireLock` fails after it sent the write, it tries to release the lock, because the server can store a lock whose reply is lost. `ReleaseLock` tries up to three times when requests fail. `ForceReleaseLock` returns an error if its first read fails. Once it reads a lock, it can only remove that revision.
 - `Forget` purges all revisions of one value, even when the bucket is full. A lock with the same name stays in place.
 - `ReleaseLock` purges only up to the revision it read, so it works even when the bucket is full. If JetStream removed nothing, the store checks ownership again. Only the caller that removed the lock reports success. If the reply to a purge is lost and the lock is gone on the next try, that caller reports success too.
 - `Flush` and `cache:clear` purge only the value bucket.

@@ -172,6 +172,9 @@ func (s *cacheStore) ReleaseLock(ctx context.Context, name, owner string) (bool,
 	var purged uint64
 	for failures := 0; ; {
 		current, err := s.locks.read(ctx, subject)
+		if err != nil && owner == "" && purged == 0 {
+			return false, err
+		}
 		if err == nil {
 			held := string(current.value) == owner
 			if owner == "" {
@@ -183,8 +186,8 @@ func (s *cacheStore) ReleaseLock(ctx context.Context, name, owner string) (bool,
 			}
 			var released bool
 			released, err = s.locks.purgeRevision(ctx, subject, current.seq)
-			if released {
-				return true, nil
+			if err == nil && (released || owner == "") {
+				return released || purged != 0, nil
 			}
 			if err != nil {
 				purged = current.seq
