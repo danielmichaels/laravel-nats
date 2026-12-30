@@ -139,31 +139,62 @@ func (s *cacheStore) Flush(ctx context.Context) error {
 // holds it, and extends it when owner holds it.
 func (s *cacheStore) AcquireLock(ctx context.Context, name, owner string, ttl time.Duration) (bool, error) {
 	subject := s.lock(name)
-
-	return s.locks.swap(ctx, subject, func(current entry) (*nats.Msg, error) {
+	taking := false
+	taken, err := s.locks.swap(ctx, subject, func(current entry) (*nats.Msg, error) {
 		if current.live && string(current.value) != owner {
 			return nil, nil
 		}
+		taking = !current.live
 
 		return message(subject, []byte(owner), time.Now().Add(ttl)), nil
 	})
+	if err != nil && taking {
+		// The server may have stored the lock even though its reply was lost.
+		// The caller sees an error, so it would never release that lock.
+		release, cancel := context.WithTimeout(context.WithoutCancel(ctx), requestTimeout)
+		defer cancel()
+		_, _ = s.ReleaseLock(release, name, owner)
+	}
+
+	return taken, err
 }
+
+// releaseTries is how often ReleaseLock tries when requests fail. A lock
+// that stays behind blocks its name until it expires.
+const releaseTries = 3
 
 // ReleaseLock removes the lock name if owner holds it, or whoever holds it
 // when owner is empty.
 func (s *cacheStore) ReleaseLock(ctx context.Context, name, owner string) (bool, error) {
 	subject := s.lock(name)
-	for {
+	// purged is the revision of a purge that failed. The server may have
+	// removed it all the same.
+	var purged uint64
+	for failures := 0; ; {
 		current, err := s.locks.read(ctx, subject)
+		if err == nil {
+			held := string(current.value) == owner
+			if owner == "" {
+				// A later revision is a new lock, which this call must not remove.
+				held = purged == 0 || current.seq == purged
+			}
+			if !current.live || !held {
+				return purged != 0, nil
+			}
+			var released bool
+			released, err = s.locks.purgeRevision(ctx, subject, current.seq)
+			if released {
+				return true, nil
+			}
+			if err != nil {
+				purged = current.seq
+			}
+		}
 		if err != nil {
-			return false, err
-		}
-		if !current.live || owner != "" && string(current.value) != owner {
-			return false, nil
-		}
-		released, err := s.locks.purgeRevision(ctx, subject, current.seq)
-		if err != nil || released {
-			return released, err
+			failures++
+			if failures == releaseTries || !pause(ctx) {
+				return false, err
+			}
 		}
 		if err := ctx.Err(); err != nil {
 			return false, err

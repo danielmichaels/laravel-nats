@@ -1,9 +1,12 @@
 package laravelnats
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"strconv"
 	"strings"
 	"sync"
@@ -281,6 +284,110 @@ func TestOnlyOneProcessTakesALock(t *testing.T) {
 	wg.Wait()
 	if won.Load() != 1 {
 		t.Errorf("%d of 20 owners took the lock, want 1", won.Load())
+	}
+}
+
+// loseMessage returns the URL of a proxy to the server at target. After arm,
+// the proxy loses the next client message that contains match, or lets it
+// through and loses the replies of the next 200 milliseconds.
+func loseMessage(t *testing.T, target string) (url string, arm func(match string, reply bool)) {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	type loss struct {
+		match []byte
+		reply bool
+	}
+	var next atomic.Pointer[loss]
+	var deafUntil atomic.Int64
+	go func() {
+		client, err := l.Accept()
+		if err != nil {
+			return
+		}
+		defer client.Close()
+		server, err := net.Dial("tcp", target)
+		if err != nil {
+			return
+		}
+		go func() {
+			defer server.Close()
+			_, _ = io.Copy(writerFunc(func(p []byte) (int, error) {
+				if lose := next.Load(); lose != nil && bytes.Contains(p, lose.match) {
+					next.Store(nil)
+					if !lose.reply {
+						return len(p), nil
+					}
+					deafUntil.Store(time.Now().Add(200 * time.Millisecond).UnixNano())
+				}
+				return server.Write(p)
+			}), client)
+		}()
+		_, _ = io.Copy(writerFunc(func(p []byte) (int, error) {
+			if time.Now().UnixNano() < deafUntil.Load() {
+				return len(p), nil
+			}
+			return client.Write(p)
+		}), server)
+	}()
+
+	return "nats://" + l.Addr().String(), func(match string, reply bool) { next.Store(&loss{[]byte(match), reply}) }
+}
+
+func TestALostMessageLeavesNoLockBehind(t *testing.T) {
+	const write, purge = "HPUB $KV.LOCKS_TEST_CACHE.", "STREAM.PURGE.KV_LOCKS_TEST_CACHE"
+	for name, test := range map[string]struct {
+		match    string
+		reply    bool
+		acquired bool
+	}{
+		"the write of a lock":       {write, false, false},
+		"the reply to that write":   {write, true, false},
+		"the request to release":    {purge, false, true},
+		"the reply to that request": {purge, true, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			url, arm := loseMessage(t, runServer(t).Addr().String())
+			s := cacheStoreOn(t, url, 1)
+			ctx := t.Context()
+			if _, err := s.LockOwner(ctx, "report"); err != nil {
+				t.Fatal(err)
+			}
+
+			arm(test.match, test.reply)
+			ok, err := s.AcquireLock(ctx, "report", "a", time.Hour)
+			if ok != test.acquired || ok != (err == nil) {
+				t.Fatalf("AcquireLock returned %v, %v, want %v", ok, err, test.acquired)
+			}
+			if ok {
+				if released, err := s.ReleaseLock(ctx, "report", "a"); !released || err != nil {
+					t.Errorf("ReleaseLock returned %v, %v, want true", released, err)
+				}
+			}
+			if ok, err := s.AcquireLock(ctx, "report", "b", time.Hour); !ok || err != nil {
+				t.Errorf("the next owner got %v, %v, want the lock", ok, err)
+			}
+		})
+	}
+}
+
+func TestAFailedRenewalKeepsTheLock(t *testing.T) {
+	t.Parallel()
+	url, arm := loseMessage(t, runServer(t).Addr().String())
+	s := cacheStoreOn(t, url, 1)
+	if ok, err := s.AcquireLock(t.Context(), "report", "a", time.Hour); !ok || err != nil {
+		t.Fatalf("AcquireLock returned %v, %v", ok, err)
+	}
+	arm("HPUB $KV.LOCKS_TEST_CACHE.", false)
+	if _, err := s.AcquireLock(t.Context(), "report", "a", time.Hour); err == nil {
+		t.Fatal("the renewal didn't fail")
+	}
+	if owner, err := s.LockOwner(t.Context(), "report"); owner != "a" || err != nil {
+		t.Errorf("after a failed renewal the lock belongs to %q, %v, want a", owner, err)
 	}
 }
 
